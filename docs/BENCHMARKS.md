@@ -168,8 +168,12 @@ varying only the **working set**:
 | 100,000 | 100,000 | 416 / 443 ns |
 
 The Map's size is irrelevant; the number of distinct keys touched is
-everything. The growth is the memory hierarchy, not the algorithm, and the
-lookup is O(1) as designed. This is also mild good news: a live order book
+everything. That **rules out Map size** as the cause and establishes the lookup
+is O(1) as designed. It is **consistent with** a memory-hierarchy explanation
+but does not isolate one: no hardware counters were read, and allocation and
+pointer-chasing effects were not separated from locality. Calling it "the
+memory hierarchy" outright, as an earlier revision did, claimed more than the
+experiment supports. This is also mild good news: a live order book
 touches a hot subset of accounts, which is the fast end of that table.
 
 Staging and commit, at 100,000 accounts:
@@ -343,10 +347,17 @@ For the sweep rows, `cmd/s` counts the resting placements too — one sweep per
 
 ## What the numbers say
 
-**Placement cost is flat in resting-book size.** 9.79, 8.17 and 7.96 us across
-1,000, 10,000 and 50,000 resting orders — if anything mildly decreasing, which
-is warm-up continuing to pay off rather than a real improvement. A fiftyfold
-book costs nothing, which is what the sorted-array-plus-FIFO design predicts.
+**Placement cost is flat in resting ORDER count — at a fixed number of distinct
+price levels.** 9.79, 8.17 and 7.96 us across 1,000, 10,000 and 50,000 resting
+orders, all within a 20-tick band either side of the mid, so the level count
+was roughly constant throughout. A fiftyfold increase in orders costs nothing,
+which is what a FIFO queue per level predicts.
+
+This says **nothing** about scaling in the number of distinct prices, and the
+component suite shows that is not flat: new-level insertion grew 2.4x to 4.3x
+from P=100 to P=10,000 because the price must be spliced into a sorted array.
+An earlier revision wrote "flat in resting-book size", which readers could
+reasonably take to cover both. It does not.
 
 **Sweep depth is close to free per trade.** Consuming 25 makers in one command
 yields 65,162 trades/s against 31,632 at 5 makers: deeper sweeps amortise the
@@ -388,3 +399,106 @@ cancellation scenario's quartile medians run 9.18, 13.32, 14.27, 9.95 us
 without any change in what it is doing. Treat single figures here as carrying
 roughly the same ±40% that runs A and B showed, and the shapes and ratios as
 the durable part.
+
+
+---
+
+# Part 3 — categorised engine measurements (review 11)
+
+Run D, commit `ccbd30d`. The earlier engine figures (run C) are superseded for
+latency; their throughput numbers stand.
+
+## Why the earlier latencies were wrong
+
+Run C reported one distribution per scenario. For `sweep consuming 100
+makers`, that scenario issues 100 maker placements for every sweeping taker, so
+**one timed command in 101** was the operation the scenario is named after. The
+reported p50 of 8.66 us described the maker placements.
+
+Every command is now classified by what it actually did:
+
+| category | definition |
+|---|---|
+| non-crossing placement | accepted place, no trades |
+| single-maker execution | accepted place, exactly one trade |
+| multi-maker execution | accepted place, two or more trades |
+| cancellation | accepted cancel |
+| administrative credit | accepted credit |
+| business rejection | expected refusal |
+
+An internal failure or poisoned outcome is **not** a category. It throws and
+voids the run — a benchmark that silently measured a broken engine would be
+worse than none. Setup commands are verified to succeed, and the resting-order
+count, distinct level count, historical order count and funding are asserted
+before the timer starts; the assertions are recorded in the result.
+
+## Sweep latency, isolated
+
+| makers consumed | sweep p50 | sweep p99 | maker placement p50 | marginal |
+|---:|---:|---:|---:|---:|
+| 5 | 29.74 us | 96.44 us | 10.43 us | — |
+| 25 | 61.49 us | 188.74 us | 7.93 us | 1.59 us/maker |
+| 100 | 322.68 us | 3.82 ms | 9.19 us | 3.48 us/maker |
+
+The sweeping command costs roughly 1.6 to 3.5 us per maker consumed, on top of
+a fixed per-command cost of around 8 to 10 us. Run C's pooled figure for the
+100-maker scenario was 8.66 us; the sweep itself is **322.68 us** — an
+understatement of about thirty-seven times.
+
+The p99 at 100 makers is 3.82 ms, over ten times its own median. A command
+doing a hundred fills is a genuinely long command, and the tail is where a
+latency-sensitive caller would feel it.
+
+## All categories, pooled across three runs
+
+| scenario | category | n | p50 | p99 |
+|---|---|---:|---:|---:|
+| mixed, 1,000 resting | business rejection | 1,533 | 2.36 us | 9.15 us |
+| | cancellation | 360 | 15.74 us | 68.18 us |
+| | non-crossing placement | 5,535 | 11.92 us | 66.11 us |
+| | single-maker execution | 2,460 | 18.85 us | 103.38 us |
+| | multi-maker execution | 2,112 | 26.52 us | 100.78 us |
+| administrative credit | credit | 12,000 | 5.98 us | 32.04 us |
+| rejected placement | business rejection | 12,000 | 1.83 us | 3.50 us |
+| cancellation | cancellation | 6,000 | 8.85 us | 46.04 us |
+
+The mixed workload is the one worth reading: it is the only scenario where
+every category occurs together, and the ordering is sensible — a refusal (2.4
+us) costs far less than a placement (11.9 us), which costs less than a
+single-maker fill (18.9 us), which costs less than a sweep (26.5 us).
+
+## Run-to-run spread
+
+Three runs of each scenario, each preserved individually:
+
+| scenario | cmd/s per run | spread |
+|---|---|---:|
+| non-crossing placement, 1,000 resting | 39,206 / 87,313 / 79,494 | 61% |
+| non-crossing placement, 10,000 resting | 67,690 / 54,289 / 62,388 | 21% |
+| non-crossing placement, 50,000 resting | 54,960 / 76,985 / 60,524 | 36% |
+| single-maker execution | 36,297 / 59,260 / 57,613 | 40% |
+| sweep consuming 25 makers | 68,864 / 62,715 / 62,950 | 10% |
+| cancellation | 66,038 / 88,261 / 102,373 | 41% |
+| mixed workload, 20,000 resting | 49,291 / 65,059 / 61,407 | 26% |
+| placement, 10,000 historical | 51,721 / 76,443 / 48,160 | 55% |
+| administrative credit | 88,823 / 121,779 / 90,064 | 37% |
+| rejected placement | 251,486 / 241,260 / 466,517 | **90%** |
+
+This is the most important table here. Throughput on this container varies by
+10 to 90% between identical runs of identical work. Any single throughput
+figure quoted from this suite is worth roughly as much as its spread allows —
+which for the rejection scenario is almost nothing. **Latency medians are far
+more stable than throughput**, because a median over thousands of samples
+absorbs scheduling noise that a wall-clock total does not. Read the p50s;
+treat cmd/s as an order of magnitude.
+
+Raw: `bench/results/ccbd30d-*.json`, 11.13 MiB, 279,600 preserved samples
+across the engine scenarios plus the component suite's own.
+
+## The empty-book observation
+
+Run C found non-crossing placement with an empty book costing roughly twice the
+pre-populated variants, not explained by warm-up. Per review 11 it has **not**
+been investigated further and the scenario is no longer run — the pre-populated
+variants are the meaningful comparison. The observation is preserved in Part 2
+above as an unresolved measurement, not as a finding.
