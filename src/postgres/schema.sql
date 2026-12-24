@@ -132,8 +132,16 @@ CREATE TABLE IF NOT EXISTS order_ (
   -- The transaction_seq that CREATED this order. Distinct from order_id:
   -- order ids are consumed only by accepted placements, while transaction
   -- sequences are consumed by every accepted command, so the two diverge
-  -- as soon as one credit or cancellation is accepted. Kept so a
-  -- ResolvedTransaction can be reconstructed from the database alone.
+  -- as soon as one credit or cancellation is accepted.
+  --
+  -- It does NOT make a historical ResolvedTransaction reconstructible. The
+  -- tables hold CURRENT state plus trades; they do not hold the balance
+  -- values as of each past transaction, the over-reservation refund, or an
+  -- order's state at the moment some later transaction touched it. What is
+  -- reconstructible is which transaction created an order and which trades
+  -- belong to which transaction. Full historical reconstruction is the
+  -- write-ahead log's job, and duplicating history here to support a
+  -- stronger claim would be the wrong fix.
   created_seq   BIGINT        NOT NULL REFERENCES transaction_log(transaction_seq),
   CONSTRAINT order_quantity_identity
     CHECK (original_qty = executed_qty + cancelled_qty + open_qty),

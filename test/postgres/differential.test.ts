@@ -21,6 +21,22 @@ const REF_MARKET: RefMarket = {
 
 const j = (v: unknown): string => JSON.stringify(v, (_k, x) => (typeof x === "bigint" ? x.toString() : x));
 
+/**
+ * Reference rejection codes that differ by NAME from the production ones.
+ *
+ * The reference validates structurally with its own vocabulary; production
+ * goes through domain/validate.ts. Where the two name the same refusal
+ * differently, the mapping is written out here so the comparison is strict
+ * everywhere else - an unmapped mismatch fails the test rather than being
+ * waved through.
+ */
+const NORMALISE_REFERENCE_CODE: Readonly<Record<string, string>> = {
+  // The reference names grid violations after the field; production names them
+  // after the grid. Same refusal, different vocabulary.
+  PRICE_NOT_ALIGNED: "TICK_MISALIGNED",
+  QUANTITY_NOT_ALIGNED: "LOT_MISALIGNED",
+};
+
 interface Stats {
   commands: number; accepted: number; rejected: number; fills: number;
   sweeps: number; multiBatch: number; cancellations: number; selfTrades: number; refunds: number;
@@ -74,6 +90,24 @@ async function runThreeWay(h: Harness, commands: readonly Command[], label: stri
     if (!pgOut.ok) {
       s.rejected++;
       if (!refOut.ok) s.codes[refOut.code] = (s.codes[refOut.code] ?? 0) + 1;
+
+      // 1b. Rejection CODES, not just the fact of rejection.
+      //
+      // Against Stage A the comparison is strict: both share
+      // domain/validate.ts for input-contract rejections and use the same
+      // business codes, so any difference is a real divergence.
+      if (!memOut.ok) {
+        assert.equal(pgOut.code, memOut.code, `${where}: rejection code differs from Stage A`);
+      }
+      // Against the reference it is normalised, because the reference models
+      // only business rejections and names two of them differently. The
+      // mapping is explicit rather than assumed.
+      if (!refOut.ok) {
+        const normalised = NORMALISE_REFERENCE_CODE[refOut.code] ?? refOut.code;
+        assert.equal(pgOut.code, normalised,
+          `${where}: rejection code ${pgOut.code} does not match the reference's ${refOut.code} (normalised to ${normalised})`);
+      }
+
       // 2. A rejection must leave the database byte-identical.
       const after = await pg.snapshot();
       assert.equal(j(after), j(before), `${where}: a rejected command changed the database`);
@@ -110,6 +144,20 @@ async function runThreeWay(h: Harness, commands: readonly Command[], label: stri
     assert.equal(j(mt.trades.map((x) => [x.tradeId, x.makerOrderId, x.price, x.quantity, x.quoteAmount])),
       j(t.trades.map((x) => [x.tradeId, x.makerOrderId, x.price, x.quantity, x.quoteAmount])),
       `${where}: Stage A trades differ from PostgreSQL`);
+
+    // 3b. The bookOperations contract.
+    //
+    // Stage A emits explicit insert/reduce/remove operations because it drives
+    // an in-memory index. PostgreSQL has no such index - the book is derived
+    // from order_ by query - so it emits NONE, deliberately. That is a
+    // normalised outcome contract, not an oversight, and it is asserted in
+    // both directions so neither side can drift.
+    assert.equal(t.bookOperations.length, 0, `${where}: PostgreSQL must emit no book operations`);
+    if (mt.kind !== "credit") {
+      assert.ok(mt.bookOperations.length > 0 || mt.restingQty === 0n,
+        `${where}: Stage A should emit book operations for anything that rests`);
+    }
+    // What both MUST agree on is the derived book itself, checked below.
 
     // 4. Full state, from one coherent read.
     const snap = await pg.snapshot();

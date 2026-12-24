@@ -14,6 +14,12 @@
  *
  * Three things can go wrong and they are not the same thing:
  *
+ *   confirmed commit    COMMIT returned the command tag COMMIT. The only
+ *                       outcome reported as success.
+ *   confirmed rollback  COMMIT returned ROLLBACK, which PostgreSQL does when
+ *                       the transaction was already aborted. Nothing was
+ *                       written. An implementation bug - a body that caught a
+ *                       SQL error and carried on - never a business outcome.
  *   business rejection  the command was legitimately refused. The
  *                       transaction is rolled back and the state is
  *                       unchanged. Expected.
@@ -21,11 +27,16 @@
  *                       business rejection, and never reported as one: a
  *                       CHECK failing means this code tried to write an
  *                       impossible row.
- *   unknown outcome     the connection died during or after COMMIT. Whether
- *                       the transaction committed is genuinely unknown.
- *                       Never retried: idempotency is a later stage, and
- *                       retrying an ambiguous commit is how money gets
- *                       created.
+ *   unknown outcome     the connection died at or after COMMIT with no
+ *                       command tag to read. Whether the transaction
+ *                       committed is genuinely unknown; the connection is
+ *                       destroyed because its transaction state cannot be
+ *                       established. Never retried: idempotency is a later
+ *                       stage, and retrying an ambiguous commit is how money
+ *                       gets created.
+ *
+ * Where the evidence is insufficient the classification stays conservative:
+ * unknown, not assumed-rolled-back.
  */
 
 import pg from "pg";
@@ -62,6 +73,25 @@ export class DatabaseFault extends Error {
     this.cause = cause;
     const code = (cause as { code?: unknown } | null)?.code;
     this.sqlState = typeof code === "string" ? code : undefined;
+  }
+}
+
+/**
+ * COMMIT was issued and the server confirmed a ROLLBACK instead.
+ *
+ * PostgreSQL does this when the transaction was already aborted - typically
+ * because a statement failed and the body caught the error and carried on.
+ * Nothing was written. This is an implementation bug, not a business outcome:
+ * application code that swallows a SQL error has lost track of its own
+ * transaction.
+ */
+export class ConfirmedRollback extends Error {
+  /** The command tag PostgreSQL returned, for the record. */
+  public readonly commandTag: string;
+  constructor(message: string, commandTag: string) {
+    super(message);
+    this.name = "ConfirmedRollback";
+    this.commandTag = commandTag;
   }
 }
 
@@ -151,11 +181,36 @@ export class Database {
       began = true;
       const result = await body(client);
       committing = true;
-      await client.query("COMMIT");
+
+      // ── Verify what COMMIT actually did ──
+      //
+      // Awaiting COMMIT is not enough. Issued against an already-aborted
+      // transaction it succeeds and returns the command tag ROLLBACK, so a
+      // body that caught a SQL failure and returned normally would be reported
+      // as accepted while nothing at all was written. Verified against 16.15.
+      const tag = await client.query("COMMIT");
+      const command = typeof tag.command === "string" ? tag.command : "";
+      if (command !== "COMMIT") {
+        // The connection is in a known-good state (the transaction ended), so
+        // it can be returned to the pool; only the result is wrong.
+        throw new ConfirmedRollback(
+          `COMMIT returned the command tag "${command}": the transaction had already been aborted, ` +
+          `so nothing was written. A statement failed and was swallowed by the transaction body.`,
+          command,
+        );
+      }
       return result;
     } catch (error) {
+      if (error instanceof ConfirmedRollback) {
+        // Not ambiguous: the server told us it rolled back. Conservative
+        // classification is possible here precisely because there is evidence.
+        throw error;
+      }
       if (committing) {
-        // The failure happened at COMMIT. We do not know whether it landed.
+        // The failure happened at COMMIT with no command tag to read, so
+        // whether it landed is genuinely unknown. The connection's transaction
+        // state cannot be established, so it is DESTROYED rather than returned.
+        connectionDied = connectionDied ?? (error as Error);
         throw new UnknownCommitOutcome(
           `COMMIT failed or was interrupted; the transaction's outcome is unknown and must not be retried: ${(error as Error).message}`,
           error,

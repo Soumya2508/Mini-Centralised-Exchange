@@ -568,10 +568,24 @@ Mixed workload, 1,000 resting orders, identical seed:
 **Concurrency buys nothing, and this was predicted.** Throughput is flat to
 mildly declining from 1 to 16 connections — 433 down to 355 at `sync=on` —
 while latency grows almost exactly linearly with connection count: the gate
-wait roughly doubles per doubling of clients (0.17, 2.72, 6.63, 16.38, 38.35
-ms). At sixteen connections the gate wait is 38 ms of a 42 ms transaction:
-**about 90% of each command's life is spent queueing behind the other fifteen**,
-for roughly 2 ms of actual work.
+measurement roughly doubles per doubling of clients (0.17, 2.72, 6.63, 16.38,
+38.35 ms).
+
+Two qualifications on reading that, both material:
+
+- **"Gate wait" is the gate STATEMENT's round trip, not pure server lock
+  waiting.** It is timed on the client around `SELECT … FOR UPDATE`, so it
+  includes the request, the server's execution and the response alongside any
+  time blocked on the lock. At one connection it reads 0.17 ms with nothing to
+  wait for, which is the floor: that 0.17 ms is overhead, not contention.
+- **38 ms of 42 ms is not "90% of each command queues".** Those are two
+  medians over different distributions, and the ratio of medians is not the
+  median of ratios. What the numbers support is that at sixteen connections
+  the gate statement dominates the transaction, not a precise per-command
+  percentage.
+
+With those stated: at sixteen connections the gate statement accounts for most
+of a transaction that does roughly 2 ms of work at one connection.
 
 That is textbook serialisation, and it is the cost the design proposal named in
 advance: keeping gapless identifiers means every transaction takes a
@@ -579,13 +593,17 @@ row-exclusive lock on one row, so the concurrent configuration is concurrent
 only in its validate phase. The proposal said this should be predicted rather
 than discovered and explained away. It was predicted; here it is measured.
 
-**The gate also defeats group commit.** PostgreSQL amortises WAL flushes across
-transactions that commit at the same moment — but with the gate held, no two
-exchange transactions ever commit concurrently, so there is nothing to
-amortise. The usual expectation that `synchronous_commit = on` gets cheaper
-per transaction as concurrency rises does not hold for this architecture. The
-on/off gap at 16 connections (433 vs 355) does not resolve cleanly in two runs
-and is not claimed as a finding.
+**The gate limits group-commit opportunities among exchange writers.**
+PostgreSQL amortises WAL flushes across transactions committing at the same
+moment; with the gate held, two exchange transactions do not commit
+concurrently, so exchange writers cannot amortise against each other. That is
+a limit on the opportunity, **not** a demonstration that each transaction
+causes its own physical flush — other activity on the server can still share
+flush work, and nothing here measures flush counts. So the usual expectation
+that `synchronous_commit = on` gets cheaper per transaction as concurrency
+rises should not be assumed for this architecture; it is not shown either way.
+The on/off gap at 16 connections (433 vs 355) does not resolve cleanly in two
+runs and is not claimed as a finding.
 
 ## Latency by operation category, sequential, `sync=on`
 
@@ -611,8 +629,13 @@ phase entirely.
 | mixed workload | ~56,000 cmd/s | 495 cmd/s | 439 cmd/s |
 | durability | none | WAL written, flush not awaited | WAL flushed before ack |
 
-Roughly **230x** on latency and **110x** on throughput. Two cautions on reading
-that:
+Roughly **230x** on latency and **110x** on throughput. These are **not
+controlled same-session comparisons**: the two were measured by different
+harnesses, in different processes, at different times, and they draw their
+boundaries in different places — Stage A times one synchronous call, while
+PostgreSQL times a transaction spanning a socket, a server and a WAL write.
+Read them as order-of-magnitude context, not as a controlled experiment. Three
+cautions:
 
 1. **These are not equivalent architectures.** Stage A loses everything on
    process exit. Even `sync=off` PostgreSQL survives a process exit, and
@@ -620,12 +643,15 @@ that:
    database-authoritative design costs, not what durability costs; the
    `sync=on` versus `sync=off` column is the durability question, and it is a
    15–25% effect, not a 100x one.
-2. **The gap is dominated by round trips, not by PostgreSQL.** Each command
-   makes 7.4 driver round trips over a Unix socket. At roughly 0.2–0.3 ms each
-   that is most of the 2 ms. A design that pushed matching into PL/pgSQL would
-   trade those round trips for a third implementation of the matching rules to
-   verify — a trade the design proposal declined deliberately, and this is its
-   price.
+2. **Each command makes 7.4 driver query calls.** That is a count of calls,
+   measured from the driver — it does **not** separate communication overhead
+   from server-side execution, and neither does anything else here. The
+   implication that round trips rather than PostgreSQL dominate the 2 ms is a
+   hypothesis consistent with the count, not a measurement: isolating the two
+   would need server-side timing this suite does not collect. A design that
+   pushed matching into PL/pgSQL would reduce the call count at the cost of a
+   third implementation of the matching rules to verify — a trade the design
+   proposal declined deliberately.
 
 The historical implementation's 181 ord/s figure is **not** compared with any
 of this.

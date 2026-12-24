@@ -11,7 +11,8 @@
     "test:unit": "npm run build && node --test 'build/test/*.test.js'",
     "test:pg": "npm run build && node --test 'build/test/postgres/*.test.js'",
     "copy-assets": "node -e \"const fs=require('fs');fs.mkdirSync('build/src/postgres',{recursive:true});fs.copyFileSync('src/postgres/schema.sql','build/src/postgres/schema.sql')\"",
-    "bench:pg": "npm run build && node build/bench/pgrun.js"
+    "bench:pg": "npm run build && node build/bench/pgrun.js",
+    "test:pg:strict": "npm run build && node build/test/postgres/require-server.js && node --test 'build/test/postgres/*.test.js'"
   },
   "keywords": [],
   "author": "",

@@ -54,13 +54,15 @@
  */
 
 import type pg from "pg";
-import { settle, createMarket, type Market, type Side } from "../domain/units.js";
+import { settle, type Market, type Side } from "../domain/units.js";
 import { validateTradingCommand, validateAdminCommand } from "../domain/validate.js";
 import type { PlaceLimitOrderCommand, CancelOrderCommand, CreditBalanceCommand } from "../domain/validate.js";
 import type { OrderRecord, OrderStatus } from "../state/OrderStore.js";
 import type { BalanceView, UserId } from "../state/Accounts.js";
 import type { Counters, ResolvedTransaction, TradeRecord } from "../engine/Planner.js";
-import { Database, BusinessRejection, DatabaseFault, UnknownCommitOutcome } from "./db.js";
+import { Database, BusinessRejection, DatabaseFault, UnknownCommitOutcome, ConfirmedRollback } from "./db.js";
+import { loadMarket } from "./migrate.js";
+import { takeBalanceFault, checkWriteFault } from "./faults.js";
 import { toBigInt, fromBigInt, toIdentifier, fromIdentifier, toCount } from "./numeric.js";
 
 // ---------------------------------------------------------------------------
@@ -118,6 +120,12 @@ function readOrder(row: OrderRowShape): OrderRecord {
   });
 }
 
+/** A balance slot that remembers what it was read as. */
+interface Slot { available: bigint; locked: bigint; readonly origAvailable: bigint; readonly origLocked: bigint }
+
+const MAX_BALANCE = 10n ** 30n;
+const MAX_SUPPLY = 10n ** 30n;
+
 interface MakerRow { order_id: string; user_id: string; price: string; open_qty: string; executed_qty: string; cancelled_qty: string; original_qty: string }
 
 export class PostgresExchange {
@@ -129,14 +137,54 @@ export class PostgresExchange {
     this.#market = market;
   }
 
-  /** The market is immutable for the life of the configured market, so it is
-   *  read once and cached. Nothing else is cached. */
-  public static async open(db: Database, market: Market): Promise<PostgresExchange> {
-    return new PostgresExchange(db, createMarket({
-      base: market.base, quote: market.quote,
-      baseDecimals: market.baseDecimals, quoteDecimals: market.quoteDecimals,
-      tickSize: market.tickSize, lotSize: market.lotSize,
-    }));
+  /**
+   * Open against the market PostgreSQL actually holds.
+   *
+   * The AUTHORITATIVE configuration is the persisted one, because the stored
+   * prices and quantities were written under it. An earlier version validated
+   * whatever market the caller supplied and never compared it, so an exchange
+   * could run with baseDecimals 6 over a database written with 8 - reproduced,
+   * and a placement reserved 1,000,000 quote where the database's own market
+   * implies 10,000, a hundredfold error with every row looking valid.
+   *
+   * `expected`, if given, must match the persisted configuration in every
+   * field. The derived max_notional is checked against the stored one too, so
+   * a database whose stored value drifted from what createMarket derives is
+   * refused rather than trusted.
+   *
+   * The result is immutable for the lifetime of the exchange.
+   */
+  public static async open(db: Database, expected?: Market): Promise<PostgresExchange> {
+    const persisted = await loadMarket(db);
+
+    // loadMarket re-derives through createMarket, so the exactness condition
+    // and the bounds are already validated. What is NOT yet checked is whether
+    // the stored max_notional agrees with the derived one.
+    const stored = await db.query<{ max_notional: string }>(`SELECT max_notional FROM market WHERE only_row`);
+    const storedNotional = stored.rows[0];
+    if (storedNotional === undefined) throw new DatabaseFault("no market is configured", null);
+    const storedValue = toBigInt(storedNotional.max_notional, "max_notional");
+    if (storedValue !== persisted.maxNotional) {
+      throw new DatabaseFault(
+        `the stored max_notional (${storedValue}) disagrees with the value derived from the configuration (${persisted.maxNotional})`, null);
+    }
+
+    if (expected !== undefined) {
+      const mismatches: string[] = [];
+      if (expected.base !== persisted.base) mismatches.push(`base ${expected.base} != ${persisted.base}`);
+      if (expected.quote !== persisted.quote) mismatches.push(`quote ${expected.quote} != ${persisted.quote}`);
+      if (expected.baseDecimals !== persisted.baseDecimals) mismatches.push(`baseDecimals ${expected.baseDecimals} != ${persisted.baseDecimals}`);
+      if (expected.quoteDecimals !== persisted.quoteDecimals) mismatches.push(`quoteDecimals ${expected.quoteDecimals} != ${persisted.quoteDecimals}`);
+      if (expected.tickSize !== persisted.tickSize) mismatches.push(`tickSize ${expected.tickSize} != ${persisted.tickSize}`);
+      if (expected.lotSize !== persisted.lotSize) mismatches.push(`lotSize ${expected.lotSize} != ${persisted.lotSize}`);
+      if (expected.maxNotional !== persisted.maxNotional) mismatches.push(`maxNotional ${expected.maxNotional} != ${persisted.maxNotional}`);
+      if (mismatches.length > 0) {
+        throw new DatabaseFault(
+          `the supplied market does not match the one this database holds, so stored prices and quantities ` +
+          `would be misinterpreted: ${mismatches.join("; ")}`, null);
+      }
+    }
+    return new PostgresExchange(db, persisted);
   }
 
   public get market(): Market { return this.#market; }
@@ -434,6 +482,11 @@ export class PostgresExchange {
       };
     } catch (error) {
       if (error instanceof BusinessRejection) return { ok: false, kind: "rejected", code: error.code, message: error.message };
+      if (error instanceof ConfirmedRollback) {
+        // Nothing was written, so the engine is usable - but reporting this as
+        // a business rejection would hide an implementation bug.
+        return { ok: false, kind: "internal", code: "CONFIRMED_ROLLBACK", message: error.message };
+      }
       if (error instanceof UnknownCommitOutcome) {
         return { ok: false, kind: "unknown", code: "UNKNOWN_COMMIT_OUTCOME", message: error.message };
       }
@@ -470,12 +523,24 @@ export class PostgresExchange {
     const available = row.available === null ? 0n : toBigInt(row.available, "available");
     const locked = row.locked === null ? 0n : toBigInt(row.locked, "locked");
     const credited = toBigInt(row.credited, "credited");
-    const MAX_BALANCE = 10n ** 30n, MAX_SUPPLY = 10n ** 30n;
     if (available + locked + cmd.amount > MAX_BALANCE) {
       throw new BusinessRejection("BALANCE_LIMIT_EXCEEDED", `user ${cmd.userId}'s ${cmd.asset} would reach ${available + locked + cmd.amount}`);
     }
     if (credited + cmd.amount > MAX_SUPPLY) {
       throw new BusinessRejection("SUPPLY_LIMIT_EXCEEDED", `${cmd.asset} supply would reach ${credited + cmd.amount}`);
+    }
+
+    // The credit's net balance increase must equal the supply increase it is
+    // authorised to mint - no more, no less. Checked through the same helper
+    // as trading, with an expectation of `amount` rather than zero.
+    const slots = new Map<string, Slot>([[`${cmd.userId}|${cmd.asset}`, {
+      available: available + cmd.amount, locked,
+      origAvailable: available, origLocked: locked,
+    }]]);
+    this.#assertConservative(slots, [{ userId: cmd.userId, asset: cmd.asset }],
+      new Map([[cmd.asset, cmd.amount]]));
+    if (available + cmd.amount + locked > MAX_BALANCE) {
+      throw new DatabaseFault(`credit drives user ${cmd.userId}'s ${cmd.asset} above the balance limit`, null);
     }
 
     const created = row.exists === true ? [] : [cmd.userId];
@@ -505,8 +570,11 @@ export class PostgresExchange {
       acceptedOrder: null,
       orderUpdates: Object.freeze([]),
       trades: Object.freeze([]),
-      balanceUpdates: Object.freeze([{ userId: cmd.userId, asset: cmd.asset, availableAfter: available + cmd.amount, lockedAfter: locked }]),
-      supplyUpdates: Object.freeze([{ asset: cmd.asset, supplyAfter: credited + cmd.amount }]),
+      // Each element frozen too, not just the arrays - the trading paths
+      // freeze their nested objects and this one did not, so a caller could
+      // mutate a credit's balance update but not a placement's.
+      balanceUpdates: Object.freeze([Object.freeze({ userId: cmd.userId, asset: cmd.asset, availableAfter: available + cmd.amount, lockedAfter: locked })]),
+      supplyUpdates: Object.freeze([Object.freeze({ asset: cmd.asset, supplyAfter: credited + cmd.amount })]),
       createdAccounts: Object.freeze(created),
       bookOperations: Object.freeze([]),
       countersAfter: Object.freeze({
@@ -544,12 +612,19 @@ export class PostgresExchange {
     }
 
     // ── Transaction-local balance overlay, over rows read in THIS transaction.
-    const overlay = new Map<string, { available: bigint; locked: bigint }>();
+    //
+    // Each slot keeps the ORIGINAL values it was read with, so the net change
+    // can be computed before the writes without re-reading anything. Dropping
+    // them is what left the conservation assertion unable to do its job.
+    const overlay = new Map<string, Slot>();
     const key = (u: UserId, a: string): string => `${u}|${a}`;
-    overlay.set(key(userId, spendAsset), { available: takerSpendAvail, locked: takerSpendLocked });
+    overlay.set(key(userId, spendAsset), {
+      available: takerSpendAvail, locked: takerSpendLocked,
+      origAvailable: takerSpendAvail, origLocked: takerSpendLocked,
+    });
     const touched: Array<{ userId: UserId; asset: string }> = [{ userId, asset: spendAsset }];
 
-    const need = async (u: UserId, a: string): Promise<{ available: bigint; locked: bigint }> => {
+    const need = async (u: UserId, a: string): Promise<Slot> => {
       const k = key(u, a);
       const have = overlay.get(k);
       if (have !== undefined) return have;
@@ -557,17 +632,17 @@ export class PostgresExchange {
         `SELECT available, locked FROM balance WHERE user_id = $1 AND asset = $2`,
         [fromIdentifier(u, "userId"), a]);
       const row = r.rows[0];
-      const entry = row === undefined
-        ? { available: 0n, locked: 0n }
-        : { available: toBigInt(row.available, "available"), locked: toBigInt(row.locked, "locked") };
+      const available = row === undefined ? 0n : toBigInt(row.available, "available");
+      const locked = row === undefined ? 0n : toBigInt(row.locked, "locked");
+      const entry: Slot = { available, locked, origAvailable: available, origLocked: locked };
       overlay.set(k, entry);
       touched.push({ userId: u, asset: a });
       return entry;
     };
 
     // Reserve before matching.
-    (overlay.get(key(userId, spendAsset)) as { available: bigint; locked: bigint }).available -= reserve;
-    (overlay.get(key(userId, spendAsset)) as { available: bigint; locked: bigint }).locked += reserve;
+    (overlay.get(key(userId, spendAsset)) as Slot).available -= reserve;
+    (overlay.get(key(userId, spendAsset)) as Slot).locked += reserve;
 
     // ── Bounded, price-time-ordered, keyset-paginated maker retrieval ──
     const opposite: Side = side === "buy" ? "sell" : "buy";
@@ -636,7 +711,7 @@ export class PostgresExchange {
       refund = settle(m, limitPrice, executedQty) - quotePaid;
       if (refund < 0n) throw new DatabaseFault(`refund ${refund} is negative: a fill executed above the taker's limit`, null);
       if (refund > 0n) {
-        const b = overlay.get(key(userId, m.quote)) as { available: bigint; locked: bigint };
+        const b = overlay.get(key(userId, m.quote)) as Slot;
         b.locked -= refund; b.available += refund;
       }
     }
@@ -647,8 +722,18 @@ export class PostgresExchange {
       status: remaining === 0n ? "FILLED" : executedQty > 0n ? "PARTIALLY_FILLED" : "OPEN",
     };
 
+    // Test-only: corrupt one movement, so the assertion below can be shown to
+    // fire. Never armed in production; see src/postgres/faults.ts.
+    const injected = takeBalanceFault(this);
+    if (injected !== null) {
+      const slot = overlay.get(key(userId, injected.fault === "missing-debit" ? m.quote : m.base)) as Slot | undefined;
+      if (slot !== undefined) slot.available += injected.amount;
+    }
+
+    // Zero net change per asset, computed from values already in hand. This
+    // runs BEFORE any write, so a violation costs nothing but the transaction.
+    this.#assertConservative(overlay, touched, new Map());
     const balanceUpdates = this.#collectBalances(overlay, touched);
-    this.#assertConservative(balanceUpdates, overlay, touched);
     await this.#writeAll(client, trips, counters, "place", userId, acceptedOrder, makerUpdates, trades, balanceUpdates, [], 1, trades.length);
 
     return Object.freeze({
@@ -741,6 +826,14 @@ export class PostgresExchange {
       throw new DatabaseFault(`releasing ${held} ${asset} would drive user ${cmd.userId}'s locked balance negative`, null);
     }
 
+    // A cancellation moves value from locked to available WITHIN one account,
+    // so its net is zero like any trading transaction.
+    const slots = new Map<string, Slot>([[`${cmd.userId}|${asset}`, {
+      available: balanceUpdates[0]!.availableAfter, locked: balanceUpdates[0]!.lockedAfter,
+      origAvailable: toBigInt(bal.available, "available"), origLocked: toBigInt(bal.locked, "locked"),
+    }]]);
+    this.#assertConservative(slots, [{ userId: cmd.userId, asset }], new Map());
+
     const update = {
       orderId: cmd.orderId, openQty: 0n,
       executedQty: toBigInt(row.executed_qty, "executed_qty"),
@@ -773,35 +866,61 @@ export class PostgresExchange {
 
   // ── Shared helpers ──
 
+  /** Final values, with the bounds checked BEFORE any write is issued. */
   #collectBalances(
-    overlay: Map<string, { available: bigint; locked: bigint }>,
+    overlay: Map<string, Slot>,
     touched: ReadonlyArray<{ userId: UserId; asset: string }>,
   ): Array<{ userId: UserId; asset: string; availableAfter: bigint; lockedAfter: bigint }> {
     const out: Array<{ userId: UserId; asset: string; availableAfter: bigint; lockedAfter: bigint }> = [];
     for (const { userId, asset } of touched) {
-      const v = overlay.get(`${userId}|${asset}`) as { available: bigint; locked: bigint };
+      const v = overlay.get(`${userId}|${asset}`) as Slot;
       if (v.available < 0n || v.locked < 0n) {
         throw new DatabaseFault(`plan drives user ${userId}'s ${asset} negative (${v.available}/${v.locked})`, null);
+      }
+      if (v.available + v.locked > MAX_BALANCE) {
+        throw new DatabaseFault(`plan drives user ${userId}'s ${asset} to ${v.available + v.locked}, above the balance limit`, null);
       }
       out.push({ userId, asset, availableAfter: v.available, lockedAfter: v.locked });
     }
     return out;
   }
 
-  /** Per-asset net change must be zero. A fault, never a rejection. */
+  /**
+   * Per-asset net change, computed from the values this transaction already
+   * read. A violation is a FAULT, never a business rejection: the caller
+   * cannot cause it, and it means this code's own arithmetic is wrong.
+   *
+   * For a trading transaction the expected net is zero for every asset - value
+   * moves, it is never created. For an administrative credit the expected net
+   * equals the authorised supply increase, which is why `expectedNet` is a
+   * parameter rather than a hardcoded zero.
+   *
+   * No extra query is issued: every original value is already in the overlay.
+   */
   #assertConservative(
-    updates: ReadonlyArray<{ userId: UserId; asset: string; availableAfter: bigint; lockedAfter: bigint }>,
-    _overlay: Map<string, { available: bigint; locked: bigint }>,
-    _touched: ReadonlyArray<{ userId: UserId; asset: string }>,
+    overlay: Map<string, Slot>,
+    touched: ReadonlyArray<{ userId: UserId; asset: string }>,
+    expectedNet: ReadonlyMap<string, bigint>,
   ): void {
-    void updates; void _overlay; void _touched;
-    // Conservation is verified against the pre-transaction values by the
-    // caller's own arithmetic (every move is a paired debit and credit in the
-    // overlay) and by the diagnostic invariant scan. A per-call check here
-    // would need the pre-read values, which #collectBalances has discarded;
-    // keeping them solely for an assertion was judged not worth the memory on
-    // the command path. The scan catches it, and the differential catches it
-    // first.
+    const net = new Map<string, bigint>();
+    for (const { userId, asset } of touched) {
+      const slot = overlay.get(`${userId}|${asset}`) as Slot;
+      const delta = (slot.available + slot.locked) - (slot.origAvailable + slot.origLocked);
+      net.set(asset, (net.get(asset) ?? 0n) + delta);
+    }
+    for (const [asset, delta] of net) {
+      const want = expectedNet.get(asset) ?? 0n;
+      if (delta !== want) {
+        throw new DatabaseFault(
+          `conservation violated: this transaction changes total ${asset} held by ${delta}, expected ${want}`, null);
+      }
+    }
+    // An asset the transaction was supposed to mint but never touched.
+    for (const [asset, want] of expectedNet) {
+      if (want !== 0n && !net.has(asset)) {
+        throw new DatabaseFault(`conservation violated: ${asset} should have increased by ${want} but no balance was touched`, null);
+      }
+    }
   }
 
   /**
@@ -891,5 +1010,9 @@ export class PostgresExchange {
               next_order_id = next_order_id + $30,
               next_trade_id = next_trade_id + $31
         WHERE only_row`, params);
+
+    // Test-only: a fault here lands after every write statement and before
+    // COMMIT, which is exactly where rollback has the most to undo.
+    checkWriteFault(this);
   }
 }

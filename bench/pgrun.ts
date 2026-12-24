@@ -57,7 +57,7 @@ async function main(): Promise<void> {
   console.log("");
 
   const started = Date.now();
-  const results = await postgresBenchmarks();
+  const results = await postgresBenchmarks(process.argv.includes("--representative"));
   for (const r of results) for (const line of reportPgScenario(r)) console.log(line);
 
   const stamp = new Date().toISOString().replace(/[:.]/g, "-");

@@ -410,7 +410,7 @@ function historical(count: number): (ex: PostgresExchange) => Promise<Prepared> 
   };
 }
 
-export async function postgresBenchmarks(): Promise<PgScenarioResult[]> {
+export async function postgresBenchmarks(representativeOnly = false): Promise<PgScenarioResult[]> {
   const out: PgScenarioResult[] = [];
   const REPEATS = 2;
   const base = { repeats: REPEATS, seed: 0xB12 };
@@ -428,14 +428,17 @@ export async function postgresBenchmarks(): Promise<PgScenarioResult[]> {
       [`mixed workload, 1,000 resting`, mixed(1_000), { restingOrders: 1_000, totalCommands: N, cancelShare: 0.15 }],
       [`placement with 20,000 historical orders`, historical(20_000), { historicalOrders: 20_000, totalCommands: N }],
     ];
-    for (const [name, prepare, config] of specs) {
+    const chosen = representativeOnly
+      ? specs.filter(([n]) => n === "mixed workload, 1,000 resting" || n === "single-maker execution" || n === "business rejection")
+      : specs;
+    for (const [name, prepare, config] of chosen) {
       out.push(await runScenario({ ...base, name, synchronousCommit: sync, connections: 1, prepare, config }));
     }
   }
 
   // ── 3-4. Concurrent clients, both durability settings ──
   for (const sync of ["on", "off"] as const) {
-    for (const connections of [1, 2, 4, 8, 16]) {
+    for (const connections of representativeOnly ? [1, 8] : [1, 2, 4, 8, 16]) {
       out.push(await runScenario({
         ...base, name: `mixed workload, ${connections} connection(s)`,
         synchronousCommit: sync, connections,
