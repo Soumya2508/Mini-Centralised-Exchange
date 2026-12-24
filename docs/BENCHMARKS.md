@@ -669,3 +669,171 @@ of this.
   characterised disk. Absolute flush costs reflect that.
 - Round trips are counted per accepted command. A rejected command is cheaper
   and is excluded from that average; its latency appears in its own bucket.
+
+# Part 5 — single-writer command bus (Stage C)
+
+Measures the difference between calling the Stage A engine directly and reaching
+it through the command bus. The matching algorithm is identical in both, so the
+difference is validation, canonical identity, queueing, promise settlement and
+consumer scheduling.
+
+Run with `npm run bench:queue` (`REPEATS=n` to change the repeat count).
+
+## Three methodological corrections
+
+Each of these invalidated a figure the benchmark had already printed. They are
+recorded because the corrected numbers below only mean something alongside what
+they replaced.
+
+**Backpressure was reported for refusals that never happened.** Each submitter
+holds exactly one outstanding submission, so the queue can never exceed the
+submitter count: 64 submitters against a queue of 64 refuse nothing, however
+small the capacity looks in the configuration. Depth comes from pipelining, not
+from submitter count. Backpressure is now measured only by bursts fired without
+awaiting.
+
+**Single runs could not support the conclusions drawn from them.** Part 1 had
+already measured a 10–90% run-to-run spread on this container, and the
+one-submitter overhead duly came out as 20% in one run and 1% in the next. Every
+configuration is now repeated and reported as a median with its observed range,
+and **a difference smaller than the overlap between two ranges is reported as
+unmeasurable, not as a result.**
+
+**The submission overhead cannot be read from the direct-vs-bus medians**,
+because those ranges overlap too. It is taken from paired interleaving instead.
+
+## Results
+
+| benchmark | submitters | executions/s median (min–max) | attempted/s | engine service p50 | queue wait p50 | high-water |
+|---|---|---|---|---|---|---|
+| `direct-stage-a` | 0 | 89,165 (63,773–94,137) | 89,165 | 6.90 us | - | 0 |
+| `bus-noncrossing-1-submitters` | 1 | 62,471 (58,985–65,768) | 62,471 | 7.51 us | 1.07 us | 1 |
+| `bus-noncrossing-2-submitters` | 2 | 66,214 (52,219–70,179) | 66,214 | 7.44 us | 7.53 us | 2 |
+| `bus-noncrossing-4-submitters` | 4 | 65,247 (63,526–74,598) | 65,247 | 7.51 us | 17.14 us | 4 |
+| `bus-noncrossing-8-submitters` | 8 | 64,884 (59,186–73,385) | 64,884 | 7.84 us | 38.35 us | 8 |
+| `bus-noncrossing-16-submitters` | 16 | 70,605 (66,378–73,051) | 70,605 | 7.21 us | 76.51 us | 16 |
+| `bus-noncrossing-32-submitters` | 32 | 58,795 (55,160–67,180) | 58,795 | 8.08 us | 190.09 us | 32 |
+| `bus-noncrossing-64-submitters` | 64 | 64,565 (61,185–69,872) | 64,565 | 7.76 us | 551.30 us | 64 |
+| `bus-noncrossing-8-submitters-unobserved` | 8 | 70,215 (54,613–75,154) | 70,215 | - | - | 8 |
+| `bus-noncrossing-8-submitters-keyed` | 8 | 52,639 (45,706–62,647) | 52,639 | 7.72 us | 41.59 us | 8 |
+| `bus-duplicates-8-submitters` | 8 | 1,845 (1,706–1,865) | 576,697 | 7.27 us | 16.18 us | 8 |
+| `bus-mixed-8-submitters` | 8 | 69,081 (56,298–79,670) | 69,081 | 7.76 us | 35.34 us | 8 |
+| `burst-20000-into-capacity-64` | 20000 | 1,004 (948–1,343) | 313,730 | 11.51 us | 56.4 ms | 64 |
+| `burst-20000-into-capacity-1024` | 20000 | 14,745 (12,440–19,742) | 287,994 | 10.29 us | 57.8 ms | 1,024 |
+| `burst-20000-into-capacity-8192` | 20000 | 44,901 (43,782–48,245) | 109,622 | 7.90 us | 107.7 ms | 8,192 |
+| `burst-20000-into-capacity-32768` | 20000 | 49,129 (44,982–52,394) | 49,129 | 8.64 us | 207.4 ms | 20,000 |
+| `bus-yield-every-1` | 8 | 60,390 (55,178–64,090) | 60,390 | 7.88 us | 78.30 us | 8 |
+| `bus-yield-every-8` | 8 | 66,371 (57,771–73,327) | 66,371 | 7.68 us | 38.43 us | 8 |
+| `bus-yield-every-32` | 8 | 62,796 (60,254–70,224) | 62,796 | 7.93 us | 39.07 us | 8 |
+| `bus-yield-every-256` | 8 | 61,504 (47,643–68,491) | 61,504 | 7.96 us | 39.10 us | 8 |
+
+- **1 submitter**: direct 241.5 ms, bus 338.1 ms, difference 104.0 ms (43.1%, **5.20 µs/command**), bus slower in **20 of 20** pairs
+- **8 submitters**: direct 254.2 ms, bus 314.2 ms, difference 37.1 ms (14.6%, **1.85 µs/command**), bus slower in **18 of 20** pairs
+
+In the `burst-*` rows the submitters column shows the offered count, not a
+number of senders: a burst fires every submission without awaiting, so there is
+one logical sender with 20,000 outstanding. Those rows are the only ones in
+which the queue exceeds the submitter count, and the only ones that exercise
+backpressure.
+
+## What the submission layer costs — paired interleaving
+
+Comparing a block of direct runs against a block of bus runs does not work here:
+the ranges overlap completely. Alternating the two arms within one process
+cancels drift common to both, so the per-pair *difference* is measurable even
+when neither absolute figure is. Both arms execute the identical command
+sequence against a freshly funded engine, and the arm order is swapped on
+alternate pairs.
+
+
+repeats per configuration: 5; commit `556efd4`; node v22.23.5; 2 vCPU; total 55.5 s
+
+So roughly **3.35 µs is per-command scheduling** that amortises as the consumer
+drains batches, and roughly **1.85 µs is the bus's own work**. The
+near-unanimous pair counts (20/20 and 18/20) are the evidence that this is a
+real difference rather than noise; the medians alone are not.
+
+## What is measurable, and what is not
+
+**Submitter counts: no trend, and only one separation.** Adjacent counts are
+indistinguishable — their ranges overlap — and there is no monotonic trend
+across 1 → 64. The one pair that does separate is 1 submitter (58,985–65,768)
+against 16 (66,378–73,051), by about 600 commands/s, under 1%.
+
+An earlier run had all seven ranges overlapping, so **this separation is at the
+edge of what this container can resolve and should not be quoted as a
+throughput law.** It does point the same way as the paired measurement below:
+one submitter pays the full per-command scheduling cost, several amortise it
+across a drained batch. What is *not* in the data is any gain from concurrency
+beyond that — the engine is a single writer, and more submitters buy queue depth
+rather than matching throughput.
+
+**Not measurable: the timing instrumentation's own cost.** The unobserved
+8-submitter run's range overlaps the observed one's, so the three `hrtime` reads
+per command cost no more than the noise floor. This was measured rather than
+assumed, which is why the observer is opt-in.
+
+**Stable: engine service time, 7–8 µs in every configuration**, direct execution
+included. The submission layer does not slow the engine; it adds queue wait.
+
+**Structural: queue wait.** 1.07 µs at depth 1, rising to 196 ms at depth 20,000.
+It reports how deep the queue was, which is a property of the submitting loop,
+not of the exchange.
+
+## Duplicate service is the only path that can exceed the engine's rate
+
+The duplicate workload records 576,697 attempted submissions/s against 1,845
+executions/s — a factor of 313 — because 19,936 of 20,000 submissions were
+cached retries served without touching the engine.
+
+Reporting the first figure as throughput would inflate the headline by whatever
+duplicate rate a workload happens to carry. **A cached retry is not another
+processed order**, which is why attempted submissions, unique executions,
+accepted, rejected, refused, duplicates served and trades are recorded as seven
+separate rates rather than one.
+
+## A synchronous burst is admitted to exactly the queue capacity
+
+| capacity | offered | executed | refused | queue wait p50 |
+|---|---|---|---|---|
+| 64 | 20,000 | **64** | 19,936 | 56 ms |
+| 1,024 | 20,000 | **1,024** | 18,976 | 58 ms |
+| 8,192 | 20,000 | **8,192** | 11,808 | 108 ms |
+| 32,768 | 20,000 | 20,000 | 0 | 207 ms |
+
+Executed equals capacity exactly. Nothing drains while a burst is still pushing,
+because admission is synchronous and the consumer is scheduled on its own turn.
+
+This is the direct consequence of the scheduling fix, and the trade is worth
+stating in full: draining inline instead refuses nothing on such a burst, but
+blocks the event loop for the entire backlog — measured at 97 ms for 2,000
+commands, with the queue never exceeding one entry and the yield counter
+resetting on every re-entry, so no yield ever occurred. Responsiveness was
+chosen over burst admission.
+
+A network-fed server should not produce this shape, since each request arrives on
+its own I/O callback and the consumer interleaves between them. **That is an
+expectation to verify under a real HTTP front end, not something these figures
+establish.** Until then, queue capacity must be sized to the largest synchronous
+burst a caller can produce.
+
+## Limitations
+
+- Node is single-threaded. "Submitters" are logical senders interleaving on one
+  event loop, not threads or cores. No submitter count can raise the rate at
+  which commands match, because the engine is a single writer by construction.
+- **Nothing here is durable.** No write-ahead log, no database, no network, no
+  client. These are not client-facing throughput figures and must not be
+  compared with the previous implementation's durable numbers.
+- `queueWait`, `engineService` and `admissionToCompletion` are measured inside
+  the consumer. They exclude the caller's own promise settlement and the
+  macrotask a submission waits for before any drain begins, so
+  `admissionToCompletion` is **not** the latency a caller observes. The paired
+  wall-clock difference is the honest end-to-end cost.
+- Shared virtualised container with 2 vCPUs. Absolute figures are not
+  reproducible elsewhere; the comparisons within one run are the useful part.
+- The mixed workload's cancellations target order ids that may already be filled
+  or cancelled, so a share of them are legitimately rejected. Accepted and
+  rejected are counted separately; neither is an error.
+- Every run asserts the Stage A invariants afterwards and throws if any fail, so
+  no figure above was produced by an engine in a broken state.
