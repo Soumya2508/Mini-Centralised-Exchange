@@ -86,7 +86,7 @@ function percentile(sorted: readonly number[], q: number): number {
   return sorted[idx] as number;
 }
 
-function summarise(samplesNs: readonly number[], basis: Stats["percentileBasis"]): Stats {
+export function summarise(samplesNs: readonly number[], basis: Stats["percentileBasis"]): Stats {
   const n = samplesNs.length;
   const sorted = [...samplesNs].sort((a, b) => a - b);
   const mean = samplesNs.reduce((a, b) => a + b, 0) / n;

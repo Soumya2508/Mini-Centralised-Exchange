@@ -43,6 +43,8 @@
  */
 
 import { ExchangeEngine, type ExecutionOutcome, type DiagnosticSnapshot } from "../engine/ExchangeEngine.js";
+import { hrtime } from "node:process";
+
 import { validateTradingCommand, validateAdminCommand } from "../domain/validate.js";
 import type { ResolvedTransaction, Counters } from "../engine/Planner.js";
 import type { BalanceView, UserId } from "../state/Accounts.js";
@@ -139,7 +141,32 @@ export interface SubmitRequest {
   readonly idempotencyKey?: string;
 }
 
+/**
+ * One execution, timed. Supplied to an observer if the bus was given one.
+ *
+ * `admittedAt` is taken when the command enters the queue and `startedAt`
+ * immediately before the engine call, so their difference is the real queue
+ * wait - the time the command spent behind others, including the macrotask
+ * yields of the consumer. `finishedAt` is taken after the engine returns, so
+ * the service time excludes everything the bus does around it.
+ */
+export interface ExecutionSample {
+  readonly admittedAt: bigint;
+  readonly startedAt: bigint;
+  readonly finishedAt: bigint;
+  readonly status: SubmissionOutcome["status"];
+  readonly trades: number;
+}
+
 export interface BusOptions {
+  /**
+   * Opt-in timing. Three `hrtime.bigint()` reads per command are not free, so
+   * they are taken ONLY when an observer is present - without one the hot path
+   * pays a single branch. The benchmark measures the instrumentation's own
+   * cost by running the same workload with and without it rather than assuming
+   * it is negligible.
+   */
+  readonly observer?: (sample: ExecutionSample) => void;
   /** Maximum commands awaiting execution. Default 1024. */
   readonly queueCapacity?: number;
   /** Maximum distinct idempotency keys retained. Default 10000. */
@@ -171,6 +198,8 @@ interface QueueEntry {
   /** The scoped key, when the submission carried one. */
   readonly scoped: string | null;
   readonly settle: (outcome: SubmissionOutcome) => void;
+  /** Zero when the bus has no observer, in which case no clock was read. */
+  readonly admittedAt: bigint;
 }
 
 /**
@@ -193,6 +222,7 @@ export class CommandBus {
   readonly #registry = new Map<string, RegistryEntry>();
   readonly #registryCapacity: number;
   readonly #yieldEvery: number;
+  readonly #observer: ((sample: ExecutionSample) => void) | null;
 
   #draining = false;
   #shuttingDown = false;
@@ -217,6 +247,7 @@ export class CommandBus {
     const y = options.yieldEvery ?? 32;
     if (!Number.isSafeInteger(y) || y < 1) throw new RangeError("yieldEvery must be a positive safe integer");
     this.#yieldEvery = y;
+    this.#observer = options.observer ?? null;
   }
 
   // ── Submission ──
@@ -338,7 +369,10 @@ export class CommandBus {
         resolve(outcome);
       };
 
-      const admitted = this.#queue.push({ raw, domain, scoped, settle });
+      const admitted = this.#queue.push({
+        raw, domain, scoped, settle,
+        admittedAt: this.#observer ? hrtime.bigint() : 0n,
+      });
       if (!admitted) {
         // Queue full. The registry entry is removed by settle, so the key is
         // reusable - nothing was executed and no identifier was allocated.
@@ -391,7 +425,15 @@ export class CommandBus {
         if (entry === undefined) break;
 
         // ── One synchronous engine call. Nothing is awaited inside it. ──
+        const startedAt = this.#observer ? hrtime.bigint() : 0n;
         const outcome = this.#executeOne(entry);
+        if (this.#observer !== null) {
+          this.#observer({
+            admittedAt: entry.admittedAt, startedAt, finishedAt: hrtime.bigint(),
+            status: outcome.status,
+            trades: outcome.status === "accepted" ? outcome.transaction.trades.length : 0,
+          });
+        }
         this.#counters.executed++;
         this.#executionLog.push({ identity: String(entry.raw["kind"]), status: outcome.status });
         entry.settle(outcome);
