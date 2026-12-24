@@ -1,6 +1,6 @@
 # Component benchmarks
 
-Run with `npm run bench`, or `npm run bench -- orderbook` for one suite. Raw
+Two full runs are recorded below (A and B). Run with `npm run bench`, or `npm run bench -- orderbook` for one suite. Raw
 results land in `bench/results/<commit>-<timestamp>.json` and are never edited;
 every figure below is derived from a file in that directory.
 
@@ -25,7 +25,7 @@ design says it costs — and no other.
 | OS | Linux 6.18.44 |
 | Node | v22.23.5 |
 | V8 | 12.4.254.21-node.57 |
-| Commit | `26409b0` |
+| Commit | `f023f08` (run B) and `26409b0` (run A) |
 
 This is a **shared virtualised container**, not dedicated hardware. Absolute
 nanosecond figures will not reproduce elsewhere and should not be quoted as
@@ -74,22 +74,35 @@ vendored at `bench/baseline/OrderBook.c59692c.ts` with its exports renamed so
 both run in one process), with identical operations, identical projected
 records and an identical protocol:
 
-| K | corrected | baseline | speedup |
+Two independent runs are reported, because the difference between them is
+itself informative. Run A was taken on a working tree with uncommitted
+changes; run B on the clean tree at `f023f08`.
+
+| K | corrected (A / B) | baseline (A / B) | speedup (A / B) |
 |---:|---:|---:|---:|
-| 1 | 1.6 us | 1.1 us | 0.71x |
-| 10 | 7.6 us | 5.7 us | 0.76x |
-| 100 | 49.4 us | 37.5 us | 0.76x |
-| 500 | 260.3 us | 336.4 us | 1.29x |
-| 1,000 | 434.5 us | 809.1 us | 1.86x |
-| 2,000 | 1.12 ms | 3.36 ms | 2.99x |
-| 4,000 | 2.04 ms | 11.25 ms | **5.51x** |
+| 1 | 1.6 / 1.5 us | 1.1 / 1.3 us | 0.71x / 0.92x |
+| 10 | 7.6 / 7.4 us | 5.7 / 5.8 us | 0.76x / 0.79x |
+| 100 | 49.4 / 55.4 us | 37.5 / 55.0 us | 0.76x / 0.99x |
+| 500 | 260 / 231 us | 336 / 350 us | 1.29x / 1.52x |
+| 1,000 | 435 / 461 us | 809 / 979 us | 1.86x / 2.13x |
+| 2,000 | 1.12 / 0.89 ms | 3.36 / 2.95 ms | 2.99x / 3.33x |
+| 4,000 | 2.04 / 2.42 ms | 11.25 / 9.44 ms | **5.51x / 3.89x** |
 
 Log-log slope, by range (1.0 = linear, 2.0 = quadratic):
 
-| range | corrected | baseline |
+| range | corrected (A / B) | baseline (A / B) |
 |---|---:|---:|
-| K = 10 to 100 | 0.81 | 0.82 |
-| K = 1,000 to 4,000 | 1.12 | **1.90** |
+| K = 10 to 100 | 0.81 / 0.88 | 0.82 / 0.98 |
+| K = 1,000 to 4,000 | 1.12 / 1.20 | **1.90 / 1.63** |
+
+**What the two runs disagree about, and what they do not.** The headline
+speedup at K=4,000 moved from 5.51x to 3.89x, and the baseline's top-octave
+slope from 1.90 to 1.63. So the *magnitude* is not reproducible to better than
+about 40% on this hardware, and any single figure quoted from one run would be
+misleading. What both runs agree on, unambiguously: the baseline's slope is
+materially above 1 while the correction's sits at 1.1 to 1.2; the crossover is
+near K=500; and below K=100 the baseline is as fast or faster. Those are the
+claims this section supports. The 5.5x is not one of them.
 
 This is what an O(K²) term sitting above linear work looks like. At small K the
 linear work dominates and the two are indistinguishable. At large K the
@@ -131,11 +144,15 @@ not free, and it is not constant in operand size.
 
 ## 3. Accounts
 
-| operation | median |
+| operation | median (A / B) |
 |---|---:|
-| `balanceOf`, 100 accounts | 162 ns |
-| `balanceOf`, 10,000 accounts | 211 ns |
-| `balanceOf`, 100,000 accounts | 538 ns |
+| `balanceOf`, 100 accounts | 162 / 143 ns |
+| `balanceOf`, 10,000 accounts | 211 / 130 ns |
+| `balanceOf`, 100,000 accounts | 538 / 429 ns |
+
+(Run B puts 10,000 *below* 100, which is noise: those two points are within
+each other's spread and the suite should not be read as resolving them. The
+100,000 point is 3x the others in both runs, which is outside the noise.)
 
 **This contradicted its own hypothesis.** `balanceOf` is a `Map.get`, which
 should not care how large the Map is. The benchmark's own note predicted a flat
@@ -144,11 +161,11 @@ line and the measurement refused to be flat — 3.3x across the range.
 A control experiment settles it. Holding the Map fixed at 100,000 accounts and
 varying only the **working set**:
 
-| accounts in Map | hot subset touched | median |
+| accounts in Map | hot subset touched | median (A / B) |
 |---:|---:|---:|
-| 100,000 | 100 | 111 ns |
-| 100,000 | 1,000 | 133 ns |
-| 100,000 | 100,000 | 416 ns |
+| 100,000 | 100 | 111 / 108 ns |
+| 100,000 | 1,000 | 133 / 144 ns |
+| 100,000 | 100,000 | 416 / 443 ns |
 
 The Map's size is irrelevant; the number of distinct keys touched is
 everything. The growth is the memory hierarchy, not the algorithm, and the
@@ -184,15 +201,18 @@ Batch staging is linear: 1.99 us at 1 creation, 14.9 us at 10, 210 us at 100,
 P=10,000, for both existing and new levels — because staging only validates.
 The structural cost is paid at commit, and that is where it shows up:
 
-| commit | P=100 | P=10,000 |
-|---|---:|---:|
-| insert into an **existing** level | 292 ns | 352 ns |
-| insert creating a **new** level | 614 ns | 2.62 us |
+| commit | P=100 (A / B) | P=10,000 (A / B) | growth |
+|---|---:|---:|---:|
+| insert into an **existing** level | 292 / 343 ns | 352 / 496 ns | 1.2x / 1.45x |
+| insert creating a **new** level | 614 / 809 ns | 2.62 / 1.93 us | 4.3x / 2.4x |
 
-The existing-level path is flat — a map lookup and a list append. The new-level
-path grows with P, because the price must be spliced into a sorted array. This
-is precisely the cost the corrected complexity documentation now states, and it
-had previously been described as O(1).
+The existing-level path is *near*-flat rather than flat: it grew 1.2x in run A
+and 1.45x in run B across a hundredfold increase in P, which is residual cache
+behaviour over a larger structure, not a search. The new-level path grew 2.4x
+to 4.3x over the same range, because the price must be spliced into a sorted
+array. The gap between the two paths is the point, and it is consistent across
+both runs. This is the cost the corrected complexity documentation now states;
+it had previously been described as O(1).
 
 Cancellation shows the same split: 2.17 us to stage a removal whose level
 survives, 2.01 us to commit one that empties its level and splices the price
@@ -205,14 +225,14 @@ walk the queue, as the linked-list design requires.
 **Lazy traversal is proportional to what it consumes**, not to what exists.
 Walking a book of 50,000 resting orders:
 
-| orders taken | median |
+| orders taken | median (A / B) |
 |---:|---:|
-| 1 | 191 ns |
-| 10 | 717 ns |
-| 100 | 6.33 us |
+| 1 | 191 / 293 ns |
+| 10 | 717 / 801 ns |
+| 100 | 6.33 / 5.98 us |
 
-against `snapshot("buy")` over 10,000 levels at **2.70 ms** — roughly 400x the
-cost of walking 100 orders. This is the measurement that justifies `walk`
+against `snapshot("buy")` over 10,000 levels at **2.70 ms / 3.11 ms** — roughly
+400x to 500x the cost of walking 100 orders. This is the measurement that justifies `walk`
 existing at all, and the reason the planner must use it rather than
 `snapshot`.
 
@@ -223,8 +243,11 @@ existing at all, and the reason the planner must use it rather than
 1. No figure here is an exchange throughput number, and none can become one by
    arithmetic. Throughput requires the Engine, durability and I/O, none of
    which exist yet.
-2. Absolute figures belong to this container. Ratios within a run travel; the
-   nanoseconds do not.
+2. Absolute figures belong to this container, and not very firmly: two runs of
+   the same suite on the same box disagreed by up to 40% on the headline
+   speedup. Both runs are reported above rather than the prettier one. Ratios
+   within a run travel further than nanoseconds, and a direction that holds
+   across both runs travels furthest.
 3. Several measurements are flagged noisy (relative standard deviation above
    25%) on 2 shared vCPUs. They are reported rather than re-run until they
    looked tidy, and they should be read as order-of-magnitude.
