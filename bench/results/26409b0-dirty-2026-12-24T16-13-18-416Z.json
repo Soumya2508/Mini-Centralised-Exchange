@@ -1,0 +1,411 @@
+{
+  "environment": {
+    "commit": "26409b0-dirty",
+    "nodeVersion": "v22.23.5",
+    "v8Version": "12.4.254.21-node.57",
+    "platform": "linux",
+    "arch": "x64",
+    "cpuModel": "Intel(R) Xeon(R) Processor @ 2.10GHz",
+    "cpuCount": 2,
+    "totalMemoryGiB": "7.8",
+    "osRelease": "6.18.44-fc-v5705",
+    "capturedAt": "2026-12-24T16:13:15.252Z"
+  },
+  "wallClockSeconds": 3.164,
+  "limitations": [
+    "Shared virtualised container with 2 vCPUs, not dedicated hardware. Absolute figures are not reproducible elsewhere; relative comparisons within one run are the useful part.",
+    "Components measured in isolation. No I/O, no durability, no network, no concurrency, no engine. These are NOT exchange throughput figures.",
+    "Single process, single thread, warm JIT. Cold-start and GC-pause behaviour is not characterised.",
+    "Throughput-mode benchmarks time a batch and divide, so they report a mean and a spread across runs, not per-operation percentiles. Percentiles appear only for latency-mode benchmarks, where each sample was timed individually.",
+    "Setup allocates state for every sample before timing begins, so throughput-mode heap deltas reflect that allocation, not the operation."
+  ],
+  "results": [
+    {
+      "name": "balanceOf, 100 accounts",
+      "group": "Accounts lookup",
+      "mode": "throughput",
+      "config": {
+        "accounts": 100
+      },
+      "warmupIterations": 1000,
+      "runs": 15,
+      "innerIterations": 4000,
+      "totalDurationMs": 16.084199,
+      "cpuUserMs": 21.35,
+      "cpuSystemMs": 0.017,
+      "heapUsedDeltaBytes": -84392,
+      "stats": {
+        "samples": 15,
+        "percentileBasis": "run means",
+        "meanNs": 241.62809999999996,
+        "minNs": 113.64375,
+        "p50Ns": 148.3515,
+        "p95Ns": 622.4145,
+        "p99Ns": 622.4145,
+        "maxNs": 622.4145,
+        "stdDevNs": 158.2569770467693,
+        "relativeStdDev": 0.6549609794836334,
+        "opsPerSecond": 6740747.481488223
+      },
+      "note": "Expected flat: a Map lookup is independent of account count."
+    },
+    {
+      "name": "balanceOf, 10,000 accounts",
+      "group": "Accounts lookup",
+      "mode": "throughput",
+      "config": {
+        "accounts": 10000
+      },
+      "warmupIterations": 1000,
+      "runs": 15,
+      "innerIterations": 4000,
+      "totalDurationMs": 21.28103,
+      "cpuUserMs": 23.534,
+      "cpuSystemMs": 0,
+      "heapUsedDeltaBytes": 2750728,
+      "stats": {
+        "samples": 15,
+        "percentileBasis": "run means",
+        "meanNs": 328.6957333333333,
+        "minNs": 183.88625,
+        "p50Ns": 277.9825,
+        "p95Ns": 803.64925,
+        "p99Ns": 803.64925,
+        "maxNs": 803.64925,
+        "stdDevNs": 156.48012360553622,
+        "relativeStdDev": 0.47606375056547606,
+        "opsPerSecond": 3597348.753968325
+      },
+      "note": "Expected flat: a Map lookup is independent of account count."
+    },
+    {
+      "name": "balanceOf, 100,000 accounts",
+      "group": "Accounts lookup",
+      "mode": "throughput",
+      "config": {
+        "accounts": 100000
+      },
+      "warmupIterations": 1000,
+      "runs": 15,
+      "innerIterations": 4000,
+      "totalDurationMs": 53.959196,
+      "cpuUserMs": 62.232,
+      "cpuSystemMs": 0,
+      "heapUsedDeltaBytes": 6593360,
+      "stats": {
+        "samples": 15,
+        "percentileBasis": "run means",
+        "meanNs": 881.1198666666666,
+        "minNs": 575.49325,
+        "p50Ns": 713.9365,
+        "p95Ns": 2124.19875,
+        "p99Ns": 2124.19875,
+        "maxNs": 2124.19875,
+        "stdDevNs": 398.59348104390637,
+        "relativeStdDev": 0.4523714605957204,
+        "opsPerSecond": 1400684.7947961758
+      },
+      "note": "Expected flat: a Map lookup is independent of account count."
+    },
+    {
+      "name": "balanceOf, 100,000 accounts, 100 hot",
+      "group": "Accounts lookup (working-set control)",
+      "mode": "throughput",
+      "config": {
+        "accounts": 100000,
+        "workingSet": 100
+      },
+      "warmupIterations": 1000,
+      "runs": 15,
+      "innerIterations": 50000,
+      "totalDurationMs": 98.904444,
+      "cpuUserMs": 98.221,
+      "cpuSystemMs": 8.044,
+      "heapUsedDeltaBytes": 3659912,
+      "stats": {
+        "samples": 15,
+        "percentileBasis": "run means",
+        "meanNs": 120.082124,
+        "minNs": 101.72136,
+        "p50Ns": 110.83392,
+        "p95Ns": 193.04174,
+        "p99Ns": 193.04174,
+        "maxNs": 193.04174,
+        "stdDevNs": 24.699673728800228,
+        "relativeStdDev": 0.20568984713161995,
+        "opsPerSecond": 9022508.63273626
+      },
+      "note": "Map size fixed at 100,000; only the touched subset varies."
+    },
+    {
+      "name": "balanceOf, 100,000 accounts, 1,000 hot",
+      "group": "Accounts lookup (working-set control)",
+      "mode": "throughput",
+      "config": {
+        "accounts": 100000,
+        "workingSet": 1000
+      },
+      "warmupIterations": 1000,
+      "runs": 15,
+      "innerIterations": 50000,
+      "totalDurationMs": 110.18568,
+      "cpuUserMs": 112.254,
+      "cpuSystemMs": 0,
+      "heapUsedDeltaBytes": 1789824,
+      "stats": {
+        "samples": 15,
+        "percentileBasis": "run means",
+        "meanNs": 136.44552000000002,
+        "minNs": 126.3823,
+        "p50Ns": 133.32084,
+        "p95Ns": 149.35564,
+        "p99Ns": 149.35564,
+        "maxNs": 149.35564,
+        "stdDevNs": 7.808863248475201,
+        "relativeStdDev": 0.057230631305998175,
+        "opsPerSecond": 7500702.815853845
+      },
+      "note": "Map size fixed at 100,000; only the touched subset varies."
+    },
+    {
+      "name": "balanceOf, 100,000 accounts, 100,000 hot",
+      "group": "Accounts lookup (working-set control)",
+      "mode": "throughput",
+      "config": {
+        "accounts": 100000,
+        "workingSet": 100000
+      },
+      "warmupIterations": 1000,
+      "runs": 15,
+      "innerIterations": 50000,
+      "totalDurationMs": 318.806003,
+      "cpuUserMs": 320.755,
+      "cpuSystemMs": 3.504,
+      "heapUsedDeltaBytes": -5068936,
+      "stats": {
+        "samples": 15,
+        "percentileBasis": "run means",
+        "meanNs": 415.10341333333344,
+        "minNs": 354.53344,
+        "p50Ns": 415.95564,
+        "p95Ns": 493.14424,
+        "p99Ns": 493.14424,
+        "maxNs": 493.14424,
+        "stdDevNs": 37.65757692533544,
+        "relativeStdDev": 0.09071854317684426,
+        "opsPerSecond": 2404102.5143931215
+      },
+      "note": "Map size fixed at 100,000; only the touched subset varies."
+    },
+    {
+      "name": "stageTrade, 1 account(s) affected",
+      "group": "Accounts staging",
+      "mode": "throughput",
+      "config": {
+        "accounts": 100000,
+        "affected": 1
+      },
+      "warmupIterations": 1000,
+      "runs": 15,
+      "innerIterations": 2000,
+      "totalDurationMs": 56.566817,
+      "cpuUserMs": 78.556,
+      "cpuSystemMs": 13.457,
+      "heapUsedDeltaBytes": -202240,
+      "stats": {
+        "samples": 15,
+        "percentileBasis": "run means",
+        "meanNs": 1863.3663666666664,
+        "minNs": 643.2925,
+        "p50Ns": 1017.473,
+        "p95Ns": 6535.9805,
+        "p99Ns": 6535.9805,
+        "maxNs": 6535.9805,
+        "stdDevNs": 1817.586325675413,
+        "relativeStdDev": 0.9754315405653972,
+        "opsPerSecond": 982827.0627328686
+      },
+      "note": "Staged batches are never committed, so the state does not drift."
+    },
+    {
+      "name": "stageTrade, 10 account(s) affected",
+      "group": "Accounts staging",
+      "mode": "throughput",
+      "config": {
+        "accounts": 100000,
+        "affected": 10
+      },
+      "warmupIterations": 1000,
+      "runs": 15,
+      "innerIterations": 2000,
+      "totalDurationMs": 207.171874,
+      "cpuUserMs": 215.294,
+      "cpuSystemMs": 3.819,
+      "heapUsedDeltaBytes": 21744800,
+      "stats": {
+        "samples": 15,
+        "percentileBasis": "run means",
+        "meanNs": 6893.452633333333,
+        "minNs": 3391.2275,
+        "p50Ns": 7115.8645,
+        "p95Ns": 11273.483,
+        "p99Ns": 11273.483,
+        "maxNs": 11273.483,
+        "stdDevNs": 2568.0972805591396,
+        "relativeStdDev": 0.37254151397821883,
+        "opsPerSecond": 140531.06266989766
+      },
+      "note": "Staged batches are never committed, so the state does not drift."
+    },
+    {
+      "name": "stageTrade, 100 account(s) affected",
+      "group": "Accounts staging",
+      "mode": "latency",
+      "config": {
+        "accounts": 100000,
+        "affected": 100
+      },
+      "warmupIterations": 300,
+      "runs": 1,
+      "innerIterations": 300,
+      "totalDurationMs": 23.190422,
+      "cpuUserMs": 23.203,
+      "cpuSystemMs": 0,
+      "heapUsedDeltaBytes": 8912512,
+      "stats": {
+        "samples": 300,
+        "percentileBasis": "individual operations",
+        "meanNs": 76921.65,
+        "minNs": 57787,
+        "p50Ns": 73134,
+        "p95Ns": 110692,
+        "p99Ns": 123997,
+        "maxNs": 152247,
+        "stdDevNs": 15982.68345306362,
+        "relativeStdDev": 0.20777873918543896,
+        "opsPerSecond": 13673.530779117784
+      },
+      "note": "Staged batches are never committed, so the state does not drift."
+    },
+    {
+      "name": "stageTrade, 1000 account(s) affected",
+      "group": "Accounts staging",
+      "mode": "latency",
+      "config": {
+        "accounts": 100000,
+        "affected": 1000
+      },
+      "warmupIterations": 120,
+      "runs": 1,
+      "innerIterations": 120,
+      "totalDurationMs": 150.662874,
+      "cpuUserMs": 135.784,
+      "cpuSystemMs": 12.112,
+      "heapUsedDeltaBytes": 7991544,
+      "stats": {
+        "samples": 120,
+        "percentileBasis": "individual operations",
+        "meanNs": 1252379.6,
+        "minNs": 993597,
+        "p50Ns": 1175926,
+        "p95Ns": 1523042,
+        "p99Ns": 3669447,
+        "maxNs": 4244926,
+        "stdDevNs": 439357.3440440103,
+        "relativeStdDev": 0.3508180299679189,
+        "opsPerSecond": 850.3936472192978
+      },
+      "note": "Staged batches are never committed, so the state does not drift."
+    },
+    {
+      "name": "commit, 1 account(s) affected",
+      "group": "Accounts commit",
+      "mode": "latency",
+      "config": {
+        "accounts": 100000,
+        "affected": 1
+      },
+      "warmupIterations": 400,
+      "runs": 1,
+      "innerIterations": 400,
+      "totalDurationMs": 1.71679,
+      "cpuUserMs": 1.726,
+      "cpuSystemMs": 0,
+      "heapUsedDeltaBytes": 102632,
+      "stats": {
+        "samples": 400,
+        "percentileBasis": "individual operations",
+        "meanNs": 646.5625,
+        "minNs": 275,
+        "p50Ns": 580,
+        "p95Ns": 1209,
+        "p99Ns": 1965,
+        "maxNs": 2237,
+        "stdDevNs": 287.77017929895027,
+        "relativeStdDev": 0.4450771260302759,
+        "opsPerSecond": 1724137.9310344828
+      },
+      "note": "Setup cost (staging) is excluded from the timing."
+    },
+    {
+      "name": "commit, 100 account(s) affected",
+      "group": "Accounts commit",
+      "mode": "latency",
+      "config": {
+        "accounts": 100000,
+        "affected": 100
+      },
+      "warmupIterations": 400,
+      "runs": 1,
+      "innerIterations": 400,
+      "totalDurationMs": 71.781618,
+      "cpuUserMs": 75.059,
+      "cpuSystemMs": 0,
+      "heapUsedDeltaBytes": 12369328,
+      "stats": {
+        "samples": 400,
+        "percentileBasis": "individual operations",
+        "meanNs": 16202.8575,
+        "minNs": 13184,
+        "p50Ns": 15251,
+        "p95Ns": 19774,
+        "p99Ns": 39184,
+        "maxNs": 63573,
+        "stdDevNs": 5025.75542154548,
+        "relativeStdDev": 0.3101771043499877,
+        "opsPerSecond": 65569.4708543702
+      },
+      "note": "Setup cost (staging) is excluded from the timing."
+    },
+    {
+      "name": "commit, 1000 account(s) affected",
+      "group": "Accounts commit",
+      "mode": "latency",
+      "config": {
+        "accounts": 100000,
+        "affected": 1000
+      },
+      "warmupIterations": 120,
+      "runs": 1,
+      "innerIterations": 120,
+      "totalDurationMs": 298.894926,
+      "cpuUserMs": 301.38,
+      "cpuSystemMs": 7.969,
+      "heapUsedDeltaBytes": 21725856,
+      "stats": {
+        "samples": 120,
+        "percentileBasis": "individual operations",
+        "meanNs": 785029.1916666667,
+        "minNs": 516557,
+        "p50Ns": 652899,
+        "p95Ns": 750042,
+        "p99Ns": 8404395,
+        "maxNs": 8507147,
+        "stdDevNs": 1000487.5458925953,
+        "relativeStdDev": 1.274459034788881,
+        "opsPerSecond": 1531.630466580589
+      },
+      "note": "Setup cost (staging) is excluded from the timing."
+    }
+  ]
+}

@@ -1,0 +1,1084 @@
+{
+  "environment": {
+    "commit": "26409b0-dirty",
+    "nodeVersion": "v22.23.5",
+    "v8Version": "12.4.254.21-node.57",
+    "platform": "linux",
+    "arch": "x64",
+    "cpuModel": "Intel(R) Xeon(R) Processor @ 2.10GHz",
+    "cpuCount": 2,
+    "totalMemoryGiB": "7.8",
+    "osRelease": "6.18.44-fc-v5705",
+    "capturedAt": "2026-12-24T16:13:57.796Z"
+  },
+  "wallClockSeconds": 13.939,
+  "limitations": [
+    "Shared virtualised container with 2 vCPUs, not dedicated hardware. Absolute figures are not reproducible elsewhere; relative comparisons within one run are the useful part.",
+    "Components measured in isolation. No I/O, no durability, no network, no concurrency, no engine. These are NOT exchange throughput figures.",
+    "Single process, single thread, warm JIT. Cold-start and GC-pause behaviour is not characterised.",
+    "Throughput-mode benchmarks time a batch and divide, so they report a mean and a spread across runs, not per-operation percentiles. Percentiles appear only for latency-mode benchmarks, where each sample was timed individually.",
+    "Setup allocates state for every sample before timing begins, so throughput-mode heap deltas reflect that allocation, not the operation."
+  ],
+  "results": [
+    {
+      "name": "stage insert into EXISTING level, P=10",
+      "group": "OrderBook insertion",
+      "mode": "throughput",
+      "config": {
+        "levels": 10,
+        "perLevel": 10,
+        "resting": 101
+      },
+      "warmupIterations": 1000,
+      "runs": 15,
+      "innerIterations": 4000,
+      "totalDurationMs": 351.969897,
+      "cpuUserMs": 425.07,
+      "cpuSystemMs": 42.964,
+      "heapUsedDeltaBytes": 28694256,
+      "stats": {
+        "samples": 15,
+        "percentileBasis": "run means",
+        "meanNs": 2556.2239,
+        "minNs": 1090.39875,
+        "p50Ns": 2578.93925,
+        "p95Ns": 5257.4085,
+        "p99Ns": 5257.4085,
+        "maxNs": 5257.4085,
+        "stdDevNs": 1162.1370354813323,
+        "relativeStdDev": 0.45463037705004333,
+        "opsPerSecond": 387756.32268189336
+      },
+      "note": "Validation only; never committed, so P stays fixed."
+    },
+    {
+      "name": "stage insert creating a NEW level, P=10",
+      "group": "OrderBook insertion",
+      "mode": "throughput",
+      "config": {
+        "levels": 10,
+        "perLevel": 10,
+        "resting": 101
+      },
+      "warmupIterations": 1000,
+      "runs": 15,
+      "innerIterations": 4000,
+      "totalDurationMs": 358.731784,
+      "cpuUserMs": 443.887,
+      "cpuSystemMs": 12.681,
+      "heapUsedDeltaBytes": -11550248,
+      "stats": {
+        "samples": 15,
+        "percentileBasis": "run means",
+        "meanNs": 2578.7133666666673,
+        "minNs": 1483.49275,
+        "p50Ns": 2307.5515,
+        "p95Ns": 3873.545,
+        "p99Ns": 3873.545,
+        "maxNs": 3873.545,
+        "stdDevNs": 829.647906518376,
+        "relativeStdDev": 0.3217294008875469,
+        "opsPerSecond": 433359.77550230187
+      },
+      "note": "Staging cost only. The sorted-array splice is paid at COMMIT, not here."
+    },
+    {
+      "name": "stage insert into EXISTING level, P=100",
+      "group": "OrderBook insertion",
+      "mode": "throughput",
+      "config": {
+        "levels": 100,
+        "perLevel": 10,
+        "resting": 1001
+      },
+      "warmupIterations": 1000,
+      "runs": 15,
+      "innerIterations": 4000,
+      "totalDurationMs": 344.492596,
+      "cpuUserMs": 440.566,
+      "cpuSystemMs": 0,
+      "heapUsedDeltaBytes": 21011592,
+      "stats": {
+        "samples": 15,
+        "percentileBasis": "run means",
+        "meanNs": 2634.3875833333336,
+        "minNs": 1687.50125,
+        "p50Ns": 2026.29325,
+        "p95Ns": 4061.0685,
+        "p99Ns": 4061.0685,
+        "maxNs": 4061.0685,
+        "stdDevNs": 877.2595372414344,
+        "relativeStdDev": 0.3330032159244478,
+        "opsPerSecond": 493511.98302614887
+      },
+      "note": "Validation only; never committed, so P stays fixed."
+    },
+    {
+      "name": "stage insert creating a NEW level, P=100",
+      "group": "OrderBook insertion",
+      "mode": "throughput",
+      "config": {
+        "levels": 100,
+        "perLevel": 10,
+        "resting": 1001
+      },
+      "warmupIterations": 1000,
+      "runs": 15,
+      "innerIterations": 4000,
+      "totalDurationMs": 336.606867,
+      "cpuUserMs": 421.599,
+      "cpuSystemMs": 14.272,
+      "heapUsedDeltaBytes": -10735304,
+      "stats": {
+        "samples": 15,
+        "percentileBasis": "run means",
+        "meanNs": 2737.0258166666667,
+        "minNs": 1232.082,
+        "p50Ns": 2065.082,
+        "p95Ns": 6509.80925,
+        "p99Ns": 6509.80925,
+        "maxNs": 6509.80925,
+        "stdDevNs": 1375.9568541124045,
+        "relativeStdDev": 0.502719720703306,
+        "opsPerSecond": 484242.2722196988
+      },
+      "note": "Staging cost only. The sorted-array splice is paid at COMMIT, not here."
+    },
+    {
+      "name": "stage insert into EXISTING level, P=1,000",
+      "group": "OrderBook insertion",
+      "mode": "throughput",
+      "config": {
+        "levels": 1000,
+        "perLevel": 10,
+        "resting": 10001
+      },
+      "warmupIterations": 1000,
+      "runs": 15,
+      "innerIterations": 4000,
+      "totalDurationMs": 401.915792,
+      "cpuUserMs": 459.477,
+      "cpuSystemMs": 11.814,
+      "heapUsedDeltaBytes": 34961472,
+      "stats": {
+        "samples": 15,
+        "percentileBasis": "run means",
+        "meanNs": 3129.32295,
+        "minNs": 1891.4915,
+        "p50Ns": 2564.756,
+        "p95Ns": 6047.6495,
+        "p99Ns": 6047.6495,
+        "maxNs": 6047.6495,
+        "stdDevNs": 1178.5536720143757,
+        "relativeStdDev": 0.37661618530435653,
+        "opsPerSecond": 389900.6377214831
+      },
+      "note": "Validation only; never committed, so P stays fixed."
+    },
+    {
+      "name": "stage insert creating a NEW level, P=1,000",
+      "group": "OrderBook insertion",
+      "mode": "throughput",
+      "config": {
+        "levels": 1000,
+        "perLevel": 10,
+        "resting": 10001
+      },
+      "warmupIterations": 1000,
+      "runs": 15,
+      "innerIterations": 4000,
+      "totalDurationMs": 414.721815,
+      "cpuUserMs": 496.02,
+      "cpuSystemMs": 7.131,
+      "heapUsedDeltaBytes": -30181656,
+      "stats": {
+        "samples": 15,
+        "percentileBasis": "run means",
+        "meanNs": 2516.6782833333336,
+        "minNs": 1374.01975,
+        "p50Ns": 2295.1335,
+        "p95Ns": 4920.95825,
+        "p99Ns": 4920.95825,
+        "maxNs": 4920.95825,
+        "stdDevNs": 1079.9285896879123,
+        "relativeStdDev": 0.42910871716886667,
+        "opsPerSecond": 435704.502592115
+      },
+      "note": "Staging cost only. The sorted-array splice is paid at COMMIT, not here."
+    },
+    {
+      "name": "stage insert into EXISTING level, P=10,000",
+      "group": "OrderBook insertion",
+      "mode": "throughput",
+      "config": {
+        "levels": 10000,
+        "perLevel": 10,
+        "resting": 100001
+      },
+      "warmupIterations": 1000,
+      "runs": 15,
+      "innerIterations": 4000,
+      "totalDurationMs": 421.892397,
+      "cpuUserMs": 536.77,
+      "cpuSystemMs": 8.172,
+      "heapUsedDeltaBytes": -8666760,
+      "stats": {
+        "samples": 15,
+        "percentileBasis": "run means",
+        "meanNs": 2873.9347333333335,
+        "minNs": 1696.3455,
+        "p50Ns": 2394.5005,
+        "p95Ns": 4674.53625,
+        "p99Ns": 4674.53625,
+        "maxNs": 4674.53625,
+        "stdDevNs": 956.8866678620892,
+        "relativeStdDev": 0.33295351378847915,
+        "opsPerSecond": 417623.6338225864
+      },
+      "note": "Validation only; never committed, so P stays fixed."
+    },
+    {
+      "name": "stage insert creating a NEW level, P=10,000",
+      "group": "OrderBook insertion",
+      "mode": "throughput",
+      "config": {
+        "levels": 10000,
+        "perLevel": 10,
+        "resting": 100001
+      },
+      "warmupIterations": 1000,
+      "runs": 15,
+      "innerIterations": 4000,
+      "totalDurationMs": 443.289744,
+      "cpuUserMs": 532.191,
+      "cpuSystemMs": 8.181,
+      "heapUsedDeltaBytes": 26739568,
+      "stats": {
+        "samples": 15,
+        "percentileBasis": "run means",
+        "meanNs": 3501.4717333333333,
+        "minNs": 1892.74225,
+        "p50Ns": 2843.026,
+        "p95Ns": 5020.71975,
+        "p99Ns": 5020.71975,
+        "maxNs": 5020.71975,
+        "stdDevNs": 1218.044060355729,
+        "relativeStdDev": 0.34786631254514644,
+        "opsPerSecond": 351737.9017989987
+      },
+      "note": "Staging cost only. The sorted-array splice is paid at COMMIT, not here."
+    },
+    {
+      "name": "commit insert into EXISTING level, P=100",
+      "group": "OrderBook commit",
+      "mode": "latency",
+      "config": {
+        "levels": 100,
+        "resting": 1001
+      },
+      "warmupIterations": 500,
+      "runs": 1,
+      "innerIterations": 500,
+      "totalDurationMs": 1.819814,
+      "cpuUserMs": 1.833,
+      "cpuSystemMs": 0,
+      "heapUsedDeltaBytes": 2476352,
+      "stats": {
+        "samples": 500,
+        "percentileBasis": "individual operations",
+        "meanNs": 513.08,
+        "minNs": 200,
+        "p50Ns": 404,
+        "p95Ns": 803,
+        "p99Ns": 984,
+        "maxNs": 20693,
+        "stdDevNs": 1056.550476598255,
+        "relativeStdDev": 2.0592314582487234,
+        "opsPerSecond": 2475247.5247524753
+      },
+      "note": "Map lookup then list append. Expected flat in P."
+    },
+    {
+      "name": "commit insert into EXISTING level, P=10,000",
+      "group": "OrderBook commit",
+      "mode": "latency",
+      "config": {
+        "levels": 10000,
+        "resting": 100001
+      },
+      "warmupIterations": 500,
+      "runs": 1,
+      "innerIterations": 500,
+      "totalDurationMs": 2.20776,
+      "cpuUserMs": 2.151,
+      "cpuSystemMs": 0.071,
+      "heapUsedDeltaBytes": 2477136,
+      "stats": {
+        "samples": 500,
+        "percentileBasis": "individual operations",
+        "meanNs": 534.586,
+        "minNs": 230,
+        "p50Ns": 414,
+        "p95Ns": 812,
+        "p99Ns": 1059,
+        "maxNs": 20449,
+        "stdDevNs": 1131.9955612121453,
+        "relativeStdDev": 2.117518156502687,
+        "opsPerSecond": 2415458.9371980675
+      },
+      "note": "Map lookup then list append. Expected flat in P."
+    },
+    {
+      "name": "commit insert creating a NEW level, P=100",
+      "group": "OrderBook commit",
+      "mode": "latency",
+      "config": {
+        "levelsAtStart": 100,
+        "levelsAtEnd": 500,
+        "driftPercent": 400
+      },
+      "warmupIterations": 400,
+      "runs": 1,
+      "innerIterations": 400,
+      "totalDurationMs": 3.517186,
+      "cpuUserMs": 1.809,
+      "cpuSystemMs": 0.061,
+      "heapUsedDeltaBytes": 2112696,
+      "stats": {
+        "samples": 400,
+        "percentileBasis": "individual operations",
+        "meanNs": 2459.005,
+        "minNs": 407,
+        "p50Ns": 726,
+        "p95Ns": 1392,
+        "p99Ns": 11746,
+        "maxNs": 598987,
+        "stdDevNs": 29895.16657764217,
+        "relativeStdDev": 12.157424070972677,
+        "opsPerSecond": 1377410.4683195592
+      },
+      "note": "Binary search plus an array splice. P grows by 400 over the run."
+    },
+    {
+      "name": "commit insert creating a NEW level, P=10,000",
+      "group": "OrderBook commit",
+      "mode": "latency",
+      "config": {
+        "levelsAtStart": 10000,
+        "levelsAtEnd": 10400,
+        "driftPercent": 4
+      },
+      "warmupIterations": 400,
+      "runs": 1,
+      "innerIterations": 400,
+      "totalDurationMs": 2.798962,
+      "cpuUserMs": 3.279,
+      "cpuSystemMs": 0,
+      "heapUsedDeltaBytes": 2052424,
+      "stats": {
+        "samples": 400,
+        "percentileBasis": "individual operations",
+        "meanNs": 2354.9225,
+        "minNs": 1778,
+        "p50Ns": 2133,
+        "p95Ns": 2878,
+        "p99Ns": 7880,
+        "maxNs": 27453,
+        "stdDevNs": 1510.6363928800836,
+        "relativeStdDev": 0.6414803004685222,
+        "opsPerSecond": 468823.2536333802
+      },
+      "note": "Binary search plus an array splice. P grows by 400 over the run."
+    },
+    {
+      "name": "stage remove, level SURVIVES",
+      "group": "OrderBook cancellation",
+      "mode": "throughput",
+      "config": {
+        "levels": 1000,
+        "perLevel": 10
+      },
+      "warmupIterations": 1000,
+      "runs": 15,
+      "innerIterations": 4000,
+      "totalDurationMs": 416.420274,
+      "cpuUserMs": 516.069,
+      "cpuSystemMs": 11.795,
+      "heapUsedDeltaBytes": -114673968,
+      "stats": {
+        "samples": 15,
+        "percentileBasis": "run means",
+        "meanNs": 2487.4168499999996,
+        "minNs": 1789.6495,
+        "p50Ns": 2019.9185,
+        "p95Ns": 7443.26525,
+        "p99Ns": 7443.26525,
+        "maxNs": 7443.26525,
+        "stdDevNs": 1370.8129710050825,
+        "relativeStdDev": 0.5510990130203077,
+        "opsPerSecond": 495069.479288397
+      },
+      "note": "Nine siblings remain, so the price level is not removed."
+    },
+    {
+      "name": "commit remove, level is REMOVED",
+      "group": "OrderBook cancellation",
+      "mode": "latency",
+      "config": {
+        "levelsAtStart": 2000,
+        "levelsAtEnd": 1600,
+        "perLevel": 1
+      },
+      "warmupIterations": 400,
+      "runs": 1,
+      "innerIterations": 400,
+      "totalDurationMs": 10.299618,
+      "cpuUserMs": 15.013,
+      "cpuSystemMs": 0,
+      "heapUsedDeltaBytes": -11403992,
+      "stats": {
+        "samples": 400,
+        "percentileBasis": "individual operations",
+        "meanNs": 4357.1825,
+        "minNs": 1675,
+        "p50Ns": 2198,
+        "p95Ns": 3464,
+        "p99Ns": 27298,
+        "maxNs": 386107,
+        "stdDevNs": 25160.398787264738,
+        "relativeStdDev": 5.77446521628707,
+        "opsPerSecond": 454959.0536851683
+      },
+      "note": "Unlink, then splice the price out of the sorted array. P falls by 400 over the run."
+    },
+    {
+      "name": "stage insert, 1 order(s) already on the level",
+      "group": "OrderBook level depth",
+      "mode": "throughput",
+      "config": {
+        "levels": 200,
+        "perLevel": 1,
+        "resting": 201
+      },
+      "warmupIterations": 1000,
+      "runs": 15,
+      "innerIterations": 4000,
+      "totalDurationMs": 292.234289,
+      "cpuUserMs": 351.653,
+      "cpuSystemMs": 0,
+      "heapUsedDeltaBytes": 39026240,
+      "stats": {
+        "samples": 15,
+        "percentileBasis": "run means",
+        "meanNs": 2054.134316666667,
+        "minNs": 1065.682,
+        "p50Ns": 1754.455,
+        "p95Ns": 3730.12325,
+        "p99Ns": 3730.12325,
+        "maxNs": 3730.12325,
+        "stdDevNs": 870.531626535731,
+        "relativeStdDev": 0.4237948898825567,
+        "opsPerSecond": 569977.5713825661
+      },
+      "note": "Appending to a FIFO tail must not care how long the queue is."
+    },
+    {
+      "name": "stage insert, 10 order(s) already on the level",
+      "group": "OrderBook level depth",
+      "mode": "throughput",
+      "config": {
+        "levels": 200,
+        "perLevel": 10,
+        "resting": 2001
+      },
+      "warmupIterations": 1000,
+      "runs": 15,
+      "innerIterations": 4000,
+      "totalDurationMs": 307.707921,
+      "cpuUserMs": 335.72,
+      "cpuSystemMs": 8.735,
+      "heapUsedDeltaBytes": 44203432,
+      "stats": {
+        "samples": 15,
+        "percentileBasis": "run means",
+        "meanNs": 2035.2209833333334,
+        "minNs": 1132.89075,
+        "p50Ns": 1547.74225,
+        "p95Ns": 3927.23075,
+        "p99Ns": 3927.23075,
+        "maxNs": 3927.23075,
+        "stdDevNs": 933.0735192573139,
+        "relativeStdDev": 0.45846300077405056,
+        "opsPerSecond": 646102.4114318776
+      },
+      "note": "Appending to a FIFO tail must not care how long the queue is."
+    },
+    {
+      "name": "stage insert, 100 order(s) already on the level",
+      "group": "OrderBook level depth",
+      "mode": "throughput",
+      "config": {
+        "levels": 200,
+        "perLevel": 100,
+        "resting": 20001
+      },
+      "warmupIterations": 1000,
+      "runs": 15,
+      "innerIterations": 4000,
+      "totalDurationMs": 346.043283,
+      "cpuUserMs": 406.218,
+      "cpuSystemMs": 8.316,
+      "heapUsedDeltaBytes": -117194488,
+      "stats": {
+        "samples": 15,
+        "percentileBasis": "run means",
+        "meanNs": 2708.4073,
+        "minNs": 1365.6785,
+        "p50Ns": 2322.36425,
+        "p95Ns": 9317.3535,
+        "p99Ns": 9317.3535,
+        "maxNs": 9317.3535,
+        "stdDevNs": 1920.4290290175009,
+        "relativeStdDev": 0.7090621226052304,
+        "opsPerSecond": 430595.67421432707
+      },
+      "note": "Appending to a FIFO tail must not care how long the queue is."
+    },
+    {
+      "name": "walk first 1 order(s) of 50,000",
+      "group": "OrderBook traversal",
+      "mode": "throughput",
+      "config": {
+        "levels": 10000,
+        "perLevel": 5,
+        "take": 1
+      },
+      "warmupIterations": 1000,
+      "runs": 15,
+      "innerIterations": 2000,
+      "totalDurationMs": 8.830783,
+      "cpuUserMs": 14.291,
+      "cpuSystemMs": 0,
+      "heapUsedDeltaBytes": -4290320,
+      "stats": {
+        "samples": 15,
+        "percentileBasis": "run means",
+        "meanNs": 284.99826666666667,
+        "minNs": 102.206,
+        "p50Ns": 247.861,
+        "p95Ns": 1158.5545,
+        "p99Ns": 1158.5545,
+        "maxNs": 1158.5545,
+        "stdDevNs": 249.10811439813745,
+        "relativeStdDev": 0.8740688752661564,
+        "opsPerSecond": 4034519.347537531
+      },
+      "note": "Must be proportional to K, not to the 50,000 orders present."
+    },
+    {
+      "name": "walk first 10 order(s) of 50,000",
+      "group": "OrderBook traversal",
+      "mode": "throughput",
+      "config": {
+        "levels": 10000,
+        "perLevel": 5,
+        "take": 10
+      },
+      "warmupIterations": 1000,
+      "runs": 15,
+      "innerIterations": 2000,
+      "totalDurationMs": 23.737012,
+      "cpuUserMs": 28.45,
+      "cpuSystemMs": 0,
+      "heapUsedDeltaBytes": 10581360,
+      "stats": {
+        "samples": 15,
+        "percentileBasis": "run means",
+        "meanNs": 784.2878999999999,
+        "minNs": 521.758,
+        "p50Ns": 650.219,
+        "p95Ns": 1473.269,
+        "p99Ns": 1473.269,
+        "maxNs": 1473.269,
+        "stdDevNs": 281.8565875506667,
+        "relativeStdDev": 0.35937898257854894,
+        "opsPerSecond": 1537943.3698492353
+      },
+      "note": "Must be proportional to K, not to the 50,000 orders present."
+    },
+    {
+      "name": "walk first 100 order(s) of 50,000",
+      "group": "OrderBook traversal",
+      "mode": "throughput",
+      "config": {
+        "levels": 10000,
+        "perLevel": 5,
+        "take": 100
+      },
+      "warmupIterations": 500,
+      "runs": 15,
+      "innerIterations": 500,
+      "totalDurationMs": 63.681492,
+      "cpuUserMs": 63.692,
+      "cpuSystemMs": 0,
+      "heapUsedDeltaBytes": 9358096,
+      "stats": {
+        "samples": 15,
+        "percentileBasis": "run means",
+        "meanNs": 8472.660133333333,
+        "minNs": 7111.684,
+        "p50Ns": 8350.526,
+        "p95Ns": 9666.192,
+        "p99Ns": 9666.192,
+        "maxNs": 9666.192,
+        "stdDevNs": 802.0621093763971,
+        "relativeStdDev": 0.09466473300645048,
+        "opsPerSecond": 119752.93532407419
+      },
+      "note": "Must be proportional to K, not to the 50,000 orders present."
+    },
+    {
+      "name": "snapshot(buy), 10,000 levels",
+      "group": "OrderBook traversal",
+      "mode": "latency",
+      "config": {
+        "levels": 10000,
+        "perLevel": 5
+      },
+      "warmupIterations": 60,
+      "runs": 1,
+      "innerIterations": 60,
+      "totalDurationMs": 320.130002,
+      "cpuUserMs": 395.316,
+      "cpuSystemMs": 7.874,
+      "heapUsedDeltaBytes": 5583384,
+      "stats": {
+        "samples": 60,
+        "percentileBasis": "individual operations",
+        "meanNs": 5330883.333333333,
+        "minNs": 1838725,
+        "p50Ns": 3810316,
+        "p95Ns": 11489245,
+        "p99Ns": 24022803,
+        "maxNs": 24022803,
+        "stdDevNs": 3781443.2673637597,
+        "relativeStdDev": 0.7093464686647478,
+        "opsPerSecond": 262.4454244739806
+      },
+      "note": "Copies every level. Contrast with walk: this is why walk exists."
+    },
+    {
+      "name": "validate batch of 1 - CORRECTED (Map)",
+      "group": "OrderBook batch validation",
+      "mode": "throughput",
+      "config": {
+        "K": 1,
+        "variant": "corrected"
+      },
+      "warmupIterations": 1000,
+      "runs": 15,
+      "innerIterations": 2000,
+      "totalDurationMs": 161.27064,
+      "cpuUserMs": 219.129,
+      "cpuSystemMs": 0.252,
+      "heapUsedDeltaBytes": -100731224,
+      "stats": {
+        "samples": 15,
+        "percentileBasis": "run means",
+        "meanNs": 1765.1437333333333,
+        "minNs": 995.1695,
+        "p50Ns": 1569.707,
+        "p95Ns": 4566.478,
+        "p99Ns": 4566.478,
+        "maxNs": 4566.478,
+        "stdDevNs": 941.7782709880613,
+        "relativeStdDev": 0.533541973496735,
+        "opsPerSecond": 637061.5662668255
+      }
+    },
+    {
+      "name": "validate batch of 1 - BASELINE (find)",
+      "group": "OrderBook batch validation",
+      "mode": "throughput",
+      "config": {
+        "K": 1,
+        "variant": "baseline c59692c"
+      },
+      "warmupIterations": 1000,
+      "runs": 15,
+      "innerIterations": 2000,
+      "totalDurationMs": 140.663669,
+      "cpuUserMs": 183.847,
+      "cpuSystemMs": 0.05,
+      "heapUsedDeltaBytes": 23397352,
+      "stats": {
+        "samples": 15,
+        "percentileBasis": "run means",
+        "meanNs": 1500.302333333333,
+        "minNs": 631.2935,
+        "p50Ns": 1110.3595,
+        "p95Ns": 4425.1635,
+        "p99Ns": 4425.1635,
+        "maxNs": 4425.1635,
+        "stdDevNs": 1034.7576391714579,
+        "relativeStdDev": 0.689699413365878,
+        "opsPerSecond": 900609.2171049106
+      },
+      "note": "Frozen pre-fix implementation. Same ops, same projected records."
+    },
+    {
+      "name": "validate batch of 10 - CORRECTED (Map)",
+      "group": "OrderBook batch validation",
+      "mode": "throughput",
+      "config": {
+        "K": 10,
+        "variant": "corrected"
+      },
+      "warmupIterations": 1000,
+      "runs": 15,
+      "innerIterations": 2000,
+      "totalDurationMs": 637.555048,
+      "cpuUserMs": 737.403,
+      "cpuSystemMs": 16.735,
+      "heapUsedDeltaBytes": 10569504,
+      "stats": {
+        "samples": 15,
+        "percentileBasis": "run means",
+        "meanNs": 7891.244733333336,
+        "minNs": 4963.966,
+        "p50Ns": 7585.006,
+        "p95Ns": 11979.403,
+        "p99Ns": 11979.403,
+        "maxNs": 11979.403,
+        "stdDevNs": 1593.236306977958,
+        "relativeStdDev": 0.20189923907035642,
+        "opsPerSecond": 131839.05194010393
+      }
+    },
+    {
+      "name": "validate batch of 10 - BASELINE (find)",
+      "group": "OrderBook batch validation",
+      "mode": "throughput",
+      "config": {
+        "K": 10,
+        "variant": "baseline c59692c"
+      },
+      "warmupIterations": 1000,
+      "runs": 15,
+      "innerIterations": 2000,
+      "totalDurationMs": 549.280092,
+      "cpuUserMs": 622.638,
+      "cpuSystemMs": 7.637,
+      "heapUsedDeltaBytes": 104085504,
+      "stats": {
+        "samples": 15,
+        "percentileBasis": "run means",
+        "meanNs": 6146.9023,
+        "minNs": 4373.074,
+        "p50Ns": 5731.467,
+        "p95Ns": 8389.356,
+        "p99Ns": 8389.356,
+        "maxNs": 8389.356,
+        "stdDevNs": 1151.561174851092,
+        "relativeStdDev": 0.18734008101138877,
+        "opsPerSecond": 174475.40045157724
+      },
+      "note": "Frozen pre-fix implementation. Same ops, same projected records."
+    },
+    {
+      "name": "validate batch of 100 - CORRECTED (Map)",
+      "group": "OrderBook batch validation",
+      "mode": "latency",
+      "config": {
+        "K": 100,
+        "variant": "corrected"
+      },
+      "warmupIterations": 300,
+      "runs": 1,
+      "innerIterations": 300,
+      "totalDurationMs": 76.682682,
+      "cpuUserMs": 106.258,
+      "cpuSystemMs": 0,
+      "heapUsedDeltaBytes": -152419928,
+      "stats": {
+        "samples": 300,
+        "percentileBasis": "individual operations",
+        "meanNs": 57218.823333333334,
+        "minNs": 33541,
+        "p50Ns": 49355,
+        "p95Ns": 110695,
+        "p99Ns": 205253,
+        "maxNs": 423313,
+        "stdDevNs": 39872.02528229688,
+        "relativeStdDev": 0.6968340654266667,
+        "opsPerSecond": 20261.37169486374
+      }
+    },
+    {
+      "name": "validate batch of 100 - BASELINE (find)",
+      "group": "OrderBook batch validation",
+      "mode": "latency",
+      "config": {
+        "K": 100,
+        "variant": "baseline c59692c"
+      },
+      "warmupIterations": 300,
+      "runs": 1,
+      "innerIterations": 300,
+      "totalDurationMs": 53.747577,
+      "cpuUserMs": 60.576,
+      "cpuSystemMs": 0,
+      "heapUsedDeltaBytes": 18596136,
+      "stats": {
+        "samples": 300,
+        "percentileBasis": "individual operations",
+        "meanNs": 52963.94666666666,
+        "minNs": 31373,
+        "p50Ns": 37461,
+        "p95Ns": 76700,
+        "p99Ns": 129753,
+        "maxNs": 2087618,
+        "stdDevNs": 119896.4214346026,
+        "relativeStdDev": 2.2637365411830324,
+        "opsPerSecond": 26694.42887269427
+      },
+      "note": "Frozen pre-fix implementation. Same ops, same projected records."
+    },
+    {
+      "name": "validate batch of 500 - CORRECTED (Map)",
+      "group": "OrderBook batch validation",
+      "mode": "latency",
+      "config": {
+        "K": 500,
+        "variant": "corrected"
+      },
+      "warmupIterations": 300,
+      "runs": 1,
+      "innerIterations": 300,
+      "totalDurationMs": 247.96023,
+      "cpuUserMs": 265.428,
+      "cpuSystemMs": 4.132,
+      "heapUsedDeltaBytes": 33377808,
+      "stats": {
+        "samples": 300,
+        "percentileBasis": "individual operations",
+        "meanNs": 294848.8333333333,
+        "minNs": 166398,
+        "p50Ns": 260315,
+        "p95Ns": 367133,
+        "p99Ns": 1953411,
+        "maxNs": 2665810,
+        "stdDevNs": 270818.5696896459,
+        "relativeStdDev": 0.9184997160340782,
+        "opsPerSecond": 3841.49972149127
+      }
+    },
+    {
+      "name": "validate batch of 500 - BASELINE (find)",
+      "group": "OrderBook batch validation",
+      "mode": "latency",
+      "config": {
+        "K": 500,
+        "variant": "baseline c59692c"
+      },
+      "warmupIterations": 300,
+      "runs": 1,
+      "innerIterations": 300,
+      "totalDurationMs": 319.018036,
+      "cpuUserMs": 322.602,
+      "cpuSystemMs": 3.644,
+      "heapUsedDeltaBytes": 35917992,
+      "stats": {
+        "samples": 300,
+        "percentileBasis": "individual operations",
+        "meanNs": 347566.5233333333,
+        "minNs": 243203,
+        "p50Ns": 336446,
+        "p95Ns": 470884,
+        "p99Ns": 526102,
+        "maxNs": 691137,
+        "stdDevNs": 78261.4445053424,
+        "relativeStdDev": 0.22516968479811228,
+        "opsPerSecond": 2972.245174559959
+      },
+      "note": "Frozen pre-fix implementation. Same ops, same projected records."
+    },
+    {
+      "name": "validate batch of 1,000 - CORRECTED (Map)",
+      "group": "OrderBook batch validation",
+      "mode": "latency",
+      "config": {
+        "K": 1000,
+        "variant": "corrected"
+      },
+      "warmupIterations": 60,
+      "runs": 1,
+      "innerIterations": 60,
+      "totalDurationMs": 90.134414,
+      "cpuUserMs": 99.11,
+      "cpuSystemMs": 0,
+      "heapUsedDeltaBytes": 14369784,
+      "stats": {
+        "samples": 60,
+        "percentileBasis": "individual operations",
+        "meanNs": 459846.65,
+        "minNs": 372264,
+        "p50Ns": 434453,
+        "p95Ns": 634763,
+        "p99Ns": 681605,
+        "maxNs": 681605,
+        "stdDevNs": 82013.18558496656,
+        "relativeStdDev": 0.17834899000561721,
+        "opsPerSecond": 2301.7449528487546
+      }
+    },
+    {
+      "name": "validate batch of 1,000 - BASELINE (find)",
+      "group": "OrderBook batch validation",
+      "mode": "latency",
+      "config": {
+        "K": 1000,
+        "variant": "baseline c59692c"
+      },
+      "warmupIterations": 60,
+      "runs": 1,
+      "innerIterations": 60,
+      "totalDurationMs": 112.50864,
+      "cpuUserMs": 115.738,
+      "cpuSystemMs": 0,
+      "heapUsedDeltaBytes": 19447456,
+      "stats": {
+        "samples": 60,
+        "percentileBasis": "individual operations",
+        "meanNs": 907137.9833333333,
+        "minNs": 748532,
+        "p50Ns": 809061,
+        "p95Ns": 1183063,
+        "p99Ns": 2903828,
+        "maxNs": 2903828,
+        "stdDevNs": 331003.5700323836,
+        "relativeStdDev": 0.36488778566639996,
+        "opsPerSecond": 1236.000746544451
+      },
+      "note": "Frozen pre-fix implementation. Same ops, same projected records."
+    },
+    {
+      "name": "validate batch of 2,000 - CORRECTED (Map)",
+      "group": "OrderBook batch validation",
+      "mode": "latency",
+      "config": {
+        "K": 2000,
+        "variant": "corrected"
+      },
+      "warmupIterations": 60,
+      "runs": 1,
+      "innerIterations": 60,
+      "totalDurationMs": 194.861854,
+      "cpuUserMs": 213.326,
+      "cpuSystemMs": 0,
+      "heapUsedDeltaBytes": 22870832,
+      "stats": {
+        "samples": 60,
+        "percentileBasis": "individual operations",
+        "meanNs": 1159879.2166666666,
+        "minNs": 774907,
+        "p50Ns": 1120544,
+        "p95Ns": 1398125,
+        "p99Ns": 3077708,
+        "maxNs": 3077708,
+        "stdDevNs": 397045.5081353224,
+        "relativeStdDev": 0.3423162536495624,
+        "opsPerSecond": 892.4236799268926
+      }
+    },
+    {
+      "name": "validate batch of 2,000 - BASELINE (find)",
+      "group": "OrderBook batch validation",
+      "mode": "latency",
+      "config": {
+        "K": 2000,
+        "variant": "baseline c59692c"
+      },
+      "warmupIterations": 60,
+      "runs": 1,
+      "innerIterations": 60,
+      "totalDurationMs": 329.866722,
+      "cpuUserMs": 326.456,
+      "cpuSystemMs": 7.511,
+      "heapUsedDeltaBytes": 30076712,
+      "stats": {
+        "samples": 60,
+        "percentileBasis": "individual operations",
+        "meanNs": 3402991.4,
+        "minNs": 2476741,
+        "p50Ns": 3355836,
+        "p95Ns": 4715951,
+        "p99Ns": 6031345,
+        "maxNs": 6031345,
+        "stdDevNs": 790235.9112416832,
+        "relativeStdDev": 0.23221801596139302,
+        "opsPerSecond": 297.98834031222026
+      },
+      "note": "Frozen pre-fix implementation. Same ops, same projected records."
+    },
+    {
+      "name": "validate batch of 4,000 - CORRECTED (Map)",
+      "group": "OrderBook batch validation",
+      "mode": "latency",
+      "config": {
+        "K": 4000,
+        "variant": "corrected"
+      },
+      "warmupIterations": 60,
+      "runs": 1,
+      "innerIterations": 60,
+      "totalDurationMs": 374.97254,
+      "cpuUserMs": 411.749,
+      "cpuSystemMs": 3.856,
+      "heapUsedDeltaBytes": 63763400,
+      "stats": {
+        "samples": 60,
+        "percentileBasis": "individual operations",
+        "meanNs": 2238377.85,
+        "minNs": 1530588,
+        "p50Ns": 2043431,
+        "p95Ns": 3954060,
+        "p99Ns": 4465370,
+        "maxNs": 4465370,
+        "stdDevNs": 704122.1061530174,
+        "relativeStdDev": 0.314568027981968,
+        "opsPerSecond": 489.3730201802752
+      }
+    },
+    {
+      "name": "validate batch of 4,000 - BASELINE (find)",
+      "group": "OrderBook batch validation",
+      "mode": "latency",
+      "config": {
+        "K": 4000,
+        "variant": "baseline c59692c"
+      },
+      "warmupIterations": 60,
+      "runs": 1,
+      "innerIterations": 60,
+      "totalDurationMs": 997.141235,
+      "cpuUserMs": 990.44,
+      "cpuSystemMs": 16.149,
+      "heapUsedDeltaBytes": 62056816,
+      "stats": {
+        "samples": 60,
+        "percentileBasis": "individual operations",
+        "meanNs": 11241573.333333334,
+        "minNs": 7902303,
+        "p50Ns": 11252763,
+        "p95Ns": 13995539,
+        "p99Ns": 16822315,
+        "maxNs": 16822315,
+        "stdDevNs": 1893719.109447383,
+        "relativeStdDev": 0.16845676786470426,
+        "opsPerSecond": 88.86706313818215
+      },
+      "note": "Frozen pre-fix implementation. Same ops, same projected records."
+    }
+  ]
+}

@@ -1,0 +1,108 @@
+{
+  "environment": {
+    "commit": "26409b0-dirty",
+    "nodeVersion": "v22.23.5",
+    "v8Version": "12.4.254.21-node.57",
+    "platform": "linux",
+    "arch": "x64",
+    "cpuModel": "Intel(R) Xeon(R) Processor @ 2.10GHz",
+    "cpuCount": 2,
+    "totalMemoryGiB": "7.8",
+    "osRelease": "6.18.44-fc-v5705",
+    "capturedAt": "2026-12-24T16:11:58.599Z"
+  },
+  "wallClockSeconds": 0.67,
+  "limitations": [
+    "Shared virtualised container with 2 vCPUs, not dedicated hardware. Absolute figures are not reproducible elsewhere; relative comparisons within one run are the useful part.",
+    "Components measured in isolation. No I/O, no durability, no network, no concurrency, no engine. These are NOT exchange throughput figures.",
+    "Single process, single thread, warm JIT. Cold-start and GC-pause behaviour is not characterised.",
+    "Throughput-mode benchmarks time a batch and divide, so they report a mean and a spread across runs, not per-operation percentiles. Percentiles appear only for latency-mode benchmarks, where each sample was timed individually.",
+    "Setup allocates state for every sample before timing begins, so throughput-mode heap deltas reflect that allocation, not the operation."
+  ],
+  "results": [
+    {
+      "name": "settle(price, quantity)",
+      "group": "settlement arithmetic",
+      "mode": "throughput",
+      "config": {
+        "baseDecimals": 8,
+        "quoteDecimals": 6
+      },
+      "warmupIterations": 1000,
+      "runs": 15,
+      "innerIterations": 50000,
+      "totalDurationMs": 100.892134,
+      "cpuUserMs": 100.522,
+      "cpuSystemMs": 8.936,
+      "heapUsedDeltaBytes": 8805896,
+      "stats": {
+        "samples": 15,
+        "percentileBasis": "run means",
+        "meanNs": 123.08734933333334,
+        "minNs": 95.68286,
+        "p50Ns": 116.08284,
+        "p95Ns": 204.74446,
+        "p99Ns": 204.74446,
+        "maxNs": 204.74446,
+        "stdDevNs": 28.3027846998888,
+        "relativeStdDev": 0.22994064664795014,
+        "opsPerSecond": 8614537.687051764
+      },
+      "note": "Includes alignment validation; a BigInt multiply, divide and modulo."
+    },
+    {
+      "name": "priceImprovement(limit, exec, quantity)",
+      "group": "settlement arithmetic",
+      "mode": "throughput",
+      "config": {},
+      "warmupIterations": 1000,
+      "runs": 15,
+      "innerIterations": 50000,
+      "totalDurationMs": 217.205327,
+      "cpuUserMs": 232.903,
+      "cpuSystemMs": 4.125,
+      "heapUsedDeltaBytes": 709096,
+      "stats": {
+        "samples": 15,
+        "percentileBasis": "run means",
+        "meanNs": 274.846356,
+        "minNs": 249.59332,
+        "p50Ns": 260.3371,
+        "p95Ns": 383.9458,
+        "p99Ns": 383.9458,
+        "maxNs": 383.9458,
+        "stdDevNs": 38.06542772226172,
+        "relativeStdDev": 0.1384971162661575,
+        "opsPerSecond": 3841173.616822189
+      },
+      "note": "Two settlements and a subtraction."
+    },
+    {
+      "name": "settle, large operands (~1e22 notional)",
+      "group": "settlement arithmetic",
+      "mode": "throughput",
+      "config": {},
+      "warmupIterations": 1000,
+      "runs": 15,
+      "innerIterations": 50000,
+      "totalDurationMs": 343.78288,
+      "cpuUserMs": 348.098,
+      "cpuSystemMs": 11.754,
+      "heapUsedDeltaBytes": 9490952,
+      "stats": {
+        "samples": 15,
+        "percentileBasis": "run means",
+        "meanNs": 443.83631066666663,
+        "minNs": 342.44762,
+        "p50Ns": 440.38402,
+        "p95Ns": 532.36472,
+        "p99Ns": 532.36472,
+        "maxNs": 532.36472,
+        "stdDevNs": 41.72238940096943,
+        "relativeStdDev": 0.09400400192201512,
+        "opsPerSecond": 2270745.428047094
+      },
+      "note": "Whether BigInt leaves the one-limb fast path at realistic magnitudes."
+    }
+  ]
+}
