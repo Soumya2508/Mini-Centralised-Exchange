@@ -67,7 +67,16 @@ import { toBigInt, fromBigInt, toIdentifier, fromIdentifier, toCount } from "./n
 // Outcomes — the same four shapes as Stage A
 // ---------------------------------------------------------------------------
 
-export interface PgAccepted { readonly ok: true; readonly transaction: ResolvedTransaction; readonly roundTrips: number }
+export interface PgAccepted {
+  readonly ok: true;
+  readonly transaction: ResolvedTransaction;
+  /** Driver round trips for this command, counted, not estimated. */
+  readonly roundTrips: number;
+  /** Time spent waiting for the global gate - queueing behind other clients. */
+  readonly gateWaitMs: number;
+  /** BEGIN to COMMIT inclusive, as measured on the client. */
+  readonly transactionMs: number;
+}
 export interface PgRejected { readonly ok: false; readonly kind: "rejected"; readonly code: string; readonly message: string }
 export interface PgInternal { readonly ok: false; readonly kind: "internal"; readonly code: string; readonly message: string }
 export interface PgUnknown { readonly ok: false; readonly kind: "unknown"; readonly code: "UNKNOWN_COMMIT_OUTCOME"; readonly message: string }
@@ -364,32 +373,49 @@ export class PostgresExchange {
     const validated = validateTradingCommand(this.#market, raw);
     if (!validated.ok) return { ok: false, kind: "rejected", code: validated.code, message: validated.message };
     return validated.value.kind === "place"
-      ? this.#run((c, s) => this.#place(c, s, validated.value as PlaceLimitOrderCommand))
-      : this.#run((c, s) => this.#cancel(c, s, validated.value as CancelOrderCommand));
+      ? this.#run((c, s, t) => this.#place(c, s, t, validated.value as PlaceLimitOrderCommand))
+      : this.#run((c, s, t) => this.#cancel(c, s, t, validated.value as CancelOrderCommand));
   }
 
   public async executeAdmin(raw: unknown): Promise<PgOutcome> {
     const validated = validateAdminCommand(this.#market, raw);
     if (!validated.ok) return { ok: false, kind: "rejected", code: validated.code, message: validated.message };
-    return this.#run((c, s) => this.#credit(c, s, validated.value));
+    return this.#run((c, s, t) => this.#credit(c, s, t, validated.value));
   }
 
-  /** Round-trip counter, so the figure reported is the driver's actual count. */
-  #trips = { n: 0 };
-
-  async #q<R extends pg.QueryResultRow>(client: pg.PoolClient, text: string, values: readonly unknown[] = []): Promise<pg.QueryResult<R>> {
-    this.#trips.n++;
+  /**
+   * Round trips are counted PER COMMAND, in a counter created by #run and
+   * threaded through every query.
+   *
+   * An instance-level counter was wrong, and the benchmark exposed it: with
+   * concurrent commands interleaving, each command's before-and-after
+   * difference absorbed every other command's queries, so the reported figure
+   * grew with connection count - 7.4 at one connection, 80.7 at sixteen - for
+   * work that is identical per command. The sequential numbers were right and
+   * the concurrent ones were noise.
+   */
+  async #q<R extends pg.QueryResultRow>(
+    client: pg.PoolClient, trips: { n: number }, text: string, values: readonly unknown[] = [],
+  ): Promise<pg.QueryResult<R>> {
+    trips.n++;
     return client.query<R>(text, values as unknown[]);
   }
 
-  async #run(body: (client: pg.PoolClient, counters: Counters) => Promise<ResolvedTransaction>): Promise<PgOutcome> {
-    const before = this.#trips.n;
+  async #run(body: (client: pg.PoolClient, counters: Counters, trips: { n: number }) => Promise<ResolvedTransaction>): Promise<PgOutcome> {
+    const trips = { n: 0 };
+    const txnStart = performance.now();
+    let gateWaitMs = 0;
     try {
       const transaction = await this.#db.transaction(async (client) => {
         // ── THE GATE. Its own statement, before any mutable-state read. ──
-        const gate = await this.#q<{ s: string; o: string; t: string }>(client,
+        //
+        // Timed separately: this is where a concurrent client queues, and the
+        // waiting is the architecture's cost. Reporting it is the point.
+        const gateStart = performance.now();
+        const gate = await this.#q<{ s: string; o: string; t: string }>(client, trips,
           `SELECT next_transaction_seq AS s, next_order_id AS o, next_trade_id AS t
              FROM counters WHERE only_row FOR UPDATE`);
+        gateWaitMs = performance.now() - gateStart;
         const g = gate.rows[0];
         if (g === undefined) throw new DatabaseFault("counters row is missing; the database is not initialised", null);
         const counters: Counters = {
@@ -397,10 +423,15 @@ export class PostgresExchange {
           nextOrderId: toIdentifier(g.o, "next_order_id"),
           nextTradeId: toIdentifier(g.t, "next_trade_id"),
         };
-        return body(client, counters);
+        return body(client, counters, trips);
       });
       // +2 for BEGIN and COMMIT, which the helper issues.
-      return { ok: true, transaction, roundTrips: this.#trips.n - before + 2 };
+      return {
+        ok: true, transaction,
+        roundTrips: trips.n + 2,
+        gateWaitMs,
+        transactionMs: performance.now() - txnStart,
+      };
     } catch (error) {
       if (error instanceof BusinessRejection) return { ok: false, kind: "rejected", code: error.code, message: error.message };
       if (error instanceof UnknownCommitOutcome) {
@@ -422,11 +453,11 @@ export class PostgresExchange {
 
   // ── Administrative credit ──
 
-  async #credit(client: pg.PoolClient, counters: Counters, cmd: CreditBalanceCommand): Promise<ResolvedTransaction> {
+  async #credit(client: pg.PoolClient, counters: Counters, trips: { n: number }, cmd: CreditBalanceCommand): Promise<ResolvedTransaction> {
     this.#checkCounters(counters, 0, 0);
     const seq = counters.nextTransactionSeq;
 
-    const current = await this.#q<{ exists: boolean; available: string | null; locked: string | null; credited: string }>(client,
+    const current = await this.#q<{ exists: boolean; available: string | null; locked: string | null; credited: string }>(client, trips,
       `SELECT (a.user_id IS NOT NULL) AS exists, b.available, b.locked, s.credited
          FROM asset_supply s
          LEFT JOIN account a ON a.user_id = $1
@@ -450,7 +481,7 @@ export class PostgresExchange {
     const created = row.exists === true ? [] : [cmd.userId];
     // One statement: account, log, balance, supply, counters. Each touches a
     // different table, so sibling CTEs cannot depend on one another's writes.
-    await this.#q(client,
+    await this.#q(client, trips,
       `WITH acct AS (
          INSERT INTO account (user_id) VALUES ($1) ON CONFLICT (user_id) DO NOTHING
        ), log AS (
@@ -487,13 +518,13 @@ export class PostgresExchange {
 
   // ── Placement ──
 
-  async #place(client: pg.PoolClient, counters: Counters, cmd: PlaceLimitOrderCommand): Promise<ResolvedTransaction> {
+  async #place(client: pg.PoolClient, counters: Counters, trips: { n: number }, cmd: PlaceLimitOrderCommand): Promise<ResolvedTransaction> {
     const { userId, side, price: limitPrice, quantity } = cmd;
     const m = this.#market;
     const spendAsset = side === "buy" ? m.quote : m.base;
     const takerOrderId = counters.nextOrderId;
 
-    const own = await this.#q<{ exists: boolean; available: string | null; locked: string | null }>(client,
+    const own = await this.#q<{ exists: boolean; available: string | null; locked: string | null }>(client, trips,
       `SELECT (a.user_id IS NOT NULL) AS exists, b.available, b.locked
          FROM (SELECT 1) AS one
          LEFT JOIN account a ON a.user_id = $1
@@ -522,7 +553,7 @@ export class PostgresExchange {
       const k = key(u, a);
       const have = overlay.get(k);
       if (have !== undefined) return have;
-      const r = await this.#q<{ available: string; locked: string }>(client,
+      const r = await this.#q<{ available: string; locked: string }>(client, trips,
         `SELECT available, locked FROM balance WHERE user_id = $1 AND asset = $2`,
         [fromIdentifier(u, "userId"), a]);
       const row = r.rows[0];
@@ -549,7 +580,7 @@ export class PostgresExchange {
     let lastOrderId: number | null = null;
 
     while (remaining > 0n) {
-      const rows = await this.#fetchMakers(client, opposite, limitPrice, lastPrice, lastOrderId);
+      const rows = await this.#fetchMakers(client, trips, opposite, limitPrice, lastPrice, lastOrderId);
       if (rows.length === 0) break;
       for (const row of rows) {
         if (remaining === 0n) break;
@@ -618,7 +649,7 @@ export class PostgresExchange {
 
     const balanceUpdates = this.#collectBalances(overlay, touched);
     this.#assertConservative(balanceUpdates, overlay, touched);
-    await this.#writeAll(client, counters, "place", userId, acceptedOrder, makerUpdates, trades, balanceUpdates, [], 1, trades.length);
+    await this.#writeAll(client, trips, counters, "place", userId, acceptedOrder, makerUpdates, trades, balanceUpdates, [], 1, trades.length);
 
     return Object.freeze({
       kind: "place" as const,
@@ -652,7 +683,7 @@ export class PostgresExchange {
    * skipping a locked maker would hand execution to a lower-priority order.
    */
   async #fetchMakers(
-    client: pg.PoolClient, side: Side, limitPrice: bigint,
+    client: pg.PoolClient, trips: { n: number }, side: Side, limitPrice: bigint,
     lastPrice: bigint | null, lastOrderId: number | null,
   ): Promise<MakerRow[]> {
     const cols = `order_id, user_id, price, open_qty, executed_qty, cancelled_qty, original_qty`;
@@ -661,7 +692,7 @@ export class PostgresExchange {
       const params = lastPrice === null
         ? [fromBigInt(limitPrice, "limit"), MAKER_BATCH]
         : [fromBigInt(limitPrice, "limit"), MAKER_BATCH, fromBigInt(lastPrice, "lastPrice"), fromIdentifier(lastOrderId as number, "lastOrderId")];
-      const r = await this.#q<MakerRow>(client,
+      const r = await this.#q<MakerRow>(client, trips,
         `SELECT ${cols} FROM order_
           WHERE side = 'sell' AND open_qty > 0 AND price <= $1${cursor}
           ORDER BY price ASC, order_id ASC LIMIT $2`, params);
@@ -671,7 +702,7 @@ export class PostgresExchange {
     const params = lastPrice === null
       ? [fromBigInt(limitPrice, "limit"), MAKER_BATCH]
       : [fromBigInt(limitPrice, "limit"), MAKER_BATCH, fromBigInt(lastPrice, "lastPrice"), fromIdentifier(lastOrderId as number, "lastOrderId")];
-    const r = await this.#q<MakerRow>(client,
+    const r = await this.#q<MakerRow>(client, trips,
       `SELECT ${cols} FROM order_
         WHERE side = 'buy' AND open_qty > 0 AND price >= $1${cursor}
         ORDER BY price DESC, order_id ASC LIMIT $2`, params);
@@ -680,10 +711,10 @@ export class PostgresExchange {
 
   // ── Cancellation ──
 
-  async #cancel(client: pg.PoolClient, counters: Counters, cmd: CancelOrderCommand): Promise<ResolvedTransaction> {
+  async #cancel(client: pg.PoolClient, counters: Counters, trips: { n: number }, cmd: CancelOrderCommand): Promise<ResolvedTransaction> {
     this.#checkCounters(counters, 0, 0);
     const m = this.#market;
-    const r = await this.#q<{ user_id: string; side: Side; price: string; original_qty: string; open_qty: string; executed_qty: string; cancelled_qty: string; status: OrderStatus }>(client,
+    const r = await this.#q<{ user_id: string; side: Side; price: string; original_qty: string; open_qty: string; executed_qty: string; cancelled_qty: string; status: OrderStatus }>(client, trips,
       `SELECT user_id, side, price, original_qty, open_qty, executed_qty, cancelled_qty, status
          FROM order_ WHERE order_id = $1`, [fromIdentifier(cmd.orderId, "orderId")]);
     const row = r.rows[0];
@@ -695,7 +726,7 @@ export class PostgresExchange {
 
     const asset = row.side === "buy" ? m.quote : m.base;
     const held = row.side === "buy" ? settle(m, toBigInt(row.price, "price"), openQty) : openQty;
-    const b = await this.#q<{ available: string; locked: string }>(client,
+    const b = await this.#q<{ available: string; locked: string }>(client, trips,
       `SELECT available, locked FROM balance WHERE user_id = $1 AND asset = $2`,
       [fromIdentifier(cmd.userId, "userId"), asset]);
     const bal = b.rows[0];
@@ -716,7 +747,7 @@ export class PostgresExchange {
       cancelledQty: toBigInt(row.cancelled_qty, "cancelled_qty") + openQty,
       status: "CANCELLED" as const,
     };
-    await this.#writeAll(client, counters, "cancel", cmd.userId, null, [update], [], balanceUpdates, [], 0, 0);
+    await this.#writeAll(client, trips, counters, "cancel", cmd.userId, null, [update], [], balanceUpdates, [], 0, 0);
 
     return Object.freeze({
       kind: "cancel" as const,
@@ -783,7 +814,7 @@ export class PostgresExchange {
    * different rows of order_ (makers update, taker inserts), so none does.
    */
   async #writeAll(
-    client: pg.PoolClient, counters: Counters,
+    client: pg.PoolClient, trips: { n: number }, counters: Counters,
     kind: "place" | "cancel", userId: UserId,
     acceptedOrder: OrderRecord | null,
     makerUpdates: ReadonlyArray<{ orderId: number; openQty: bigint; executedQty: bigint; cancelledQty: bigint; status: OrderStatus }>,
@@ -823,7 +854,7 @@ export class PostgresExchange {
       acceptedOrder === null ? null : acceptedOrder.status,
       orderIdsUsed, tradeIdsUsed,
     ];
-    await this.#q(client,
+    await this.#q(client, trips,
       `WITH log AS (
          INSERT INTO transaction_log (transaction_seq, kind, user_id) VALUES ($1, $2::transaction_kind, $3)
        ), bal AS (
