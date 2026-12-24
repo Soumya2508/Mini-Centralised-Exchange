@@ -1,9 +1,11 @@
 import { describe, test } from "node:test";
 import assert from "node:assert/strict";
 
-import { settle, type Market } from "../src/domain/units.js";
+import { createMarket, settle, type Market } from "../src/domain/units.js";
 import { ExchangeEngine, EnginePoisonedError, type ExecutionOutcome } from "../src/engine/ExchangeEngine.js";
 import { armApplyFault } from "../src/engine/faults.js";
+import { OrderStore } from "../src/state/OrderStore.js";
+import { OrderBook } from "../src/state/OrderBook.js";
 
 // ═══ Fixtures ═══════════════════════════════════════════════════
 
@@ -565,5 +567,170 @@ describe("Engine: structural guarantees", () => {
     assert.equal(e.bestBid(), null);
     assert.equal(e.bestAsk(), null);
     assert.deepEqual(e.counters, { nextTransactionSeq: 1, nextOrderId: 1, nextTradeId: 1 });
+  });
+});
+
+// ═══ Review 11 regressions ══════════════════════════════════════
+
+describe("Engine: review 11 regressions", () => {
+  test("E28. initialCounters must be complete, positive and inert", () => {
+    // Previously `{}` passed: Object.entries saw nothing to object to, every
+    // counter became undefined, and undefined + 1 is NaN - which a future WAL
+    // would have persisted as null.
+    for (const bad of [
+      {},
+      { nextOrderId: 1 },
+      { nextTransactionSeq: 1, nextOrderId: 1 },
+      { nextTransactionSeq: 0, nextOrderId: 1, nextTradeId: 1 },
+      { nextTransactionSeq: -1, nextOrderId: 1, nextTradeId: 1 },
+      { nextTransactionSeq: 1.5, nextOrderId: 1, nextTradeId: 1 },
+      { nextTransactionSeq: NaN, nextOrderId: 1, nextTradeId: 1 },
+      { nextTransactionSeq: Infinity, nextOrderId: 1, nextTradeId: 1 },
+      { nextTransactionSeq: "1", nextOrderId: 1, nextTradeId: 1 },
+      { nextTransactionSeq: 1n, nextOrderId: 1, nextTradeId: 1 },
+      { nextTransactionSeq: 1, nextOrderId: 1, nextTradeId: 1, surplus: 2 },
+      null, 42, "counters", [],
+    ]) {
+      assert.throws(() => new ExchangeEngine(MARKET_INPUT, bad), RangeError,
+        `should refuse ${JSON.stringify(bad, (_k, v) => (typeof v === "bigint" ? v.toString() : v))}`);
+    }
+
+    // A configuration object with accessors is refused WITHOUT running them.
+    let getterRan = false;
+    const withAccessor = Object.defineProperty({ nextOrderId: 1, nextTradeId: 1 }, "nextTransactionSeq", {
+      get() { getterRan = true; return 1; }, enumerable: true, configurable: true,
+    });
+    assert.throws(() => new ExchangeEngine(MARKET_INPUT, withAccessor), RangeError);
+    assert.equal(getterRan, false, "no getter may be executed");
+
+    // A valid set is copied, so later mutation of the caller's object is inert.
+    const mine = { nextTransactionSeq: 5, nextOrderId: 7, nextTradeId: 9 };
+    const e = new ExchangeEngine(MARKET_INPUT, mine);
+    mine.nextOrderId = 999;
+    assert.deepEqual(e.counters, { nextTransactionSeq: 5, nextOrderId: 7, nextTradeId: 9 });
+    assert.equal(Object.isFrozen(e.counters), true);
+
+    // And the counters it was given are actually used.
+    fund(e, ALICE, "USDT", usdt(1_000));
+    const r = ok(e.execute(placeCmd(ALICE, "buy", at(100), btc(1))));
+    assert.equal(r.transaction.transactionSeq, 6, "seq 5 was the credit");
+    assert.equal(r.transaction.acceptedOrder?.orderId, 7);
+  });
+
+  test("E29. a fault during planning reports an internal failure and leaves the engine usable", () => {
+    const e = engine();
+    fund(e, BOB, "BTC", btc(10));
+    fund(e, ALICE, "USDT", usdt(1_000));
+    ok(e.execute(placeCmd(BOB, "sell", at(100), btc(1))));
+
+    const before = fingerprint(e);
+    const countersBefore = e.counters;
+
+    armApplyFault(e, "planning");
+    const r = e.execute(placeCmd(ALICE, "buy", at(100), btc(1)));
+    assert.equal(r.ok, false);
+    if (!r.ok) {
+      assert.equal(r.kind, "internal", "a thrown planning error is an internal failure, not a rejection");
+      assert.equal(r.code, "PLANNING_THREW");
+    }
+    assert.equal(e.poisoned, false, "nothing was applied, so nothing is poisoned");
+    assert.equal(fingerprint(e), before, "authoritative state unchanged");
+    assert.deepEqual(e.counters, countersBefore, "counters unchanged");
+
+    // Still usable: the very same command now succeeds.
+    const good = ok(e.execute(placeCmd(ALICE, "buy", at(100), btc(1))));
+    assert.equal(good.transaction.trades.length, 1);
+    assertSound(e, "E29");
+  });
+
+  test("E30. a fault during preparation behaves the same way", () => {
+    const e = engine();
+    fund(e, ALICE, "USDT", usdt(1_000));
+    const before = fingerprint(e);
+    const countersBefore = e.counters;
+
+    armApplyFault(e, "preparation");
+    const r = e.execute(placeCmd(ALICE, "buy", at(100), btc(1)));
+    assert.equal(r.ok, false);
+    if (!r.ok) { assert.equal(r.kind, "internal"); assert.equal(r.code, "PLANNING_THREW"); }
+    assert.equal(e.poisoned, false);
+    assert.equal(fingerprint(e), before);
+    assert.deepEqual(e.counters, countersBefore);
+    ok(e.execute(placeCmd(ALICE, "buy", at(100), btc(1))));
+    assertSound(e, "E30");
+  });
+
+  test("E31. a fault after the BOOK commits, before counters advance, poisons the engine", () => {
+    const e = engine();
+    fund(e, BOB, "BTC", btc(10));
+    fund(e, ALICE, "USDT", usdt(1_000));
+    ok(e.execute(placeCmd(BOB, "sell", at(100), btc(1))));
+    const seqBefore = e.counters.nextTransactionSeq;
+
+    armApplyFault(e, "afterBook");
+    const r = e.execute(placeCmd(ALICE, "buy", at(100), btc(1)));
+    assert.equal(r.ok, false);
+    if (!r.ok) { assert.equal(r.kind, "poisoned"); assert.equal(r.code, "ENGINE_POISONED"); }
+    assert.equal(e.poisoned, true);
+
+    const d = e.diagnosticSnapshot();
+    assert.deepEqual([...(d.poison?.completed ?? [])], ["accounts", "store", "book"],
+      "every component committed; only the counters did not");
+    assert.equal(d.poison?.failedAt, "counters");
+    assert.equal(d.counters.nextTransactionSeq, seqBefore, "counters did not advance");
+    assert.equal(d.potentiallyInconsistent, true);
+
+    // This is the interesting case: the COMPONENTS are mutually consistent -
+    // the transaction applied in full - but the counters now understate what
+    // has happened. Re-issuing would reuse an order id. The component
+    // invariants cannot see that, but the counter invariant can.
+    const failures = d.invariantFailures;
+    assert.ok(failures.some((m) => m.startsWith("I7")),
+      `expected a counter invariant failure, got ${JSON.stringify(failures)}`);
+
+    // Ordinary reads and writes are blocked; diagnostics are not.
+    for (const read of [() => e.counters, () => e.balanceOf(ALICE, "USDT"), () => e.bestAsk()]) {
+      assert.throws(read, EnginePoisonedError);
+    }
+    const blocked = e.execute(placeCmd(ALICE, "buy", at(100), btc(1)));
+    assert.equal(blocked.ok, false);
+    if (!blocked.ok) assert.equal(blocked.kind, "poisoned");
+    assert.doesNotThrow(() => e.checkInvariants());
+    assert.doesNotThrow(() => e.diagnosticSnapshot());
+  });
+
+  test("E32. a live order can never be committed without a book insertion", () => {
+    // prepare() used to skip book staging whenever bookOperations was empty,
+    // so a malformed transaction could create an OPEN order with its quantity
+    // outstanding that the book had never heard of. Two gates now stop it: the
+    // context identity check in prepare, and the book's own two-directional
+    // membership check. The second is the one that matters, so it is tested at
+    // its own boundary.
+    const market = createMarket(MARKET_INPUT);
+    const store = new OrderStore(market);
+    const book = new OrderBook(market, store);
+    const live = {
+      orderId: 1, userId: ALICE, side: "buy" as const, price: at(100),
+      originalQty: btc(1), openQty: btc(1), executedQty: 0n, cancelledQty: 0n, status: "OPEN" as const,
+    };
+    const s1 = store.stage([live], []);
+    assert.equal(s1.ok, true);
+    if (!s1.ok) return;
+    const missing = book.stage([], s1.staged);
+    assert.equal(missing.ok, false, "a live order with no operation must be refused");
+    if (!missing.ok) assert.equal(missing.code, "MISSING_BOOK_OPERATION");
+
+    // A genuinely empty book change is still correct: an order created already
+    // FILLED requires no operation, and the no-op commits cleanly.
+    const s2 = store.stage([{ ...live, orderId: 2, openQty: 0n, executedQty: btc(1), status: "FILLED" as const }], []);
+    assert.equal(s2.ok, true);
+    if (!s2.ok) return;
+    const noop = book.stage([], s2.staged);
+    assert.equal(noop.ok, true, "nothing needs to rest, so nothing is missing");
+    if (!noop.ok) return;
+    store.commit(s2.staged);
+    book.commit(noop.staged);
+    assert.equal(book.size, 0);
+    assert.deepEqual(book.checkInvariants({ crossComponent: true }), []);
   });
 });

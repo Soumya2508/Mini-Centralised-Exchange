@@ -13,7 +13,21 @@
  * which no production path does.
  */
 
-export type ApplyPhase = "afterAccounts" | "afterStore" | "afterBook";
+/**
+ * Where a fault can be made to fire.
+ *
+ * The first two are BEFORE any authoritative mutation, so they exercise the
+ * tier-2 path: an internal failure is reported and the engine stays usable.
+ * The last three are after the corresponding commit, so they exercise
+ * poisoning - including "afterBook", which fires once every component has
+ * committed but before the counters advance.
+ */
+export type ApplyPhase =
+  | "planning"
+  | "preparation"
+  | "afterAccounts"
+  | "afterStore"
+  | "afterBook";
 
 const armed = new WeakMap<object, ApplyPhase>();
 

@@ -46,7 +46,7 @@
  * No rollback is claimed. There is none to claim.
  */
 
-import { createMarket, settle, type Market, type Side } from "../domain/units.js";
+import { createMarket, settle, snapshotPlainObject, type Market, type Side } from "../domain/units.js";
 import { validateTradingCommand, validateAdminCommand } from "../domain/validate.js";
 import { Accounts, type BalanceView, type UserId } from "../state/Accounts.js";
 import { OrderStore, type OrderId, type OrderRecord } from "../state/OrderStore.js";
@@ -131,6 +131,65 @@ export class EnginePoisonedError extends Error {
 }
 
 // ---------------------------------------------------------------------------
+// Initial counters
+// ---------------------------------------------------------------------------
+
+const COUNTER_FIELDS = ["nextTransactionSeq", "nextOrderId", "nextTradeId"] as const;
+
+/**
+ * Validate a caller-supplied counter set.
+ *
+ * ── What initialCounters is NOT ────────────────────────────────
+ *
+ * It is not state resumption and it is not recovery. It sets where a FRESH,
+ * EMPTY engine starts counting, and nothing else: no balances, no orders, no
+ * book. An engine constructed with high counters and no state is not a
+ * recovered engine, it is a new engine that happens to number things from
+ * further along. Real resumption needs the write-ahead log, which does not
+ * exist yet.
+ *
+ * It exists so counter exhaustion can be tested without issuing 2^53 commands,
+ * and because a resumed engine will eventually need exactly this entry point.
+ *
+ * ── Why the previous version was not enough ────────────────────
+ *
+ * It iterated Object.entries and checked each value, which says nothing about
+ * values that are absent. `{}` passed, every counter became undefined, and
+ * `undefined + 1` is NaN - so a transaction record carried NaN counters, which
+ * JSON writes as null. A future WAL would have persisted that.
+ */
+function validateInitialCounters(raw: unknown): Counters {
+  // Descriptor-based, so a configuration object with accessors is rejected
+  // without its getters being executed. The same gate the command path uses.
+  const o = snapshotPlainObject(raw, 8);
+  if (o === null) {
+    throw new RangeError("initialCounters must be a plain object with data properties only");
+  }
+  for (const key of Object.keys(o)) {
+    if (!(COUNTER_FIELDS as readonly string[]).includes(key)) {
+      throw new RangeError(`initialCounters has an unknown property "${key}"`);
+    }
+  }
+  const out: Record<string, number> = {};
+  for (const field of COUNTER_FIELDS) {
+    if (!Object.prototype.hasOwnProperty.call(o, field)) {
+      throw new RangeError(`initialCounters.${field} is required`);
+    }
+    const value = o[field];
+    if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 1) {
+      throw new RangeError(`initialCounters.${field} must be a positive safe integer, got ${String(value)}`);
+    }
+    out[field] = value;
+  }
+  // A frozen copy, so a later mutation of the caller's object changes nothing.
+  return Object.freeze({
+    nextTransactionSeq: out["nextTransactionSeq"] as number,
+    nextOrderId: out["nextOrderId"] as number,
+    nextTradeId: out["nextTradeId"] as number,
+  });
+}
+
+// ---------------------------------------------------------------------------
 // The engine
 // ---------------------------------------------------------------------------
 
@@ -151,19 +210,10 @@ export class ExchangeEngine {
    * arithmetic exact. An engine therefore cannot exist with a market whose
    * arithmetic does not close.
    */
-  public constructor(marketInput: unknown, initialCounters?: Counters) {
+  public constructor(marketInput: unknown, initialCounters?: unknown) {
     this.#market = createMarket(marketInput);
     if (initialCounters !== undefined) {
-      // Initial state, not a mutation hook: this cannot change a running
-      // engine, only where a new one begins. A resumed engine will need
-      // exactly this, and until then it lets counter exhaustion be tested
-      // without issuing 2^53 commands.
-      for (const [name, value] of Object.entries(initialCounters)) {
-        if (!Number.isSafeInteger(value) || value < 1) {
-          throw new RangeError(`initialCounters.${name} must be a positive safe integer, got ${String(value)}`);
-        }
-      }
-      this.#counters = Object.freeze({ ...initialCounters });
+      this.#counters = validateInitialCounters(initialCounters);
       this.#highWater = this.#counters;
     }
     this.#accounts = new Accounts(this.#market);
@@ -284,13 +334,16 @@ export class ExchangeEngine {
     // ── Reversible: nothing here touches authoritative state ──
     let prepared;
     try {
+      checkApplyFault(this, "planning");
       const planned = planner(counters);
       if (!planned.ok) {
         return planned.fault
           ? { ok: false, kind: "internal", code: planned.code, message: planned.message }
           : { ok: false, kind: "rejected", code: planned.code, message: planned.message };
       }
-      const p = prepare(this.#state(), planned.transaction, planned.context, counters);
+      checkApplyFault(this, "preparation");
+      // One argument, so the transaction and its context cannot be separated.
+      const p = prepare(this.#state(), planned, counters);
       if (!p.ok) {
         // The Planner promised something the components refused. Not the
         // caller's fault, and nothing was mutated: tier 2.

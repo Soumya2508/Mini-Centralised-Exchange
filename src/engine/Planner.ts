@@ -181,7 +181,23 @@ export interface ResolvedTransaction {
  * plan-to-stage window that staging tokens leave open.
  */
 export class PlanContext {
+  /**
+   * The exact transaction this context was produced for.
+   *
+   * Private and compared by identity. Review 11 found that a context proving
+   * the state had not moved proved nothing about WHICH transaction it
+   * belonged to: two plans made against one state share identical instances,
+   * revisions and counters, so either context accepted either transaction. A
+   * 1 BTC plan's context authorised a 50 BTC transaction.
+   *
+   * The link runs one way only. The context points at the transaction; the
+   * transaction knows nothing of the context, so the persistent record stays
+   * free of runtime state.
+   */
+  readonly #transaction: ResolvedTransaction;
+
   public constructor(
+    transaction: ResolvedTransaction,
     public readonly accounts: Accounts,
     public readonly store: OrderStore,
     public readonly book: OrderBook,
@@ -190,7 +206,13 @@ export class PlanContext {
     public readonly bookRevision: number,
     public readonly counters: Counters,
   ) {
+    this.#transaction = transaction;
     Object.freeze(this);
+  }
+
+  /** Identity, not equality: only the very object planned alongside it. */
+  public isFor(transaction: ResolvedTransaction): boolean {
+    return this.#transaction === transaction;
   }
 }
 
@@ -400,9 +422,9 @@ function checkRevisionHeadroom(state: PlanningState): PlanRejected | null {
   return null;
 }
 
-function contextFor(state: PlanningState, counters: Counters): PlanContext {
+function contextFor(state: PlanningState, transaction: ResolvedTransaction, counters: Counters): PlanContext {
   return new PlanContext(
-    state.accounts, state.store, state.book,
+    transaction, state.accounts, state.store, state.book,
     state.accounts.revision, state.store.revision, state.book.revision, counters,
   );
 }
@@ -454,9 +476,7 @@ export function planCredit(
     return reject(code, staged.message);
   }
 
-  return {
-    ok: true,
-    transaction: deepFreeze({
+  const transaction = deepFreeze({
       kind: "credit" as const,
       transactionSeq: counters.nextTransactionSeq,
       expectedPredecessorSeq: counters.nextTransactionSeq - 1,
@@ -476,9 +496,8 @@ export function planCredit(
       executedQty: 0n,
       restingQty: 0n,
       overReservationRefund: 0n,
-    }),
-    context: contextFor(state, counters),
-  };
+  });
+  return { ok: true, transaction, context: contextFor(state, transaction, counters) };
 }
 
 function planPlace(
@@ -734,11 +753,8 @@ function finish(
     }
   }
 
-  return {
-    ok: true,
-    transaction: deepFreeze({ ...draft, balanceUpdates }) as ResolvedTransaction,
-    context: contextFor(state, counters),
-  };
+  const transaction = deepFreeze({ ...draft, balanceUpdates }) as ResolvedTransaction;
+  return { ok: true, transaction, context: contextFor(state, transaction, counters) };
 }
 
 // ---------------------------------------------------------------------------
@@ -775,10 +791,10 @@ export type PrepareResult =
  */
 export function prepare(
   state: PlanningState,
-  transaction: ResolvedTransaction,
-  context: PlanContext,
+  accepted: PlanAccepted,
   counters: Counters,
 ): PrepareResult {
+  const { transaction, context } = accepted;
   // ── The staleness gate ──
   //
   // Everything below was computed against a specific state. If any of it has
@@ -788,6 +804,11 @@ export function prepare(
   const stale = (what: string): PrepareFailed =>
     ({ ok: false, stage: "context", code: "STALE_PLAN", message: `plan was computed against a different ${what}` });
 
+  // Identity first: everything below is about whether the WORLD moved, and
+  // none of it matters if this context never described this transaction.
+  if (!context.isFor(transaction)) {
+    return { ok: false, stage: "context", code: "CONTEXT_MISMATCH", message: "the context was produced for a different transaction" };
+  }
   if (context.accounts !== state.accounts) return stale("Accounts instance");
   if (context.store !== state.store) return stale("OrderStore instance");
   if (context.book !== state.book) return stale("OrderBook instance");
@@ -850,9 +871,18 @@ export function prepare(
   if (!orders.ok) return { ok: false, stage: "store", code: orders.code, message: orders.message };
 
   // ── Book ──
-  if (transaction.bookOperations.length === 0) {
-    return { ok: true, prepared: { transaction, stagedBalances: balances.staged, stagedOrders: orders.staged, stagedBook: null } };
-  }
+  //
+  // Staged UNCONDITIONALLY once any order record changed, even when no book
+  // operations were supplied. Review 11 found the hole: skipping on an empty
+  // operation list let a malformed transaction create a live resting order
+  // with no insert, which OrderStore accepted and the book never saw. The
+  // order existed, was OPEN with its quantity outstanding, and was absent
+  // from the book - caught only by a diagnostic invariant run afterwards.
+  //
+  // The book's two-directional check is precisely the right place to catch
+  // this: every projected record that must rest needs an operation, and an
+  // empty list supplies none. An administrative credit still skips both
+  // components, because it changes no order record at all.
   const book = state.book.stage(transaction.bookOperations, orders.staged);
   if (!book.ok) return { ok: false, stage: "book", code: book.code, message: book.message };
 

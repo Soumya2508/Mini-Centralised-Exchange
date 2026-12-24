@@ -35,7 +35,7 @@ interface Fixture extends PlanningState {
   fund(userId: number, asset: string, amount: bigint): void;
   rest(userId: number, side: "buy" | "sell", price: bigint, qty: bigint): number;
   fingerprints(): string;
-  apply(t: ResolvedTransaction, ctx: Parameters<typeof prepare>[2]): void;
+  apply(accepted: Accepted): void;
 }
 
 function fixture(limits?: { maxBalance: bigint; maxSupply: bigint; maxRevision: number }): Fixture {
@@ -79,13 +79,13 @@ function fixture(limits?: { maxBalance: bigint; maxSupply: bigint; maxRevision: 
     fingerprints() {
       return `A:${accounts.fingerprint()}\nS:${store.fingerprint()}\nB:${book.fingerprint()}`;
     },
-    apply(t, ctx) {
-      const p = prepare(f, t, ctx, f.counters);
+    apply(accepted) {
+      const p = prepare(f, accepted, f.counters);
       if (!p.ok) throw new Error(`prepare: ${p.stage}/${p.code} ${p.message}`);
       accounts.commit(p.prepared.stagedBalances);
       if (p.prepared.stagedOrders !== null) store.commit(p.prepared.stagedOrders);
       if (p.prepared.stagedBook !== null) book.commit(p.prepared.stagedBook);
-      f.counters = t.countersAfter;
+      f.counters = accepted.transaction.countersAfter;
     },
   };
   return f;
@@ -99,7 +99,9 @@ function planPure(f: Fixture, command: TradingCommand): PlanResult {
   return result;
 }
 
-function accepted(f: Fixture, command: TradingCommand): { t: ResolvedTransaction; ctx: Parameters<typeof prepare>[2] } {
+type Accepted = Extract<PlanResult, { ok: true }>;
+
+function accepted(f: Fixture, command: TradingCommand): { t: ResolvedTransaction; ctx: Accepted } {
   const r = planPure(f, command);
   if (!r.ok) assert.fail(`expected acceptance, got ${r.fault ? "FAULT " : ""}${r.code}: ${r.message}`);
   const net = new Map<string, bigint>();
@@ -108,7 +110,7 @@ function accepted(f: Fixture, command: TradingCommand): { t: ResolvedTransaction
     net.set(u.asset, (net.get(u.asset) ?? 0n) + (u.availableAfter + u.lockedAfter) - (b.available + b.locked));
   }
   for (const [asset, delta] of net) assert.equal(delta, 0n, `plan must conserve ${asset}`);
-  return { t: r.transaction, ctx: r.context };
+  return { t: r.transaction, ctx: r };
 }
 
 function rejected(f: Fixture, command: TradingCommand, code: string): void {
@@ -444,7 +446,7 @@ describe("Planner: self-trading is permitted", () => {
     assert.equal(bal(t, ALICE, "BTC").locked, 0n);
 
     // And it actually applies.
-    f.apply(t, ctx);
+    f.apply(ctx);
     assert.equal(f.accounts.balanceOf(ALICE, "USDT").available, usdt(670));
     assert.equal(f.accounts.balanceOf(ALICE, "USDT").locked, usdt(330));
     assert.equal(f.accounts.balanceOf(ALICE, "BTC").available, btc(2));
@@ -470,7 +472,7 @@ describe("Planner: self-trading is permitted", () => {
     // The base leg does move: 1 BTC goes from locked to available.
     assert.equal(bal(t, ALICE, "BTC").available, btc(1));
     assert.equal(bal(t, ALICE, "BTC").locked, 0n);
-    f.apply(t, ctx);
+    f.apply(ctx);
     assert.deepEqual(f.accounts.checkInvariants(), []);
     assert.equal(f.book.size, 0);
   });
@@ -494,7 +496,7 @@ describe("Planner: self-trading is permitted", () => {
     assert.equal(bal(t, ALICE, "BTC").available, btc(3));
     assert.equal(bal(t, ALICE, "BTC").locked, btc(2));
     assert.equal(bal(t, ALICE, "BTC").available + bal(t, ALICE, "BTC").locked, btc(5));
-    f.apply(t, ctx);
+    f.apply(ctx);
     assert.deepEqual(f.accounts.checkInvariants(), []);
     assert.deepEqual(f.store.checkInvariants(), []);
   });
@@ -522,7 +524,7 @@ describe("Planner: self-trading is permitted", () => {
     assert.equal(bal(t, ALICE, "BTC").locked, 0n);
     assert.equal(bal(t, BOB, "USDT").available, usdt(102));
     assert.equal(bal(t, BOB, "BTC").locked, 0n);
-    f.apply(t, ctx);
+    f.apply(ctx);
     assert.deepEqual(f.accounts.checkInvariants(), []);
     assert.deepEqual(f.book.checkInvariants({ crossComponent: true }), []);
   });
@@ -541,7 +543,7 @@ describe("Planner: self-trading is permitted", () => {
     assert.ok(netsOut(t, ALICE, "USDT"), "the unrelated reservation is not rewritten");
     assert.equal(balEither(f, t, ALICE, "USDT").locked, usdt(50));
     assert.equal(balEither(f, t, ALICE, "USDT").available, usdt(950));
-    f.apply(t, ctx);
+    f.apply(ctx);
     assert.equal(f.store.view(faraway)?.openQty, btc(1), "the unrelated order is still open");
     assert.equal(f.accounts.balanceOf(ALICE, "USDT").locked, usdt(50));
     assert.deepEqual(f.accounts.checkInvariants(), []);
@@ -578,8 +580,8 @@ describe("Planner: cancellation", () => {
     f.fund(BOB, "BTC", btc(10));
     const makerId = f.rest(BOB, "sell", at(100), btc(1));
     f.fund(ALICE, "USDT", usdt(1_000));
-    const { t, ctx } = accepted(f, place(ALICE, "buy", at(100), btc(1)));
-    f.apply(t, ctx);
+    const { ctx } = accepted(f, place(ALICE, "buy", at(100), btc(1)));
+    f.apply(ctx);
     assert.equal(f.store.view(makerId)?.status, "FILLED");
     rejected(f, cancelCmd(BOB, makerId), "ORDER_NOT_CANCELLABLE");
   });
@@ -599,10 +601,10 @@ describe("Planner: review 10 regressions", () => {
 
     // Cancel #1 and APPLY it. Order #2's plan is now stale.
     const cancellation = accepted(f, cancelCmd(7, o1));
-    f.apply(cancellation.t, cancellation.ctx);
+    f.apply(cancellation.ctx);
     assert.equal(f.accounts.balanceOf(7, "USDT").locked, 0n);
 
-    const stale = prepare(f, second.t, second.ctx, f.counters);
+    const stale = prepare(f, second.ctx, f.counters);
     assert.equal(stale.ok, false, "the stale plan must be refused");
     if (!stale.ok) {
       assert.equal(stale.stage, "context");
@@ -755,7 +757,7 @@ describe("Planner: counters and administration", () => {
       nextOrderId: before.nextOrderId,
       nextTradeId: before.nextTradeId,
     });
-    f.apply(t, r.context);
+    f.apply(r);
     assert.equal(f.accounts.balanceOf(ALICE, "USDT").available, usdt(500));
     assert.equal(f.accounts.supplyOf("USDT"), usdt(500));
     assert.deepEqual(f.accounts.checkInvariants(), []);
@@ -877,7 +879,7 @@ describe("Planner: randomized soak", () => {
         continue;
       }
 
-      const prepared = prepare(f, r.transaction, r.context, f.counters);
+      const prepared = prepare(f, r, f.counters);
       if (!prepared.ok) {
         assert.fail(`iteration ${i}: plan accepted but ${prepared.stage} refused it with ${prepared.code}: ${prepared.message}`);
       }
