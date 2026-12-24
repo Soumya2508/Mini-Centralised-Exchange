@@ -14,7 +14,7 @@ import { settlementBenchmarks } from "./components/settlement.bench.js";
 import { accountsBenchmarks } from "./components/accounts.bench.js";
 import { orderStoreBenchmarks } from "./components/orderstore.bench.js";
 import { orderBookBenchmarks } from "./components/orderbook.bench.js";
-import { engineBenchmarks, reportEngineLine, type EngineBenchmarkResult } from "./engine.bench.js";
+import { engineBenchmarks, reportEngineScenario, type EngineScenarioResult } from "./engine.bench.js";
 
 function currentCommit(): string {
   try {
@@ -31,7 +31,6 @@ const SUITES: ReadonlyArray<readonly [string, () => BenchmarkResult[]]> = [
   ["accounts", accountsBenchmarks],
   ["orderstore", orderStoreBenchmarks],
   ["orderbook", orderBookBenchmarks],
-  ["engine", engineBenchmarks],
 ];
 
 function main(): void {
@@ -57,10 +56,24 @@ function main(): void {
     let group = "";
     for (const r of results) {
       if (r.group !== group) { group = r.group; console.log(`\n  -- ${group} --`); }
-      console.log(r.group === "Engine end-to-end" ? reportEngineLine(r as EngineBenchmarkResult) : reportLine(r));
+      console.log(reportLine(r));
     }
     console.log("");
     all.push(...results);
+  }
+
+  // ── The engine suite has a different result shape: one scenario holds
+  //      several runs, each bucketed by operation category. Kept separate
+  //      rather than flattened, so a scenario's categories stay together.
+  let engineResults: EngineScenarioResult[] = [];
+  if (filter === undefined || "engine".includes(filter)) {
+    process.stdout.write("engine: running...");
+    const t0 = Date.now();
+    engineResults = engineBenchmarks();
+    process.stdout.write(`\rengine: ${engineResults.length} scenarios in ${((Date.now() - t0) / 1000).toFixed(1)}s\n`);
+    console.log("\n  -- Engine end-to-end --");
+    for (const r of engineResults) for (const line of reportEngineScenario(r)) console.log(line);
+    console.log("");
   }
 
   const stamp = new Date().toISOString().replace(/[:.]/g, "-");
@@ -80,12 +93,16 @@ function main(): void {
       "samplesNs preserves every individual timing in measurement order, so the summary statistics can be re-derived or challenged independently.",
       "The OrderBook pre-fix comparison changes more than the validation loop: the frozen baseline also performs different token and record validation, since it accepts a wrapper while the corrected version resolves records from the token. The measured difference is therefore 'the corrected implementation versus the pre-fix one', not 'the Map versus the find' in isolation.",
       "The balanceOf working-set experiment is CONSISTENT WITH a memory-hierarchy explanation and rules out Map size as the cause. It does not conclusively isolate cache behaviour: no counters were read, and allocation and pointer-chasing effects were not separated.",
+      "Engine end-to-end latencies are bucketed by what each command ACTUALLY did (non-crossing placement, single-maker execution, multi-maker execution, cancellation, administrative credit, business rejection), not by the scenario's name. In a sweep scenario the sweeping command is one in makersPerSweep+1, so a single per-scenario distribution would have described the maker placements.",
+      "An internal-failure or poisoned outcome is not a category: it throws and invalidates the run. Setup commands are verified to succeed and the resulting book size, historical order count and funding are asserted before timing begins.",
+      "Non-crossing placement scenarios vary the resting ORDER count at a fixed number of distinct price LEVELS. They say nothing about how cost scales with the number of distinct prices; the component suite shows new-level insertion is not flat in that.",
       "Engine end-to-end results are in-process, single-threaded and non-durable. No write-ahead log, database, network or client. They are not client-facing throughput and must not be compared with the previous implementation's durable figures.",
     ],
     results: all,
+    engineScenarios: engineResults,
   }, (_k, v) => (typeof v === "bigint" ? v.toString() : v), 2) + "\n");
 
-  console.log(`${all.length} benchmarks, ${((Date.now() - started) / 1000).toFixed(1)}s total`);
+  console.log(`${all.length} component benchmarks, ${engineResults.length} engine scenarios, ${((Date.now() - started) / 1000).toFixed(1)}s total`);
   console.log(`raw results: bench/results/${path.basename(file)}`);
 }
 
