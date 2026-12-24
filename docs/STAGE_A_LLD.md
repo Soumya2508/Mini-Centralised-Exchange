@@ -3,14 +3,25 @@
 **Scope:** a pure, sequential, in-memory exchange engine. No HTTP, no WAL, no
 PostgreSQL, no concurrency. A library plus a test harness.
 
-**Status:** revision 2, addressing Independent Technical Review 03. Not
-approved. Not implemented.
+**Status:** revision 3, addressing Independent Technical Review 04. Sections
+A-D approved; `domain/units.ts` and `domain/validate.ts` approved for
+implementation. All other modules remain design-only.
 
 **Relationship to the previous implementation:** none. This is a clean design.
 The previous engine is preserved at commit `e385148` as historical reference.
 No file from it is carried forward.
 
 ---
+
+## Change log — revision 3
+
+| # | Change | Source |
+|---|---|---|
+| 16 | Crossing condition now checked before the head node of **every** level, including the first | Review 04 §2A |
+| 17 | Idempotency claim corrected — absolute values do not grant it; sequence verification, unique ids, duplicate handling and an atomic cursor do | Review 04 §2B |
+| 18 | Documented that `MAX_BALANCE` is unreachable by ordinary trading while it equals `MAX_SUPPLY`; boundary tests must use a reduced test market | Review 04 §2C |
+| 19 | Apply sequence now includes credited supply, captures `previousOpenQty` before writing, adjusts cached level totals, and checks the **combined** balance limit | Review 04 §2D |
+| 20 | Counter exhaustion reclassified from poison to tier-1 rejection; a counter may only be allocated if the resulting value stays safe; stale plan distinguished from post-mutation failure | Review 04 §2E |
 
 ## Change log — revision 2
 
@@ -263,6 +274,35 @@ internal limit into a trading outcome.
 
 **Zero rules.** `quantity > 0`, `price > 0`, `creditAmount > 0`, all strictly.
 Zero is rejected for each, with a distinct code, and each has a test.
+
+**A constraint the bounds imply: `baseDecimals >= 6`.** Discovered while
+implementing `units.ts`, not during design. The largest notional a market can
+produce is `maxAlignedPrice * maxAlignedQuantity / baseScale`, which is at most
+`10^18 * 10^18 / 10^baseDecimals = 10^(36 - baseDecimals)`. For that to stay
+within `MAX_BALANCE` of `10^30`, `baseDecimals` must be at least 6.
+
+A market with fewer base decimals is syntactically valid and passes the
+exactness condition, but cannot exist — `createMarket` rejects it with
+`MAX_NOTIONAL_ABOVE_BALANCE_LIMIT`. Note that **a larger `lotSize` does not
+help**: alignment constrains granularity, not magnitude, since
+`maxAlignedQuantity = floor(MAX_QUANTITY / lotSize) * lotSize` stays close to
+`MAX_QUANTITY` whatever the lot size is. Only additional base precision, or
+lower global bounds, changes the outcome.
+
+**Reachability of the balance limit, stated honestly.** `MAX_SUPPLY` and
+`MAX_BALANCE` are both `10^30`. Under the conservation invariant (F4) the total
+of an asset across all accounts equals `creditedSupply`, so no single account
+can ever hold more than the total supply. With the two limits equal,
+**exceeding `MAX_BALANCE` through an ordinary trade is unreachable.** Reaching
+it by credits is also impractical: `MAX_QUANTITY` caps a single credit at
+`10^18`, so it would take `10^12` credit commands.
+
+The limit check is therefore a defence against a future configuration where the
+two bounds differ, or against a bug, not a business path that ordinary
+operation can reach. Boundary tests for it must use a **deliberately reduced
+test market** with small limits, or construct state directly as a fixture. No
+test may claim to have exercised the limit through ordinary trading, because it
+cannot be done.
 
 ### B.4 External representation
 
@@ -559,11 +599,26 @@ it is built, this check can never fail in normal operation. It exists because
 Stage D will queue plans, and it is the sequencing boundary the architecture
 needs preserved. G.1 exercises it by constructing a stale plan deliberately.
 
-**Safe-integer exhaustion.** Every `number` counter is checked against
-`Number.MAX_SAFE_INTEGER` before allocation. Exceeding it is an unexpected
-internal condition, not a business rejection, and poisons the engine (E.4 tier
-3). At one million orders per second this is roughly 285 years away, but the
-behaviour is defined rather than undefined.
+**Safe-integer exhaustion.** A counter may be allocated only if the value it
+would advance *to* is still safe. Concretely, allocation requires
+`nextX + requiredAllocations <= Number.MAX_SAFE_INTEGER`. The largest safe
+integer is therefore allocatable only when nothing further would be needed;
+**no authoritative counter is ever left in an unsafe state.**
+
+Revision 2 said exhaustion poisons the engine. That contradicted the three-tier
+policy, because exhaustion is detected during *planning*, which is pure and
+mutates nothing. Corrected: exhaustion is a **tier 1 business rejection**
+(`COUNTER_EXHAUSTED`) — the command fails, no state changes, and the engine
+stays usable for reads and for cancels, which need no new identifiers.
+
+At one million orders per second `Number.MAX_SAFE_INTEGER` is roughly 285 years
+away. The behaviour is defined rather than left undefined.
+
+**Stale plan versus failure after mutation.** These are different tiers and
+must not be conflated. A plan whose `sequence` does not match is detected at
+step 1 of apply, *before any mutation*, and is a **tier 1 rejection**. Only a
+failure at step 5 or later — after writing has begun — is tier 3 and poisons
+the engine.
 
 ### E.1 Phase 1 — Validate
 
@@ -587,16 +642,16 @@ rediscovered from the unchanged authoritative state. The cursor is now explicit
 and strictly monotonic:
 
 ```
-levelIdx := 0
-node     := head of level at prices[0]          (null if the book side is empty)
+levelIdx  := 0
+node      := null
 remaining := taker.quantity
 
 loop:
-    if node is null:                            // current level exhausted
-        levelIdx += 1
+    if node is null:                            // need a level: first, or current exhausted
         if levelIdx >= prices.length:    break  // book side exhausted
         if prices[levelIdx] does not cross the taker's limit: break
         node := head of level at prices[levelIdx]
+        levelIdx += 1
         continue
 
     makerOpen := provisional.get(node.orderId) ?? node.order.openQty
@@ -612,10 +667,14 @@ loop:
 
     if makerOpen - fillQty == 0:  node := node.next     // maker consumed
     if remaining == 0:            break                 // taker satisfied
-
-if remaining > 0:
-    plan a resting order for `remaining`
 ```
+
+The crossing condition is evaluated **before the head node of every level,
+including the first.** Revision 2 checked it only when advancing, which would
+have let a buy at 100 match an ask at 110 if that ask were the best. The
+condition is `price <= limit` for a buy and `price >= limit` for a sell.
+
+When the walk ends with `remaining > 0`, a resting order is planned for it.
 
 The cursor only ever moves forward through nodes and forward through the price
 array. An exhausted maker or level is passed once and never revisited. The
@@ -703,10 +762,23 @@ The five distinct facts the review asked to separate are now separate:
 | an order reached a terminal state | `status` in either record |
 
 **Absolute values, not deltas.** Every quantity, balance and supply figure is
-the value *after* the transaction, not a change to it. Two reasons: applying
-the same record twice is then harmless, which is what makes the future
-projection idempotent; and a delta can contradict an absolute, whereas an
-absolute cannot contradict itself. The cost is a few more bytes per record.
+the value *after* the transaction, not a change to it. The reason is that a
+delta is only meaningful against a specific prior value, so a misapplied delta
+corrupts silently, whereas an absolute either matches the record's sequence or
+does not.
+
+**This is not idempotency, and revision 2 claimed too much.** Re-applying an
+absolute balance is harmless only if nothing *newer* has been applied since;
+replaying an old record after a later one restores stale state. Inserting the
+same trade twice, or re-inserting an order into the book, are duplicate side
+effects that absolute values do nothing about.
+
+Idempotent projection needs four things, none of which are the value encoding:
+sequence verification so a record out of order is refused, unique identifiers
+so duplicate rows can be detected, explicit duplicate handling on insert, and
+an atomic cursor update committed with the data it accounts for. Those belong
+to Stage G. Absolute values make that machinery simpler; they do not replace
+it.
 
 **This is also the future WAL record.** Implications:
 
@@ -724,17 +796,36 @@ serialise unchanged at Stage C.
 ### E.4 Phase 3 — Apply, and failure handling
 
 ```
-1. verify plan.sequence === nextTxSequence            else reject, no mutation
+1. verify plan.sequence === nextTxSequence            else REJECT, no mutation
 2. compute every new balance into a staging map
-3. assert every staged available and locked is >= 0 and <= MAX_BALANCE
-4. commit staged balances in one pass
-5. apply order-record changes
-6. apply book insert and removals
-7. advance counters to plan.countersAfter
+3. assert each staged available >= 0, locked >= 0,
+   AND (available + locked) <= MAX_BALANCE            the combined limit, not each part
+4. compute staged creditedSupply and assert <= MAX_SUPPLY
+5. commit staged balances and supply in one pass
+6. for each order change, capture previousOpenQty BEFORE writing,
+   then write the absolute quantities and status
+7. adjust each touched level's totalOpen by (newOpenQty - previousOpenQty)
+8. apply book removals, then the book insert
+9. advance counters to plan.countersAfter
 ```
 
-Balances are effectively atomic without copying: if step 3 finds a violation,
-nothing has been written.
+Balances are effectively atomic without copying: if step 3 or 4 finds a
+violation, nothing has been written.
+
+Three details the review required, each with a reason:
+
+- **Step 3 checks `available + locked` together**, not each component. Checking
+  them individually would let a balance pass with each half under the limit
+  while the total is over it.
+- **Step 4 applies credited-supply changes.** Revision 2's sequence omitted
+  them, which would have broken the conservation invariant on every credit.
+- **Step 6 captures `previousOpenQty` before writing.** Because a book node
+  references the canonical mutable order record (D.2), writing the new absolute
+  quantity first destroys the old one, and `level.totalOpen` can then no longer
+  be adjusted. This is the specific hazard of sharing one object between the
+  store and the book, and the ordering above is how it is avoided. A partially
+  filled order that stays resting is exactly the case: its node is not removed,
+  so only the cached total changes.
 
 **Three tiers of failure.**
 
