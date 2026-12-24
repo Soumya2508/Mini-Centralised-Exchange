@@ -1158,3 +1158,141 @@ The header of `OrderBook.ts` now carries a table distinguishing:
 A batch creating or emptying many distinct levels is therefore O(K · P), not
 O(K). Accepted for now: P is small for a single pair, and the structure is not
 to be replaced before it has been measured.
+
+---
+
+## Revision 5 — the Planner (independent review 09, part 3)
+
+### The token contradiction
+
+Review 09 observed that a planner described as token-free yet returning tokens
+is contradictory. It is. Two functions:
+
+| | purity | job |
+|---|---|---|
+| `plan(market, state, command, options)` | reads only | all arithmetic, matching, accounting |
+| `prepare(state, plan)` | stages | calls each component's `stage()`, collects tokens |
+
+`plan` has no staging whatever, so its purity is mechanically checkable: every
+fingerprint must be byte-identical afterwards. `prepare` contains no arithmetic
+of its own, so a bug there can only be a wiring bug, never a financial one.
+
+`prepare` stages OrderStore **before** OrderBook, because the book's token is
+bound to the store's batch and verifies at commit that the store went first.
+
+### Determinism
+
+No clock, no randomness, no output that depends on iteration order. The new
+order's id is an **input** (`options.newOrderId`), not something the Planner
+allocates — allocating would make it stateful. The same command against the
+same state produces the same plan byte for byte, asserted by test 4.
+
+### Reserve before matching
+
+The taker's worst-case cost moves from available to locked before the book is
+consulted:
+
+| side | reserve | asset |
+|---|---|---|
+| buy | `settle(limitPrice, quantity)` | quote |
+| sell | `quantity` | base |
+
+A taker who cannot afford their own limit is rejected with no matching
+attempted (tests 5, 6). This is what keeps the accounting safe across a sweep:
+the money was set aside at the worst price the order could possibly pay.
+
+### Who can receive price improvement — provably one party
+
+The taker on a **buy**, and nobody else:
+
+- A buy taker reserves at their limit and executes at maker prices at or below
+  it. The difference is over-reservation and is released.
+- A sell taker reserves `quantity` in **base**, which is exact at any execution
+  price. Nothing is over-reserved; they simply receive more quote (test 13).
+- A maker always executes at their own price — the price they reserved
+  against. Never over-reserved.
+
+The released amount is `settle(limit, executed) − Σ quoteAmount`. Because
+`settle` is exactly distributive over lot-aligned quantities,
+`settle(limit, quantity) = settle(limit, executed) + settle(limit, resting)`,
+so the locked remainder is exactly the reserve for what still rests —
+verified by hand in tests 14 and 16.
+
+### The provisional overlay
+
+Balances are read through a copy-on-read overlay keyed `userId|asset`, seeded
+lazily from Accounts. Without it, a taker sweeping two orders from the same
+maker would compute both fills against that maker's original balance and the
+second would overwrite the first (test 20). Every read and write during
+planning goes through it, so each step sees the effects of the ones before.
+
+`updates()` emits absolute post-transaction values in first-touch order, and
+omits accounts whose balance did not actually change.
+
+### Counters are read, never advanced
+
+`plan` checks revision headroom on all three components and that the new order
+id is free, so `prepare` cannot fail for those reasons after planning has
+already succeeded. Test 26 covers the duplicate id; the soak (test 31) asserts
+the property directly — any `prepare` failure after an accepted plan is a test
+failure, not a business outcome.
+
+### Self-trade
+
+Rejected outright (`SELF_TRADE`), so the taker's intent is never silently
+altered. Real venues offer cancel-newest, cancel-oldest and cancel-both
+instead; those need a policy input and are deferred, not forgotten.
+
+### Three findings from reviewing the tests
+
+All twenty-three numbered tests passed on the first run, which is the moment to
+distrust the tests rather than the code. Reviewing them produced three
+corrections.
+
+**1. The purity assertion was unverified.** Injecting a one-unit credit into
+the planning path fails 19 tests with "plan must not mutate authoritative
+state". The check is not vacuous.
+
+**2. `NOTIONAL_LIMIT_EXCEEDED` is unreachable.** Validation bounds price at
+`maxAlignedPrice` and quantity at `maxAlignedQuantity`, and `createMarket`
+derives `maxNotional` such that
+
+```
+settle(maxAlignedPrice, maxAlignedQuantity) === maxNotional
+```
+
+**exactly** — confirmed for `baseDecimals` 8 and for 6, the smallest the
+exactness condition permits, where it also saturates `MAX_BALANCE`. That is
+the earlier `baseDecimals >= 6` derivation confirmed from the other direction.
+The guard stays as a tier-2 assertion against validation and market
+construction drifting apart; test 29 documents why it cannot fire from
+outside, rather than pretending it is a reachable rejection.
+
+**3. Seven paths were untested.** Sell-side partial resting, sell-side
+sweeping, duplicate order ids, cancelling a partially-filled order, cancelling
+something with nothing open, and the two limit guards. Tests 24 to 30.
+
+### Verified fault detection
+
+A test suite that has never failed proves nothing, so four defect classes were
+injected and each was caught by a different layer:
+
+| injected defect | caught by |
+|---|---|
+| execution at the taker's price | hand-written maker-price tests (7 failures) |
+| maker never paid | `PLAN_NOT_CONSERVATIVE` inside `plan` (15) |
+| taker credited twice | `PLAN_NOT_CONSERVATIVE` inside `plan` (15) |
+| order arithmetic corrupted, balances still conserving | the soak's staging-refusal assertion, `QUANTITY_IDENTITY_VIOLATED` (5) |
+
+The fourth matters most: it conserves every balance perfectly and is still
+invalid — review 07's lesson, now with a test that enforces it.
+
+### The soak
+
+Test 31 runs 4,000 random-but-valid commands against five funded accounts,
+committing 2,605 of them, and after **every** committed transaction
+re-verifies all three components' invariants (including the cross-component
+pass) plus a global audit that no asset was created or destroyed. A seeded
+xorshift PRNG makes any failure reproducible. The test also asserts that a
+meaningful number of transactions actually committed, so it cannot pass by
+bouncing off rejections.
