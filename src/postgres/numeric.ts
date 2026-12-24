@@ -116,8 +116,25 @@ export function fromIdentifier(value: number, field: string): string {
   return value.toString();
 }
 
-/** A small count that is known to fit, such as seq_in_transaction. */
+/**
+ * A small count from an INTEGER (int4) column, such as seq_in_transaction.
+ *
+ * int4 tops out at 2^31-1, comfortably inside Number.MAX_SAFE_INTEGER, so the
+ * driver's own parse to a JavaScript number is exact and is accepted here. A
+ * string is accepted too, in case the column is ever widened to BIGINT and the
+ * global parsers start returning one. Either way the value is validated; the
+ * point of this function is that a count never silently becomes a float.
+ */
 export function toCount(value: unknown, field: string): number {
+  if (typeof value === "number") {
+    if (!Number.isInteger(value) || value < 0) {
+      throw new NumericConversionError(`${field}: ${value} is not a non-negative integer`);
+    }
+    if (!Number.isSafeInteger(value)) {
+      throw new NumericConversionError(`${field}: ${value} is beyond exact integer range`);
+    }
+    return value;
+  }
   const exact = toBigInt(value, field);
   if (exact < 0n || exact > BigInt(MAX_SAFE)) {
     throw new NumericConversionError(`${field}: ${exact} is out of range for a count`);
