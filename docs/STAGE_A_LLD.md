@@ -3,11 +3,34 @@
 **Scope:** a pure, sequential, in-memory exchange engine. No HTTP, no WAL, no
 PostgreSQL, no concurrency. A library plus a test harness.
 
-**Status:** design. Not approved. Not implemented.
+**Status:** revision 2, addressing Independent Technical Review 03. Not
+approved. Not implemented.
 
 **Relationship to the previous implementation:** none. This is a clean design.
 The previous engine is preserved at commit `e385148` as historical reference.
-No file from it is carried forward into Stage A.
+No file from it is carried forward.
+
+---
+
+## Change log — revision 2
+
+| # | Change | Source |
+|---|---|---|
+| 1 | `TransactionPlan` restructured: every accepted order now produces an `orderCreated` record independent of whether it rests | Review §2 |
+| 2 | Order id and arrival sequence merged into one counter — they always advanced together, so two fields were redundant and could contradict | Review §2 (redundancy), §4 |
+| 3 | `MAX_BALANCE` / regex digit-count inconsistency resolved; the regex is now a syntax pre-filter only and numeric bounds are authoritative | Review §3 |
+| 4 | Resulting balances validated during planning, not just command inputs; a bound breach rejects the whole command | Review §3 |
+| 5 | Full market-configuration validation, with the config copied and frozen | Review §3 |
+| 6 | New section E.0: counter ownership. The planner receives counters read-only and returns allocations; counters advance only on successful apply | Review §4 |
+| 7 | Transaction sequence verified as next-expected at apply time | Review §4 |
+| 8 | Failure handling split into three tiers; a poisoned engine refuses ordinary reads, not just commands | Review §5 |
+| 9 | New section A.6: account bootstrap, with `CreditBalance` on a separate administrative entry point | Review §6 |
+| 10 | New section D.2: explicit state-ownership table; one canonical `Order` object referenced by the book node, never copied | Review §7 |
+| 11 | Matching cursor made explicit and monotonic in E.2 so an exhausted maker or level is never rediscovered | Review §8 |
+| 12 | Fourteen invariants added, including linked-list structural checks and cycle detection; fingerprint requirements specified | Review §9 |
+| 13 | The reference matcher now implements its own arithmetic and shares no code with production | Review §9 |
+| 14 | Sorted-array-over-skip-list restated as an unverified hypothesis with a measurement plan | Review §1 |
+| 15 | Roadmap: process lock precedes any shared-WAL deployment; no compaction before safe recovery and projection rebuild; a fresh PostgreSQL baseline is required before any comparative claim | Review §10 |
 
 ---
 
@@ -17,7 +40,7 @@ No file from it is carried forward into Stage A.
 
 Stage A supports exactly one trading pair, fixed at construction.
 
-| Property | Value for the reference pair | Meaning |
+| Property | Reference value | Meaning |
 |---|---|---|
 | `base` | `BTC` | the asset being bought and sold |
 | `quote` | `USDT` | the asset paid with |
@@ -26,15 +49,30 @@ Stage A supports exactly one trading pair, fixed at construction.
 | `tickSize` | 10_000 quote units | prices must be a multiple (0.01 USDT per BTC) |
 | `lotSize` | 10_000 base units | quantities must be a multiple (0.0001 BTC) |
 
-Fees are zero in Stage A. There are no withdrawals and no order amendment.
+Fees are zero. There are no withdrawals and no order amendment.
+
+**Configuration validation.** The constructor rejects a configuration unless
+all of the following hold. The engine cannot be built in an invalid state.
+
+1. `base` and `quote` are non-empty strings of `[A-Z0-9]{1,16}`
+2. `base !== quote`
+3. `0 <= baseDecimals <= 18` and `0 <= quoteDecimals <= 18`
+4. `tickSize > 0` and `lotSize > 0`, both `bigint`
+5. `(tickSize * lotSize) % 10^baseDecimals === 0` — the exactness condition (B.2)
+6. `tickSize <= MAX_PRICE` and `lotSize <= MAX_QUANTITY`
+7. the largest representable notional stays inside `MAX_BALANCE` (B.3)
+
+The constructor takes a **structural copy** of the configuration and
+`Object.freeze`s it. A caller mutating the object it passed in cannot change
+market semantics afterwards.
 
 ### A.2 Supported commands
 
-| Command | Effect |
-|---|---|
-| `CreditBalance` | bootstrap/deposit: increase a user's available balance |
-| `PlaceLimitOrder` | GTC limit buy or sell; reserve, match, rest the remainder |
-| `CancelOrder` | cancel a resting order by id; release its remaining reservation |
+| Command | Entry point | Effect |
+|---|---|---|
+| `CreditBalance` | `executeAdmin()` | create the account if unknown; increase available balance |
+| `PlaceLimitOrder` | `execute()` | GTC limit buy or sell: reserve, match, rest the remainder |
+| `CancelOrder` | `execute()` | cancel a resting order; release its remaining reservation |
 
 Every command returns a `TransactionResult`. Nothing else mutates state.
 
@@ -42,23 +80,14 @@ Every command returns a `TransactionResult`. Nothing else mutates state.
 
 - **Price-time priority.** Better price first; within a price, earliest arrival first.
 - **Maker-price execution.** A trade executes at the resting order's price.
-- **Reserve before matching.** The full reservation is taken on acceptance,
-  before any matching work begins.
+- **Reserve before matching.** The full reservation is taken on acceptance.
 - **Self-trading is permitted** and documented as a known limitation.
-  Prevention is a feature, deferred.
 - **Partial fills retain arrival priority.** A partially filled resting order
-  keeps its original sequence number and does not move to the back of its queue.
+  keeps its arrival number and does not move to the back of its queue.
 
 ### A.4 Order lifecycle
 
-States:
-
 ```
-            ┌──────────────┐
-   (reject) │              │
-  ──────────┤  REJECTED    │   terminal; no state change of any kind
-            └──────────────┘
-
    accept ──> OPEN ──┬──> PARTIALLY_FILLED ──┬──> FILLED      (terminal)
                      │                       │
                      ├──> FILLED             ├──> CANCELLED   (terminal)
@@ -70,21 +99,21 @@ Legal transitions, and nothing else:
 
 | From | To | Trigger |
 |---|---|---|
-| OPEN | PARTIALLY_FILLED | a fill that leaves `openQty > 0` |
-| OPEN | FILLED | a fill that leaves `openQty == 0` |
+| OPEN | PARTIALLY_FILLED | a fill leaving `openQty > 0` |
+| OPEN | FILLED | a fill leaving `openQty == 0` |
 | OPEN | CANCELLED | cancel |
 | PARTIALLY_FILLED | PARTIALLY_FILLED | another fill leaving `openQty > 0` |
 | PARTIALLY_FILLED | FILLED | a fill leaving `openQty == 0` |
 | PARTIALLY_FILLED | CANCELLED | cancel of the remainder |
 
-`REJECTED` is not a state an order enters; a rejected command creates no order.
-This answers the open product question: **rejected requests produce a request
-outcome, not an order record.** Order ids are allocated only on acceptance, so
-the id sequence has no gaps from rejections.
+An incoming order that fills completely on arrival goes **straight to FILLED**
+without ever being OPEN or entering the book. It still gets a complete order
+record (see E.3).
+
+`REJECTED` is not an order state. A rejected command creates no order and
+consumes no identifier, so the id sequence has no gaps from rejections.
 
 ### A.5 Quantity identity
-
-For every order, at all times:
 
 ```
 originalQty == executedQty + openQty + cancelledQty
@@ -96,49 +125,77 @@ originalQty == executedQty + openQty + cancelledQty
 
 Cancellation moves the whole of `openQty` into `cancelledQty` in one step.
 
+### A.6 Accounts and bootstrap
+
+**User identifiers.** Integers, `1 <= userId <= Number.MAX_SAFE_INTEGER`.
+**Zero is not a valid user id.** This is stated rather than left implicit
+because the previous implementation excluded user 0 by accident, through a
+falsy check, and nobody had decided whether it was legal.
+
+**Asset identifiers.** Only the two configured assets are valid. Any other
+string is rejected with `UNKNOWN_ASSET`. There is no asset registry.
+
+**Account existence.** An account exists once it has been credited at least
+once. There is no registration command and no authentication in Stage A.
+
+| Command | Unknown user |
+|---|---|
+| `CreditBalance` | creates the account with `available = amount`, `locked = 0` |
+| `PlaceLimitOrder` | rejected, `UNKNOWN_ACCOUNT` |
+| `CancelOrder` | rejected, `UNKNOWN_ACCOUNT` |
+
+**`CreditBalance` semantics.** `amount > 0` strictly; crediting zero is
+rejected. It increases `available` only and never touches `locked`. It also
+increases the engine's `creditedSupply` tally for that asset, which is what the
+conservation invariant (F4) is checked against.
+
+**Why it sits on a separate entry point.** `CreditBalance` mints assets. When
+Stage H exposes the engine over HTTP, only `execute()` is wired to the public
+API; `executeAdmin()` is not reachable from it. A client therefore cannot
+credit its own balance regardless of what it sends. This is a structural
+separation rather than a permission check, so there is no flag to get wrong.
+
+`CreditBalance` is still a first-class command with a plan and a transaction
+sequence, so it is loggable and replayable when the WAL arrives.
+
 ---
 
 ## B. Financial representation
 
-All monetary and quantity values are `bigint`. `number` is used only for array
-indices, order ids, sequence numbers and benchmark timings — never for a value
-that represents money or an asset amount.
+All monetary and quantity values are `bigint`. `number` is used only for user
+ids, order ids, trade ids, array indices, counters and benchmark timings —
+never for a value representing money or an asset amount.
 
 ### B.1 Units
 
 | Term | Definition |
 |---|---|
-| **base unit** | the smallest indivisible amount of the base asset: `1e-8 BTC` |
-| **quote unit** | the smallest indivisible amount of the quote asset: `1e-6 USDT` |
-| **quantity** (`q`) | an integer count of base units |
-| **price** (`p`) | an integer count of quote units per **one whole unit of base currency** |
+| **base unit** | smallest indivisible amount of the base asset: `1e-8 BTC` |
+| **quote unit** | smallest indivisible amount of the quote asset: `1e-6 USDT` |
+| **quantity** (`q`) | integer count of base units |
+| **price** (`p`) | integer count of quote units per **one whole unit of base currency** |
 
-So the human price `50 000.25 USDT per BTC` is stored as
-`50_000.25 × 10^6 = 50_000_250_000` quote units, and the human quantity
-`0.015 BTC` is stored as `0.015 × 10^8 = 1_500_000` base units.
+`50 000.25 USDT per BTC` is stored as `50_000_250_000`.
+`0.015 BTC` is stored as `1_500_000`.
 
 ### B.2 The settlement equation, and why it is exact
-
-Notional cost in quote units:
 
 ```
 cost(p, q) = (p * q) / 10^baseDecimals
 ```
 
-Worked example: `p = 50_000_250_000`, `q = 1_500_000`
+Worked: `p = 50_000_250_000`, `q = 1_500_000`
 
 ```
-p * q            = 75_000_375_000_000_000
-/ 10^8           =        750_003_750 quote units
-                 =            750.00375 USDT        ✓
+p * q  = 75_000_375_000_000_000
+/ 10^8 =        750_003_750 quote units  =  750.00375 USDT   ✓
 ```
 
-The division must be **exact**, or the exchange silently creates or destroys
-value. BigInt division truncates, so this is not a rounding question — it is a
-correctness question.
+BigInt division truncates, so the division must be **exact** or the exchange
+silently creates or destroys value.
 
-**Exactness condition.** Require every price to be a multiple of `tickSize`
-and every quantity a multiple of `lotSize`. Then any product is
+**Exactness condition.** Require every price to be a multiple of `tickSize` and
+every quantity a multiple of `lotSize`. Any product is then
 
 ```
 (k · tickSize) · (m · lotSize) = k·m · (tickSize · lotSize)
@@ -150,92 +207,119 @@ which is divisible by `10^baseDecimals` for all `k, m` **if and only if**
 (tickSize * lotSize) mod 10^baseDecimals == 0
 ```
 
-This is validated once, at market construction, and it makes exactness a
-property of the configuration rather than something each calculation has to be
-careful about.
+Validated once at construction. Exactness becomes a property of the
+configuration rather than something each calculation must be careful about.
 
-For the reference pair: `10_000 × 10_000 = 10^8`, and `10^8 mod 10^8 == 0`. ✓
-The finest representable notional is therefore exactly 1 quote unit.
+Reference pair: `10_000 × 10_000 = 10^8`, and `10^8 mod 10^8 == 0` ✓. The
+finest representable notional is exactly 1 quote unit.
 
-If a future pair is configured that fails this check, construction throws. The
-engine cannot be built in an inexact state.
+This is a real restriction: some tick/lot combinations cannot be configured.
+That is deliberate — refusing to build an inexact market is preferable to
+rounding silently.
 
 ### B.3 Bounds
 
-BigInt cannot overflow, but unbounded values cause two real problems: memory
-and CPU exhaustion from adversarial input, and values that cannot be stored in
-PostgreSQL later.
+BigInt cannot overflow, but unbounded values cause memory and CPU exhaustion
+from adversarial input, and produce values that will not fit in PostgreSQL.
 
-| Bound | Value | Reason |
+| Bound | Value | Applies to |
 |---|---|---|
-| `MAX_PRICE` | `10^18` quote units | far beyond any real price; keeps products small |
-| `MAX_QUANTITY` | `10^18` base units | same |
-| `MAX_BALANCE` | `10^30` units | any balance must fit `NUMERIC(38,0)` in PostgreSQL |
+| `MAX_PRICE` | `10^18` | a single order's limit price |
+| `MAX_QUANTITY` | `10^18` | a single order's quantity, and a single credit amount |
+| `MAX_BALANCE` | `10^30` | **`available + locked` combined**, per `(user, asset)` |
+| `MAX_SUPPLY` | `10^30` | `creditedSupply` per asset |
 
-Largest intermediate: `MAX_PRICE × MAX_QUANTITY = 10^36`, and after division
-`10^28` — inside `NUMERIC(38,0)` with room to spare.
+Largest intermediate: `MAX_PRICE × MAX_QUANTITY = 10^36`; after division,
+`10^28`. Inside `NUMERIC(38,0)` with room to spare.
 
-Every command is checked against these before any state is read.
+**The regex and the bounds have different jobs.** Revision 1 conflated them and
+the digit counts contradicted. Corrected:
+
+- the **regex** is a syntax pre-filter: it rejects malformed strings and
+  absurdly long input before `BigInt()` is called on it. It allows up to 40
+  digits, which is comfortably above every bound.
+- the **numeric bounds** are authoritative and are checked after conversion.
+
+So nothing is accepted because the regex allowed it, and nothing is rejected
+because the regex was too narrow.
+
+**Input bounds are not sufficient.** A command can be individually valid and
+still produce an out-of-range result. All three of these must be rejected
+*before* any mutation:
+
+- an account at `MAX_BALANCE` receiving one more unit
+- a seller whose proceeds would push `available + locked` past `MAX_BALANCE`
+- a buyer whose received base assets would do the same
+
+The planner therefore validates every **resulting** balance, not just the
+command inputs. Because planning is pure and produces the complete set of
+deltas before anything is applied, a breach rejects the **entire command** —
+there is no partially settled state to unwind. A sweep that would overflow a
+maker on its seventh fill rejects all seven, not six.
+
+A balance cap is a system limit, not a market condition, so stopping the sweep
+early and resting the remainder would be wrong: it would silently convert an
+internal limit into a trading outcome.
+
+**Zero rules.** `quantity > 0`, `price > 0`, `creditAmount > 0`, all strictly.
+Zero is rejected for each, with a distinct code, and each has a test.
 
 ### B.4 External representation
 
-External input (HTTP bodies, WAL records, SQL rows) is untrusted text, not
-numbers. The boundary rule:
+External input is untrusted text, not numbers.
 
-> Financial values cross the boundary as **canonical decimal integer strings**,
-> never as JSON numbers.
+> Financial values cross process boundaries as **canonical decimal integer
+> strings**, never as JSON numbers.
 
 `JSON.parse` turns a numeric literal into a float64 and the precision is gone
-before any validation can run. `"750003750"` survives intact.
+before validation can run. `"750003750"` survives intact.
 
-Validation and conversion, in order:
+Validation order:
 
 1. the value is a string
-2. it matches `/^(0|[1-9][0-9]{0,29})$/` — no sign, no decimal point, no
+2. it matches `/^(0|[1-9][0-9]{0,39})$/` — no sign, no decimal point, no
    exponent, no leading zeros, bounded length
 3. `BigInt(s)` succeeds
 4. the result is within the bound for its field
 5. price is a multiple of `tickSize`; quantity is a multiple of `lotSize`
+6. the field's zero rule is satisfied
 
-Only after all five does the value become an internal domain value. There is a
-distinct TypeScript type for each side of that boundary so untrusted and
-validated values cannot be confused:
+Distinct types either side of the boundary:
 
 ```ts
-type RawOrderRequest = {              // untrusted, from outside
+type RawOrderRequest = {              // untrusted
   userId: unknown; side: unknown;
   price: unknown; quantity: unknown;
 };
 
-type PlaceLimitOrder = {              // validated, internal
+type PlaceLimitOrder = {              // validated
   readonly userId: UserId;
   readonly side: Side;
-  readonly price: bigint;             // multiple of tickSize, <= MAX_PRICE
-  readonly quantity: bigint;          // multiple of lotSize,  <= MAX_QUANTITY
+  readonly price: bigint;             // multiple of tickSize, 0 < p <= MAX_PRICE
+  readonly quantity: bigint;          // multiple of lotSize,  0 < q <= MAX_QUANTITY
 };
 ```
 
-**Serialisation out:** `bigint.toString()`. `JSON.stringify` throws on a
-BigInt, which is a feature — it makes accidental serialisation a loud failure
-rather than a silent one. Every outbound financial value is converted
-explicitly.
+**Serialisation out:** `bigint.toString()`. `JSON.stringify` throws on a BigInt
+— verified — which makes accidental serialisation a loud failure rather than a
+silent one.
 
 **Future PostgreSQL:** `NUMERIC(38,0)`, read back as a string and converted
-with `BigInt()`. Never `bigint`/`int8` (too narrow) and never `float8`.
+with `BigInt()`. Never `int8`, never `float8`.
 
 ### B.5 Settlement equations
 
-Let `L` be the order's limit price, `p` the execution (maker) price, `q` the
-filled quantity, `r` a remaining quantity, `D = 10^baseDecimals`.
+`L` = limit price, `p` = execution (maker) price, `q` = filled quantity,
+`r` = remaining quantity, `D = 10^baseDecimals`.
 
 **Reservation on acceptance**
 
-| Side | Asset reserved | Amount |
+| Side | Asset | Amount |
 |---|---|---|
 | buy | quote | `L * originalQty / D` |
 | sell | base | `originalQty` |
 
-**Fill of `q` at price `p` — buyer**
+**Fill of `q` at `p` — buyer**
 
 ```
 locked.quote    -= L * q / D            release the full slice reserved
@@ -243,9 +327,9 @@ available.quote += (L - p) * q / D      price improvement returned
 available.base  += q
 ```
 
-Cash actually paid: `L·q/D − (L−p)·q/D = p·q/D`. ✓
+Cash paid: `L·q/D − (L−p)·q/D = p·q/D` ✓
 
-**Fill of `q` at price `p` — seller**
+**Fill of `q` at `p` — seller**
 
 ```
 locked.base     -= q
@@ -253,7 +337,7 @@ available.quote += p * q / D
 ```
 
 A sell reserves a quantity, which does not depend on price, so a sell never has
-an improvement refund. For a resting sell, `p == L` always.
+an improvement refund.
 
 **Cancellation of remaining `r`**
 
@@ -263,42 +347,40 @@ an improvement refund. For a resting sell, `p == L` always.
 | sell | `locked.base -= r`; `available.base += r` |
 
 **Self-trade.** Buyer and seller are the same user, so the buyer's quote slot
-and the seller's quote slot are the same slot. Applying the two sides
-sequentially can dip a balance negative at the intermediate step even though
-the net is correct. The planner therefore accumulates **net deltas per
-`(userId, asset)`** and applies each slot once. Self-trade is then correct by
-construction rather than by careful ordering.
+and the seller's quote slot are the same slot. The planner accumulates **net
+deltas per `(userId, asset)`** and applies each slot once, so self-trading is
+correct by construction rather than by careful ordering.
 
 **Conservation.** For each asset, summed over all users:
 
 ```
-Σ (available + locked) == Σ credited
+Σ (available + locked) == creditedSupply
 ```
 
 Trading moves value between accounts; only `CreditBalance` changes the total.
 
-**Worked example — multi-level sweep with improvement**
+**Worked example — multi-level sweep with improvement** *(verified numerically)*
 
-Book (asks): Eve 0.01 @ 49 900, Bob 0.01 @ 50 000 (10:00), Charlie 0.01 @ 50 000 (10:02).
-Alice: buy 0.025 @ 50 000. All quantities × 10^8, prices × 10^6.
+Asks: Eve 0.01 @ 49 900, Bob 0.01 @ 50 000 (earlier), Charlie 0.01 @ 50 000 (later).
+Alice: buy 0.025 @ 50 000.
 
-| Step | Maker | q (base units) | p (quote units) | cost |
+| Step | Maker | q | p | cost |
 |---|---|---|---|---|
-| reserve | — | — | — | `50_000_000_000 × 2_500_000 / 10^8 = 1_250_000_000` locked |
+| reserve | — | — | — | `1_250_000_000` locked |
 | fill 1 | Eve | 1_000_000 | 49_900_000_000 | 499_000_000 |
 | fill 2 | Bob | 1_000_000 | 50_000_000_000 | 500_000_000 |
 | fill 3 | Charlie | 500_000 | 50_000_000_000 | 250_000_000 |
 
-Improvement released on fill 1: `(50_000_000_000 − 49_900_000_000) × 1_000_000 / 10^8 = 1_000_000` quote units (1.00 USDT).
-Total locked consumed: `1_249_000_000 + 1_000_000 = 1_250_000_000`. ✓ Alice is fully filled, nothing rests.
+Improvement on fill 1: `1_000_000` quote units (1.00 USDT).
+`spent + released = 1_249_000_000 + 1_000_000 = 1_250_000_000 == reserved` ✓
+Alice fully filled; nothing rests.
 
 ---
 
 ## C. Data structures
 
-Chosen for actual V8 and TypeScript behaviour, not translated from another
-language. Every structure sits behind an interface so it can be replaced after
-measurement.
+Chosen for actual V8 behaviour, not translated from another language. Each sits
+behind an interface so it can be replaced after measurement.
 
 ### C.1 Ordered price levels
 
@@ -307,268 +389,394 @@ order, so it cannot answer "what is the best price" on its own.
 
 | Option | Best price | Insert level | Remove level | Code |
 |---|---|---|---|---|
-| sorted array of prices + `Map<price, Level>` | **O(1)** | O(log P) search + O(P) `splice` | O(P) `splice` | ~40 lines |
+| sorted price array + `Map<price, Level>` | O(1) | O(log P) search + O(P) `splice` | O(P) `splice` | ~40 lines |
 | skip list | O(1) | O(log P) | O(log P) | ~200 lines |
 | red-black tree | O(1) | O(log P) | O(log P) | ~300 lines |
-| unsorted `Map` + scan | O(P) | O(1) | O(1) | ~10 lines |
 
-**Chosen: sorted array of prices plus a `Map` from price to level.**
-
-`splice` is O(P), which looks worse than a tree. It is a native memmove of a
-contiguous array — for the hundreds-to-low-thousands of distinct price levels a
-single-pair book actually holds, it is faster in wall-clock terms than chasing
-pointers through a hand-written skip list, and it is forty lines instead of two
-hundred.
+**Chosen: sorted price array plus a `Map` from price to level.**
 
 Two arrays, one per side: `bidPrices` descending, `askPrices` ascending, so
 `prices[0]` is the best price on both sides and the matching loop never
-branches on side.
+branches on side. `bigint` is a valid `Map` key — `Map` uses SameValueZero and
+two BigInts of equal value are the same key — so prices need no encoding.
 
-`bigint` is a valid `Map` key — `Map` uses SameValueZero, and two BigInts of
-equal value are the same key — so prices need no string encoding.
+**This choice rests on an unverified hypothesis.** The claim is that
+`Array.prototype.splice` — a native memmove over a contiguous array — beats a
+hand-written skip list in wall-clock terms at the few hundred to few thousand
+distinct price levels a single-pair book holds, despite being O(P) rather than
+O(log P). That has **not** been measured and must not be stated as a result.
 
-This is a measured-later decision, recorded as such. If profiling shows level
-insertion dominating, the interface allows a skip list to replace it without
-touching the matcher.
+Measurement plan, at Stage I: a microbenchmark inserting and removing levels at
+P = 100, 1 000, 10 000 and 100 000, against a skip-list implementation behind
+the same interface. If the crossover sits below realistic book depth, the skip
+list replaces it and nothing else changes.
+
+Until then, the justification is "simple and sufficient", not "faster".
 
 ### C.2 FIFO queue within a price level
 
 Cancellation must remove an arbitrary order from the middle of a queue without
 disturbing the others. An array cannot: `splice` from the middle shifts every
-later element, and any stored index becomes wrong.
+later element and any stored index becomes wrong.
 
-**Chosen: a hand-written doubly linked list of nodes.**
+**Chosen: a hand-written doubly linked list.**
 
 ```ts
 interface OrderNode {
-  order: Order;
+  readonly orderId: OrderId;
+  order: Order;                  // reference to the canonical record (D.2)
   prev: OrderNode | null;
   next: OrderNode | null;
 }
 
 interface PriceLevel {
-  price: bigint;
-  head: OrderNode | null;      // oldest — matches first
-  tail: OrderNode | null;      // newest — new arrivals append here
+  readonly price: bigint;
+  head: OrderNode | null;        // oldest — matches first
+  tail: OrderNode | null;        // newest — arrivals append here
   count: number;
-  totalOpen: bigint;           // cached sum of node.order.openQty
+  totalOpen: bigint;             // cached Σ node.order.openQty
 }
 ```
 
-`push_back` O(1), `front` O(1), unlink from anywhere O(1).
+Append O(1), read head O(1), unlink from anywhere O(1).
 
-Worth noting explicitly: in C++ this design requires care about ownership and
-iterator invalidation. In TypeScript object references are stable and the
-garbage collector handles lifetime, so **the dangling-reference class of bug
-does not exist here.** The cost is GC pressure from one node object per order,
-which is a measurement question for a later stage, not a correctness one.
+In C++ this design demands care about ownership and iterator invalidation. In
+TypeScript, object references are stable and the collector handles lifetime, so
+**the dangling-reference class of bug does not exist here.** The cost is one
+node object per order, which is a GC-pressure question for a later measurement
+stage, not a correctness one.
 
-### C.3 Order-id index
+### C.3 Resting-order index
 
 ```ts
-ordersById: Map<OrderId, OrderNode>     // resting orders only
+restingNodes: Map<OrderId, OrderNode>     // resting orders only
 ```
 
-Cancel is: look up the node O(1), unlink O(1), decrement `totalOpen`, delete
-from the index O(1), and if `count` reaches zero remove the level from the
-`Map` and its price from the sorted array O(P).
-
-Order ids are `number`, not `bigint` — they are counters, not money, and
-`Number.MAX_SAFE_INTEGER` is 9 × 10^15.
+Cancel: look up O(1), unlink O(1), decrement `totalOpen`, delete from the index
+O(1), and if `count` reaches zero remove the level from the `Map` and its price
+from the sorted array O(P).
 
 ### C.4 Price-level removal
 
 An empty level must never remain, or the best-price lookup returns a level with
-nothing behind it and the book advertises liquidity it does not have. Removal
-happens inside the same private helper that unlinks the last node, so there is
-no code path that can remove an order and forget the level.
+nothing behind it. Removal happens inside the same private helper that unlinks
+the last node, so no code path can remove an order and forget the level.
 
 ### C.5 Order and trade history
 
-The previous engine kept unbounded arrays of every order and every trade, which
-grew for the process lifetime.
+**The engine keeps no trade history.** Each command returns a
+`TransactionResult` containing its trades. Tests accumulate them; the future
+projector consumes them.
 
-**Chosen: the engine keeps no trade history at all.** Each command returns a
-`TransactionResult` containing the trades it produced. Tests accumulate them;
-the future projector consumes them. History is not the engine's responsibility.
-
-The engine does keep `Map<OrderId, Order>` covering orders in all states,
-because cancel must distinguish "unknown id" from "already filled". This map
-grows with the number of orders ever placed. For Stage A — in-memory, bounded
-by the test workload — that is acceptable and recorded as a known growth
-characteristic. The fix belongs with snapshots in a later stage.
+The engine does keep `orders: Map<OrderId, Order>` covering all states, because
+cancel must distinguish "unknown id" from "already filled". This grows with
+total orders placed. For Stage A — in-memory, bounded by the test workload —
+that is acceptable and recorded as a known growth characteristic. The fix
+belongs with snapshots at Stage F.
 
 ---
 
-## D. Module responsibilities
+## D. Modules and state ownership
 
-Six modules. Each owns a clearly delimited piece of state or none at all.
+### D.1 Modules
 
 | Module | Owns | Pure? |
 |---|---|---|
 | `domain/units.ts` | nothing | pure — unit types, bounds, `cost()`, exactness check |
 | `domain/validate.ts` | nothing | pure — untrusted input → validated command, or rejection |
-| `state/Accounts.ts` | all balances | mutable, but only via `apply` |
-| `state/OrderBook.ts` | resting orders, levels, index | mutable, but only via `apply` |
+| `state/Accounts.ts` | balances, credited supply | mutable, only via `apply` |
+| `state/OrderBook.ts` | levels, nodes, resting index | mutable, only via `apply` |
+| `state/OrderStore.ts` | canonical order records | mutable, only via `apply` |
 | `engine/Planner.ts` | nothing | **pure — reads state, returns a plan, never mutates** |
-| `engine/Engine.ts` | sequence counters, poisoned flag | orchestrates validate → plan → apply |
+| `engine/Engine.ts` | counters, tx sequence, poisoned flag | orchestrates validate → plan → apply |
 
-Public surface:
+### D.2 Authoritative state ownership
 
-```ts
-class ExchangeEngine {
-  constructor(market: MarketConfig);
+| State | Owner | Notes |
+|---|---|---|
+| `available`, `locked` per `(user, asset)` | `Accounts` | |
+| `creditedSupply` per asset | `Accounts` | conservation is checked against this |
+| canonical `Order` records (all states) | `OrderStore` | one object per order id, for its lifetime |
+| price levels and linked-list nodes | `OrderBook` | |
+| `restingNodes` index | `OrderBook` | |
+| `nextOrderId`, `nextTradeId` | `Engine` | |
+| `nextTxSequence` | `Engine` | |
+| market configuration | `Engine` | frozen copy taken at construction |
+| `poisoned` flag | `Engine` | |
 
-  execute(cmd: RawCommand): TransactionResult;   // the only mutating entry point
+**One canonical object, never a copy.** `OrderNode.order` holds a **reference**
+to the same object `OrderStore` holds. There is no second representation, so
+the historical record and the resting node cannot diverge — not because
+application code is careful, but because there is only one object.
 
-  // read-only inspection, for tests and future read paths
-  snapshotState(): StateFingerprint;
-  bestBid(): bigint | null;
-  bestAsk(): bigint | null;
-  balanceOf(userId: UserId, asset: AssetId): { available: bigint; locked: bigint };
-  checkInvariants(): InvariantReport;            // throws nothing; reports
-}
-```
+Invariant B9 asserts this by **identity**, not equality:
+`restingNodes.get(id).order === orderStore.get(id)`.
 
-Authoritative state lives in exactly two places: `Accounts` and `OrderBook`.
-Nothing else holds a mutable copy.
+**Nothing mutable escapes.** `readonly` in TypeScript is erased at compile time
+and enforces nothing at runtime. Every public read method and every returned
+`TransactionResult` therefore returns a **structural copy**, deep-frozen with
+`Object.freeze`. A caller mutating a returned object cannot affect engine
+state. G.1 includes a test that attempts exactly that.
 
 ---
 
-## E. Transaction planner
+## E. Command processing
 
-The review requires: command validation → deterministic transaction planning →
-state application, with planning not mutating authoritative state.
+### E.0 Counters and sequencing
+
+Four counters existed in revision 1. **Order id and arrival sequence always
+advanced together and were always equal**, which made them redundant and
+capable of contradicting each other. They are now one counter.
+
+| Counter | Type | Advances on | Owner |
+|---|---|---|---|
+| `nextOrderId` | number | each accepted `PlaceLimitOrder`, by 1 | `Engine` |
+| `nextTradeId` | number | each trade produced, by the number of trades | `Engine` |
+| `nextTxSequence` | number | each **applied** transaction, by 1 | `Engine` |
+
+**Arrival priority is the order id.** Both are allocated at the same instant
+from the same counter, so time priority is "ascending order id". One source of
+truth, no possible disagreement.
+
+| Command | `nextOrderId` | `nextTradeId` | `nextTxSequence` |
+|---|---|---|---|
+| `CreditBalance` | — | — | +1 |
+| `PlaceLimitOrder` accepted | +1 | + number of fills | +1 |
+| `CancelOrder` accepted | — | — | +1 |
+| any rejected command | — | — | — |
+
+**The planner never advances a counter.** It receives the current values as
+read-only input, allocates identifiers deterministically from them, and returns
+the resulting values in `countersAfter`. **Counters advance only when a plan is
+successfully applied.** A plan that is built and discarded leaves no trace.
+
+**Sequence verification at apply.** `apply` rejects any plan whose `sequence`
+is not exactly the engine's current `nextTxSequence`. A duplicated or
+out-of-order plan cannot be applied twice.
+
+In Stage A, with one synchronous caller and the plan applied immediately after
+it is built, this check can never fail in normal operation. It exists because
+Stage D will queue plans, and it is the sequencing boundary the architecture
+needs preserved. G.1 exercises it by constructing a stale plan deliberately.
+
+**Safe-integer exhaustion.** Every `number` counter is checked against
+`Number.MAX_SAFE_INTEGER` before allocation. Exceeding it is an unexpected
+internal condition, not a business rejection, and poisons the engine (E.4 tier
+3). At one million orders per second this is roughly 285 years away, but the
+behaviour is defined rather than undefined.
 
 ### E.1 Phase 1 — Validate
 
-A pure function of `(rawCommand, market)`. Shape, types, bounds, tick and lot
-multiples, side enum. No state is read, so this phase cannot be affected by the
-book.
+A pure function of `(rawCommand, market)`: shape, types, syntax, bounds, tick
+and lot multiples, zero rules, side enum. No state is read.
 
-A second validation step reads state: does the user exist, is the order id
-known, does the caller own it, is `available` sufficient for the reservation.
+A second step reads state: does the account exist, is the order id known, does
+the caller own it, is `available` sufficient for the reservation.
 
-Both produce either a validated command or a `Rejection { code, message }`.
+Both produce a validated command or `Rejection { code, message }`.
 
 ### E.2 Phase 2 — Plan
 
-A pure function of `(validatedCommand, Accounts, OrderBook)` returning a
-`TransactionPlan`. It reads authoritative state and writes none of it.
+A pure function of `(validatedCommand, Accounts, OrderStore, OrderBook,
+counters)` returning a `TransactionPlan`. It reads authoritative state and
+writes none of it. It does not mutate book nodes or links.
 
-**The multi-level sweep, and how earlier fills in the same command are accounted for.**
-
-A taker crossing several levels consumes makers one at a time. Each fill
-changes the maker's remaining quantity, and the planner must see that change
-when it looks at the same maker again — but it is forbidden from writing to the
-book.
-
-It therefore maintains a **provisional overlay**, local to the one command:
-
-```ts
-const provisionalOpen = new Map<OrderId, bigint>();   // orderId -> remaining
-const effectiveOpen = (o: Order) => provisionalOpen.get(o.id) ?? o.openQty;
-```
-
-The walk:
+**The matching cursor.** Revision 1 described a provisional overlay but left
+traversal implicit, which would have allowed an exhausted maker to be
+rediscovered from the unchanged authoritative state. The cursor is now explicit
+and strictly monotonic:
 
 ```
+levelIdx := 0
+node     := head of level at prices[0]          (null if the book side is empty)
 remaining := taker.quantity
-while remaining > 0 and the best opposing level crosses the taker's limit:
-    node := head of that level
-    makerOpen := effectiveOpen(node.order)
-    fillQty  := min(remaining, makerOpen)
+
+loop:
+    if node is null:                            // current level exhausted
+        levelIdx += 1
+        if levelIdx >= prices.length:    break  // book side exhausted
+        if prices[levelIdx] does not cross the taker's limit: break
+        node := head of level at prices[levelIdx]
+        continue
+
+    makerOpen := provisional.get(node.orderId) ?? node.order.openQty
+    if makerOpen == 0:                          // defensive; B4 forbids this
+        node := node.next
+        continue
+
+    fillQty := min(remaining, makerOpen)
     record a trade at node.order.price for fillQty
-    provisionalOpen.set(node.order.id, makerOpen - fillQty)
-    accumulate net balance deltas for both parties
+    provisional.set(node.orderId, makerOpen - fillQty)
+    accumulate net balance changes for both parties
     remaining -= fillQty
-    advance to the next node, or the next level when this one is exhausted
+
+    if makerOpen - fillQty == 0:  node := node.next     // maker consumed
+    if remaining == 0:            break                 // taker satisfied
+
 if remaining > 0:
-    plan a new resting order for `remaining`
+    plan a resting order for `remaining`
 ```
 
-Each maker is visited at most once in strict priority order and quantities only
-decrease, so the overlay holds one entry per maker touched — it is O(fills),
-not O(book). **No state is copied.** The review's concern about cloning the
-whole exchange per command is addressed by never cloning anything: the overlay
-is the only extra memory, and it is proportional to the work actually done.
+The cursor only ever moves forward through nodes and forward through the price
+array. An exhausted maker or level is passed once and never revisited. The
+`provisional` map holds one entry per maker touched, so it is O(fills), not
+O(book). **No state is copied** — the overlay is the only extra memory and it
+is proportional to the work actually done.
 
-Balance deltas accumulate into `Map<"userId:asset", {available, locked}>`,
-which is what makes self-trading correct — the two sides net out in one slot
+Balance changes accumulate into `Map<"userId:asset", {available, locked}>`,
+which is what makes self-trading correct: the two sides net out in one slot
 before anything is applied.
+
+**Resulting-value validation.** After the walk, before the plan is returned,
+every resulting balance is checked against `MAX_BALANCE` and against zero, and
+`creditedSupply` against `MAX_SUPPLY`. A breach returns a `Rejection` and the
+plan is discarded whole (B.3).
 
 ### E.3 The transaction plan
 
 ```ts
 interface TransactionPlan {
-  readonly sequence: number;
-  readonly trades: ReadonlyArray<{
-    tradeId: number; price: bigint; quantity: bigint;
-    makerOrderId: OrderId; takerOrderId: OrderId;
-    makerUserId: UserId;  takerUserId: UserId;
-  }>;
-  readonly orderChanges: ReadonlyArray<{
-    orderId: OrderId;
-    executedDelta: bigint;
-    newStatus: OrderStatus;
-    removeFromBook: boolean;
-  }>;
-  readonly newRestingOrder?: Order;
-  readonly balanceDeltas: ReadonlyArray<{
-    userId: UserId; asset: AssetId;
-    availableDelta: bigint; lockedDelta: bigint;
-  }>;
+  readonly sequence: number;                   // must equal engine.nextTxSequence
+  readonly command: "credit" | "place" | "cancel";
+
+  /** Present for every accepted PlaceLimitOrder, whether or not it rests.
+   *  Carries the order's COMPLETE final state after this transaction. */
+  readonly orderCreated?: OrderRecord;
+
+  /** Pre-existing orders changed here: makers, or a cancel target.
+   *  Never contains orderCreated.orderId. */
+  readonly orderUpdates: ReadonlyArray<OrderStateAfter>;
+
+  /** Book membership. Insert is absent when the order fully filled on arrival. */
+  readonly bookInsert?: { orderId: OrderId; side: Side; price: bigint };
+  readonly bookRemovals: ReadonlyArray<OrderId>;
+
+  readonly trades: ReadonlyArray<TradeRecord>;
+  readonly balanceChanges: ReadonlyArray<BalanceAfter>;
+  readonly supplyChanges: ReadonlyArray<{ asset: AssetId; supplyAfter: bigint }>;
+
+  readonly countersAfter: { nextOrderId: number; nextTradeId: number; nextTxSequence: number };
+}
+
+interface OrderRecord {              // the full identity of an order
+  readonly orderId: OrderId;         // also its arrival priority
+  readonly userId: UserId;
+  readonly side: Side;
+  readonly price: bigint;
+  readonly originalQty: bigint;
+  readonly executedQty: bigint;
+  readonly openQty: bigint;
+  readonly cancelledQty: bigint;
+  readonly status: OrderStatus;
+}
+
+interface OrderStateAfter {          // the mutable subset of OrderRecord
+  readonly orderId: OrderId;
+  readonly executedQty: bigint;
+  readonly openQty: bigint;
+  readonly cancelledQty: bigint;
+  readonly status: OrderStatus;
+}
+
+interface BalanceAfter {
+  readonly userId: UserId; readonly asset: AssetId;
+  readonly availableAfter: bigint; readonly lockedAfter: bigint;
 }
 ```
 
-Everything is resolved. No decision remains for the apply phase.
+**What the review's correction fixes.** Revision 1 had `newRestingOrder?: Order`,
+which carried the incoming order only when it rested. An order that filled
+completely on arrival appeared nowhere — its id, owner, side, limit price and
+original quantity were unreconstructable from the plan, so the projector could
+not have built its record without re-running the matcher. `orderCreated` is now
+present for **every** accepted order and carries its complete final state
+regardless of whether it ever touched the book.
 
-**This is deliberately also the shape of the future WAL record.** The
-implications the review asked about:
+The five distinct facts the review asked to separate are now separate:
 
-| | Command logging (old design) | Result logging (this design) |
+| Fact | Where |
+|---|---|
+| an accepted order record was created | `orderCreated` |
+| it was inserted into the book | `bookInsert` |
+| an existing order changed | `orderUpdates` |
+| an order left the book | `bookRemovals` |
+| an order reached a terminal state | `status` in either record |
+
+**Absolute values, not deltas.** Every quantity, balance and supply figure is
+the value *after* the transaction, not a change to it. Two reasons: applying
+the same record twice is then harmless, which is what makes the future
+projection idempotent; and a delta can contradict an absolute, whereas an
+absolute cannot contradict itself. The cost is a few more bytes per record.
+
+**This is also the future WAL record.** Implications:
+
+| | Command logging (old) | Result logging (this) |
 |---|---|---|
-| Record size | tiny — one order | larger; a 50-fill sweep is a large record |
+| Record size | tiny | larger; a 50-fill sweep is a large record |
 | Recovery | re-executes the matcher | applies resolved results |
-| Matcher change | **invalidates every old log** | old logs still replay correctly |
+| Matcher change | **invalidates every old log** | old logs still replay |
 | Projector | needs a replica engine | applies results directly |
 | Schema versioning | version must gate matcher behaviour | version gates only the record format |
 
-Result logging is the right trade: records are bigger, but recovery becomes
-deterministic in a much stronger sense, and the projector stops depending on
-the engine. Stage A does not implement any of this — it only ensures the plan
-carries enough information that Stage C can serialise it unchanged.
+Stage A implements none of this. It only guarantees the plan carries enough to
+serialise unchanged at Stage C.
 
-### E.4 Phase 3 — Apply
+### E.4 Phase 3 — Apply, and failure handling
 
-Takes a plan, mutates `Accounts` and `OrderBook`. Order of operations:
+```
+1. verify plan.sequence === nextTxSequence            else reject, no mutation
+2. compute every new balance into a staging map
+3. assert every staged available and locked is >= 0 and <= MAX_BALANCE
+4. commit staged balances in one pass
+5. apply order-record changes
+6. apply book insert and removals
+7. advance counters to plan.countersAfter
+```
 
-1. compute every new balance value into a staging map
-2. assert every staged `available` and `locked` is `>= 0`
-3. commit the staged values in one pass
-4. apply order changes and book mutations
+Balances are effectively atomic without copying: if step 3 finds a violation,
+nothing has been written.
 
-Balances are therefore effectively atomic without copying anything: if step 2
-finds a negative, nothing has been written yet.
+**Three tiers of failure.**
 
-**What if apply fails anyway?** By construction it can only fail on a
-programming error, because every business condition was decided in phases 1
-and 2. If one occurs the engine's state may be partially mutated and is no
-longer trustworthy. The policy is **fail-stop**:
+| Tier | Condition | Mutation | Engine after |
+|---|---|---|---|
+| 1 — business rejection | a validation or planning rule said no | none | **fully usable**; commands and reads both work |
+| 2 — unexpected error during **planning** | a bug in pure code | none, because planning never writes | command fails; engine **remains usable** |
+| 3 — unexpected error during **apply** | a bug after mutation began | possibly partial | **poisoned** |
 
-- throw a distinct `InvariantViolationError`
-- set `poisoned = true`
-- every subsequent `execute()` rejects immediately without touching state
+Tier 2 is a meaningful distinction: because planning is pure, a planner bug
+cannot corrupt state, so it does not justify poisoning the engine.
 
-No rollback is attempted. A partial rollback of a buggy apply is itself
-unreliable, and silently continuing on corrupt financial state is the worst
-available option. In Stage A, fail-stop ends the process. From Stage E onward,
-the process exits and recovery rebuilds clean state from the log — which is
-exactly why the fail-stop is safe to adopt now.
+**Poisoned behaviour.** `poisoned = true`, and from that point:
 
-**Rejection atomicity.** A rejected command never reaches phase 3, so no
-mutation is possible. This is structural, and it is tested by fingerprinting
-state before and after.
+- `execute()` and `executeAdmin()` throw `EnginePoisonedError` immediately
+- **every ordinary read method also throws** — `bestBid`, `bestAsk`,
+  `balanceOf`, `snapshotState`. A poisoned engine must not serve authoritative
+  reads, because the state behind them may be partially mutated.
+- `diagnosticSnapshot()` remains available and is explicitly documented as
+  **potentially inconsistent**, for debugging only. It is not an authoritative
+  read and nothing may be built on it.
+
+Apply is wrapped so no exception can escape without setting the flag first:
+
+```ts
+try { this.#applyUnchecked(plan); }
+catch (e) { this.#poisoned = true; throw new EnginePoisonedError(e); }
+```
+
+**No rollback is attempted**, and **fail-stop is not equivalent to rollback or
+transaction atomicity.** It is a strictly weaker guarantee: it promises only
+that a possibly corrupt state stops being used, not that it is repaired. A
+partial rollback of a buggy apply is itself unreliable, and continuing on
+corrupt financial state is worse than stopping.
+
+**Stage A loses all state on process failure.** There is no durability of any
+kind. From Stage E onward the process exits and recovery reconstructs state
+from the WAL, which is what makes fail-stop safe to adopt now.
+
+**Rejection atomicity.** A rejected command never reaches phase 3, so mutation
+is structurally impossible. Tested by fingerprint comparison, including
+counters.
 
 ---
 
@@ -582,91 +790,138 @@ Checked by `checkInvariants()` after every command in test builds.
 |---|---|
 | F1 | `available >= 0` for every `(user, asset)` |
 | F2 | `locked >= 0` for every `(user, asset)` |
-| F3 | `locked(u, a)` equals the sum of outstanding reservations of `u`'s resting orders in `a` |
-| F4 | for each asset, `Σ(available + locked)` over all users equals `Σ credited` |
-| F5 | a resting buy's reservation is exactly `L * openQty / D`; a resting sell's is exactly `openQty` |
-| F6 | a rejected command leaves the state fingerprint byte-identical |
+| F3 | `locked(u,a)` equals the sum of outstanding reservations of `u`'s resting orders in `a` |
+| F4 | for each asset, `Σ(available + locked)` over all users equals `creditedSupply` |
+| F5 | a resting buy reserves exactly `L * openQty / D`; a resting sell exactly `openQty` |
+| F6 | a rejected command leaves the fingerprint — **including counters** — byte-identical |
+| F7 | `available + locked <= MAX_BALANCE` for every `(user, asset)` |
+| F8 | `creditedSupply <= MAX_SUPPLY` for every asset |
 
 **Order**
 
 | # | Invariant |
 |---|---|
 | O1 | `originalQty == executedQty + openQty + cancelledQty` |
-| O2 | all four quantities `>= 0`, and `executedQty <= originalQty` |
-| O3 | `openQty > 0` if and only if the order is in the book |
+| O2 | all four quantities `>= 0`; `executedQty <= originalQty` |
+| O3 | `openQty > 0` ⟺ the order is in the book |
 | O4 | status agrees with the quantities |
+| O5 | an order that filled completely on arrival has status `FILLED`, `openQty == 0`, and never appears in `restingNodes` |
+| O6 | order ids are unique and strictly increasing; trade ids likewise |
+| O7 | every resting price is a multiple of `tickSize`; every resting quantity a multiple of `lotSize` |
 
 **Order book**
 
 | # | Invariant |
 |---|---|
-| B1 | after any completed command, `bestBid < bestAsk` — no crossed book remains |
-| B2 | `bidPrices` strictly descending, `askPrices` strictly ascending, both matching the level `Map` keys exactly |
+| B1 | after a completed command, `bestBid < bestAsk` — no crossed book remains |
+| B2 | `bidPrices` strictly descending, `askPrices` strictly ascending, both exactly matching the level `Map` keys |
 | B3 | no price level has `count == 0` |
 | B4 | no resting order has `openQty == 0` |
-| B5 | `ordersById.size` equals the number of resting orders, and every entry resolves to a node whose order has that id |
+| B5 | `restingNodes.size` equals the number of resting orders, and membership agrees **in both directions** — every indexed id is reachable by traversing the book, and every traversed node is in the index |
 | B6 | `level.totalOpen` equals the sum of its nodes' `openQty` |
-| B7 | within a level, nodes are in strictly ascending arrival sequence |
-| B8 | a partially filled resting order's arrival sequence is unchanged |
+| B7 | within a level, nodes are in strictly ascending order id |
+| B8 | a partially filled resting order's order id is unchanged |
+| B9 | `restingNodes.get(id).order === orderStore.get(id)` — **identity**, not equality |
+| B10 | `level.head.prev === null`, `level.tail.next === null`, and for every node `n.next.prev === n` and `n.prev.next === n` |
+| B11 | traversing a level forward visits exactly `count` nodes, and backward from the tail visits the same nodes in reverse |
+| B12 | no cycles — forward traversal terminates within `count` steps |
+| B13 | `bestBid()` and `bestAsk()` return `null`, not an error, when their side is empty; B1 is vacuously satisfied then |
 
-B1 is the one that catches a broken matcher most reliably: if the engine ever
-stops short of a fill it should have made, the book is left crossed.
+**Sequencing**
+
+| # | Invariant |
+|---|---|
+| S1 | `nextTxSequence` increases by exactly 1 per applied transaction and never otherwise |
+| S2 | every counter is `< Number.MAX_SAFE_INTEGER` |
+
+### F.1 State fingerprint
+
+Must cover all authoritative state and use deterministic serialisation:
+
+- balances, as `(userId, asset) → (available, locked)`, keys sorted
+- `creditedSupply` per asset, sorted
+- every order record in full, sorted by order id
+- the book: for each side, levels in price order, and within each level the node
+  order ids in FIFO order — so a reordering is detected, not just a membership change
+- all three counters
+- the poisoned flag
+
+BigInt is serialised as a decimal string. Object key order is normalised by
+sorting. The fingerprint is a string, compared with `===`.
+
+Trade results are deliberately not engine state, so the harness accumulates
+them separately and compares them as its own sequence.
 
 ---
 
 ## G. Testing
 
 **Framework: `node:test` with `node:assert/strict`.** Built into Node, zero
-dependencies, zero configuration. Cost: fewer conveniences than Jest or Vitest
-(no snapshot testing, thinner mocking) — neither of which this project needs.
+dependencies, zero configuration.
 
 ### G.1 Deterministic tests
 
-- Every settlement equation in section B.5, with hand-computed expected values
-  written as literals in the test, not derived by calling engine code.
-- Price priority, time priority, multi-level sweep (the A/B/C/D case), exact
-  level exhaustion, sweep larger than the whole book, partial fill then cancel.
+- Every settlement equation in B.5, with expected values **written as literals
+  computed by hand**, never derived by calling engine code.
+- Price priority, time priority, multi-level sweep, exact level exhaustion,
+  sweep larger than the whole book, partial fill then cancel, immediate full
+  fill (O5).
 - Boundary values: `quantity == lotSize`, `price == tickSize`, values at
-  `MAX_PRICE` and `MAX_QUANTITY`, one unit over each bound, non-multiples of
-  tick and lot.
-- Validation: every malformed input shape — JSON number instead of string,
-  negative, decimal point, exponent notation, leading zeros, empty string,
-  `null`, `undefined`, oversize string.
-- Rejection atomicity: fingerprint, run an expected rejection, compare.
+  `MAX_PRICE` / `MAX_QUANTITY`, one unit over, non-multiples of tick and lot,
+  zero for each of price / quantity / credit amount.
+- Resulting-balance limits: an account at `MAX_BALANCE` receiving one unit; a
+  seller whose proceeds would breach it mid-sweep — assert the **whole command**
+  rejects and nothing settled.
+- Validation: JSON number instead of string, negative, decimal point, exponent,
+  leading zeros, empty string, `null`, `undefined`, 41-digit string.
+- Account bootstrap: unknown user placing an order, user id 0, unknown asset.
+- Configuration: every clause of A.1's validation list, plus mutating the config
+  object after construction and asserting market semantics are unchanged.
+- **External mutation:** mutate a returned `TransactionResult` and a returned
+  order record, then assert engine state and the fingerprint are unchanged.
+- **Stale plan:** build a plan, apply it, then apply the same plan again and
+  assert it is refused on the sequence check with no mutation.
+- Rejection atomicity: fingerprint, run each rejection class, compare.
 
 ### G.2 Property-based tests
 
-A seeded generator produces random command sequences — credit, buy, sell,
-cancel, with occasional deliberately invalid commands. After **every** command,
-all invariants in section F are checked.
+A seeded generator produces random command sequences. After **every** command,
+all invariants in F are checked.
 
 **Hand-written generator with an explicit PRNG** (xorshift32, about five lines)
-rather than `fast-check`. Zero dependencies, the seed is printed on every run,
-and a failing seed reproduces the exact sequence. The cost is no automatic
-shrinking — a failing case arrives at full length rather than minimised. If
-that becomes painful in practice we add `fast-check` then, with that experience
-as the justification.
+rather than `fast-check`: zero dependencies, the seed is printed on every run,
+and a failing seed reproduces the sequence exactly. The cost is no automatic
+shrinking — failing cases arrive at full length. If that becomes painful we add
+`fast-check` then, with the experience as justification.
+
+**The generator must produce meaningful activity, not mostly rejections.** It
+therefore: credits accounts generously before trading; biases prices toward the
+current spread so orders actually cross; deliberately reuses the same user on
+both sides to exercise self-trading; issues cancels against known live order
+ids rather than random ones; and emits multi-level sweeps by occasionally
+sizing an order well above the best level's depth. Invalid commands are
+injected at a fixed low rate — around 5% — so rejection paths are covered
+without crowding out fills. A run reports a histogram of outcomes, and the
+suite fails if the fill rate falls below a floor.
 
 ### G.3 Differential testing
 
-A **reference matcher** written independently of the real engine:
+A **reference matcher** written independently:
 
-- a single flat array of resting orders
-- matching by sorting the array on `(price, sequence)` and scanning linearly
+- one flat array of resting orders
+- matching by sorting on `(price, orderId)` and scanning linearly
 - no price levels, no linked list, no index, no caching
 - O(n²) and obviously correct by inspection
 
-It must share **no code** with the real engine beyond the unit arithmetic in
-`domain/units.ts`, and it is written from the specification in this document
-rather than from the engine's source.
+It shares **no code with production — including `domain/units.ts`.** Revision 1
+allowed the arithmetic to be shared; the review is right that this would let a
+bug in `cost()` appear identically in both and cancel out. The reference
+implements its own arithmetic from the equations in B.5, and the deterministic
+tests in G.1 use hand-computed literals, so a shared arithmetic bug has two
+independent ways to be caught.
 
-The same generated command sequences run through both. After each command the
-full state fingerprints — balances, resting orders with quantities and
-sequences, trades emitted — must be identical.
-
-This is the strongest check in the suite: it has no shared assumptions with the
-optimised implementation, so a bug would have to occur identically in two
-independently written matchers to escape.
+The same generated sequences run through both; after each command the full
+fingerprints must be identical.
 
 ### G.4 Regression
 
@@ -680,18 +935,34 @@ implementation pass.
 
 Conceptual only; each stage is designed and reviewed when reached.
 
-| Stage | Content | Why it comes here |
-|---|---|---|
-| **A** | in-memory engine, accounting, planner, tests | nothing is meaningful until matching and money are correct |
-| **B** | single-writer command processor; command queue; idempotency keys and outcome cache | ordering and duplicate handling must exist before anything is logged |
-| **C** | WAL: result-logged records, length + CRC32 framing, append/durable/applied sequence tracking | the plan from Stage A is already the record payload |
-| **D** | group commit; explicit durable watermark published between processes | only meaningful once per-record fsync is measured first |
-| **E** | crash recovery; genesis as record 0; exclusive process lock | recovery is untestable without a log and a watermark |
-| **F** | snapshots and log compaction; bounded order history | needed once replay time grows |
-| **G** | PostgreSQL projection applying resolved results, respecting the durable watermark | the D2 defect is designed out rather than patched |
-| **H** | HTTP command API and read API | the engine must be correct before it is exposed |
-| **I** | fresh benchmarks: in-process engine throughput, then end-to-end, per durability mode | no number is claimed before the thing it measures is correct |
-| **J** | optional frontend | never at the expense of backend correctness |
+| Stage | Content |
+|---|---|
+| **A** | in-memory engine, accounting, planner, tests |
+| **B** | single-writer command processor; command queue; idempotency keys and outcome cache |
+| **C** | WAL: result-logged records, length + CRC32 framing, append/durable/applied sequences |
+| **D** | group commit; explicit durable watermark published between processes |
+| **E** | crash recovery; genesis as record 0; **exclusive process lock** |
+| **F** | snapshots; bounded order history |
+| **G** | PostgreSQL projection applying resolved results, respecting the durable watermark |
+| **H** | HTTP command API and read API |
+| **I** | fresh benchmarks |
+| **J** | optional frontend |
+
+Constraints carried from the review:
+
+- The **exclusive process lock must exist before** a durable engine is allowed
+  to write to a shared WAL in any supported deployment. It is not a later
+  hardening step; without it two processes interleave records and destroy
+  ordering.
+- **No WAL compaction** until safe recovery and complete PostgreSQL read-model
+  rebuilding are both designed. Compaction discards the only copy of history.
+- Benchmarks run **incrementally, after** the relevant implementation passes
+  its correctness checks — never before.
+- The historical 181 ord/s PostgreSQL figure is **not** comparable to the
+  redesigned engine. A **new** transactional PostgreSQL baseline, implementing
+  the same domain rules as the new engine, must be built and measured before
+  any comparative claim is made. Until then no improvement over that
+  architecture may be stated.
 
 ---
 
@@ -701,7 +972,11 @@ Conceptual only; each stage is designed and reviewed when reached.
 2. No market orders, IOC, FOK, post-only, or amendment.
 3. No fees.
 4. One trading pair.
-5. `Map<OrderId, Order>` grows with total orders placed; no eviction.
-6. No durability of any kind — a crash loses everything. By design.
-7. No concurrency. A single synchronous caller is assumed.
-8. Fail-stop on unexpected apply failure, with no rollback.
+5. `orders` grows with total orders placed; no eviction until Stage F.
+6. **No durability of any kind — a crash loses all state.** By design.
+7. No concurrency; a single synchronous caller is assumed.
+8. Fail-stop on unexpected apply failure, with no rollback. This is weaker than
+   atomicity and is not a substitute for it.
+9. The sorted-array price index is an unverified performance hypothesis.
+10. `nextTxSequence` verification is unexercised in normal Stage A operation and
+    exists for Stage D.
