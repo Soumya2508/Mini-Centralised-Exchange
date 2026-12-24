@@ -256,3 +256,135 @@ existing at all, and the reason the planner must use it rather than
 5. `balanceOf` is the standing reminder that a benchmark can refute the note
    written above it. It did, and the control experiment is in the suite so the
    next person does not have to re-derive the answer.
+
+---
+
+# Part 2 — the integrated engine baseline
+
+Added at review 10. Everything above measures one component in isolation; this
+measures whole commands through `ExchangeEngine`'s public API, validation
+included. Run C, commit `4e699ab`, same container as runs A and B.
+
+## Methodology corrections made first
+
+Four changes to how measurements are recorded, before any new figures were
+taken:
+
+1. **Individual samples are preserved.** Every result now carries `samplesNs`,
+   each timing in measurement order, alongside the summary. A median is a
+   claim; these are the evidence for it, and they let anyone re-derive or
+   dispute the summary. Run C's file is 1.51 MiB and holds 104,015 samples.
+2. **Setup-inclusive metrics say so.** `totalDurationMs` became
+   `totalDurationIncludingSetupMs`, and likewise for CPU and heap. For a
+   benchmark with expensive setup those numbers are dominated by setup and say
+   nothing about the operation. The samples themselves never include setup.
+3. **Measured throughput is distinguished from a reciprocal estimate.** The old
+   `opsPerSecond` was `1 / median latency` — what throughput would be if
+   operations were the only thing happening. It is now named
+   `reciprocalOfMedianLatencyPerSecond`, and a genuine
+   `measuredThroughputPerSecond` (commands ÷ wall time) appears only where one
+   was actually measured, which is the engine suite.
+4. **Two earlier claims qualified.**
+   - The `balanceOf` working-set experiment **rules out Map size** as the cause
+     and is **consistent with** a memory-hierarchy explanation. It does not
+     conclusively isolate cache behaviour: no hardware counters were read, and
+     allocation and pointer-chasing effects were not separated from locality.
+     The earlier text overstated this.
+   - The OrderBook pre-fix comparison changes **more than the validation loop**.
+     The frozen baseline also performs different token and record validation,
+     because it accepts a wrapper while the corrected version resolves records
+     from the token. So §1's figures measure "the corrected implementation
+     versus the pre-fix one", not "a Map versus a `find`" in isolation. The
+     slope evidence still holds — token validation is O(1) either way and
+     cannot produce a slope of 1.9 — but the constant factor is not attributable
+     to the Map alone.
+
+## What this baseline is not
+
+In-process, single-threaded, **non-durable**. No write-ahead log, no database,
+no network, no client, no concurrency. Nothing here is client-facing
+throughput, and none of it is comparable with the previous implementation's
+181 ord/s or 3,000+ ord/s — those measured a durable system doing work this one
+does not yet do. The fresh PostgreSQL baseline and the durable WAL comparison
+come later.
+
+Workload generation, engine construction, book pre-population and invariant
+checking all sit **outside** the timed section: commands are built into an
+array first, warm-up runs on a throwaway engine, the timer wraps only the
+dispatch loop, and `checkInvariants()` runs after it stops.
+
+## Results
+
+| scenario | p50 | p99 | cmd/s | trades/s |
+|---|---:|---:|---:|---:|
+| non-crossing placement, 0 resting | 15.94 us | 71.64 us | 27,775 | 0 |
+| non-crossing placement, 1,000 resting | 9.79 us | 44.00 us | 73,354 | 0 |
+| non-crossing placement, 10,000 resting | 8.17 us | 35.39 us | 81,120 | 0 |
+| non-crossing placement, 50,000 resting | 7.96 us | 32.74 us | 79,153 | 0 |
+| single-maker execution | 15.83 us | 74.81 us | 36,411 | 18,206 |
+| sweep consuming 5 makers | 7.26 us | 69.97 us | 37,958 | 31,632 |
+| sweep consuming 25 makers | 7.30 us | 90.91 us | 67,769 | 65,162 |
+| sweep consuming 100 makers | 8.66 us | 214.36 us | 59,462 | 58,873 |
+| cancellation | 12.72 us | 132.74 us | 52,770 | 0 |
+| mixed workload, 1,000 resting | 10.37 us | 67.10 us | 56,809 | 35,094 |
+| mixed workload, 20,000 resting | 11.40 us | 163.66 us | 35,499 | 27,876 |
+| placement, 10,000 historical orders | 7.90 us | 44.20 us | 72,934 | 0 |
+| placement, 100,000 historical orders | 13.12 us | 50.95 us | 53,649 | 0 |
+| administrative credit | 5.83 us | 33.55 us | 90,625 | 0 |
+| rejected placement | 1.85 us | 3.45 us | 448,947 | 0 |
+
+Accepted and rejected rates are recorded separately in the raw file. Only the
+two mixed workloads and the rejection scenario have a non-zero rejected rate
+(7,257/s, 4,499/s and 448,947/s respectively); every other scenario is
+constructed so that every command is accepted.
+
+For the sweep rows, `cmd/s` counts the resting placements too — one sweep per
+*makers + 1* commands — so `trades/s` is the figure of interest there.
+
+## What the numbers say
+
+**Placement cost is flat in resting-book size.** 9.79, 8.17 and 7.96 us across
+1,000, 10,000 and 50,000 resting orders — if anything mildly decreasing, which
+is warm-up continuing to pay off rather than a real improvement. A fiftyfold
+book costs nothing, which is what the sorted-array-plus-FIFO design predicts.
+
+**Sweep depth is close to free per trade.** Consuming 25 makers in one command
+yields 65,162 trades/s against 31,632 at 5 makers: deeper sweeps amortise the
+fixed per-command cost over more fills. At 100 makers the p99 reaches 214 us,
+an order of magnitude above the median — one command doing a hundred fills is
+genuinely a long command, and a latency-sensitive caller would feel it.
+
+**Refusal is about 5x cheaper than acceptance** — 1.85 us against roughly 8 to
+10 us. A rejected command does validation and planning but no staging and no
+commit, so this is the expected shape and confirms rejections are not
+accidentally doing work.
+
+**Historical orders cost something, but not much.** 7.90 us at 10,000 stored
+versus 13.12 us at 100,000, with a book of comparable size in both. The
+transaction path does not scan history, so this is the same working-set effect
+§3 found in `balanceOf`, now visible end to end.
+
+## The anomaly, unexplained
+
+The 0-resting row is 15.94 us against roughly 8 us for every pre-populated
+variant — twice the cost for *less* work.
+
+It is not simple warm-up. Discarding the first 10% of samples moves the median
+only from 15.94 to 15.67 us, so the cost is not concentrated at the start.
+Quartile medians across that run are 17.14, 16.21, 14.96, 14.57 us: a gentle
+decline across the whole run rather than a cold start, and it never reaches the
+pre-populated figure.
+
+The plausible explanation is that in this scenario the engine's internal maps
+grow from empty **during** the timed section, whereas in every other scenario
+that growth happened during setup. The declining quartiles fit a structure
+rehashing progressively less often. **That is a hypothesis, not a finding** —
+no allocation profiling was done and the suite does not isolate it. It is
+recorded rather than smoothed away because the row is a real measurement and
+the next person deserves to know it is not understood.
+
+Within-run variation is substantial on this hardware generally: the
+cancellation scenario's quartile medians run 9.18, 13.32, 14.27, 9.95 us
+without any change in what it is doing. Treat single figures here as carrying
+roughly the same ±40% that runs A and B showed, and the shapes and ratios as
+the durable part.
