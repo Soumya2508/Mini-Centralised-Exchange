@@ -1296,3 +1296,165 @@ pass) plus a global audit that no asset was created or destroyed. A seeded
 xorshift PRNG makes any failure reproducible. The test also asserts that a
 meaningful number of transactions actually committed, so it cannot pass by
 bouncing off rejections.
+
+---
+
+## Revision 6 — Planner corrections (independent review 10, part 1)
+
+Five defects reproduced against `42da394` before being corrected.
+
+### 1. Self-trading restored
+
+The Planner rejected a maker whose `userId` matched the taker's. Stage A
+permits self-trading; the rejection was an unapproved product change and is
+gone. The provisional overlay was already sufficient - both legs land on one
+account and accumulate.
+
+The reviewer's worked example now matches to the unit. Alice holds 1000 USDT
+available and 2 BTC locked behind a sell at 90, then buys 5 BTC at 110:
+
+```
+reserve settle(110,5) = 550          available 450, locked 550
+fill 2 @ 90, pay settle(90,2) = 180  locked 370
+  ... and receive it as the seller   available 630
+refund settle(110,2) - 180 = 40      available 670, locked 330
+```
+
+leaving 670 available, 330 locked (= `settle(110,3)`, the resting 3 BTC), 2 BTC
+available and 0 locked. Tests 21 to 25 cover the worked example, a fully
+executed self-trade, a partial self-trade with a resting remainder, both taker
+sides, a sweep spanning self-owned and another user's orders, and an unrelated
+reservation on the same account.
+
+Two properties the self-trade tests surfaced, both correct and worth naming:
+
+- **A self-trade's quote leg nets out exactly.** The taker pays itself and is
+  paid, so the quote balance ends where it began and the overlay correctly
+  emits no update for it. The strongest form of "an unrelated reservation was
+  untouched" is therefore that no update exists at all - not even a rewrite to
+  the same value.
+- **The base legs do not cancel.** Sold base leaves *locked* while bought base
+  arrives in *available*, so a self-trading sell taker of 3 with 1 filled ends
+  at 3 available / 2 locked, not 2 / 2.
+
+### 2. Complete resolved transaction
+
+`TransactionPlan` became `ResolvedTransaction`, covering credit, place and
+cancel: transaction sequence and expected predecessor, the complete accepted
+order record, existing order updates, full trade records (trade id, buyer and
+seller, maker and taker order references, maker price, quantity, quote
+amount), absolute balance updates, supply updates, created accounts, book
+operations, and the resulting counters.
+
+Counters are owned by the Engine and passed **in**. Allocating provisional
+identifiers from values handed to it does not make the Planner stateful: it
+reads, derives, returns, and holds nothing between calls. Allocation rules:
+every accepted command consumes one transaction sequence; a placement consumes
+one order id; each fill consumes one trade id; credits and cancellations
+consume neither. Safe-integer headroom is checked for each.
+
+Credit is planned by asking `Accounts.stageCredit` what its intent-based
+staging would produce and not committing, so credit semantics stay in one
+place (review 07's split exists precisely so credit cannot be re-expressed as
+a balance rewrite). `prepare` re-stages the original intent and verifies the
+staged result agrees with the plan field by field, rejecting
+`CREDIT_PLAN_DISAGREES` otherwise.
+
+### 3. Stale plan preparation prevented
+
+Staging tokens protect staging-to-commit. They said nothing about
+planning-to-staging, and the gap was real: plan an order needing 100 more
+locked, cancel an unrelated order, apply the cancellation, prepare the stale
+plan. It was accepted, leaving **200 locked behind orders requiring 0** -
+conserving perfectly and still false.
+
+`plan` now returns a `PlanContext` alongside the transaction: the three
+component instances and the revision each was at, plus the counters. It is
+runtime-only and never enters the transaction, which stays serializable WAL
+data. `prepare` requires it and refuses `STALE_PLAN` unless every instance is
+identical, every revision unchanged and the counters still match.
+
+### 4. The notional guard was dimensionally wrong
+
+It compared the reserve against `maxNotional` regardless of side, but a sell
+reserve is denominated in **base** units and `maxNotional` in **quote**. In a
+market with `baseDecimals: 18`, `tickSize: 3e17`, `lotSize: 10`, the bound
+(9e17 quote) is smaller than `maxAlignedQuantity` (1e18 base), so a fully
+funded sell of the maximum quantity was rejected. Restricted to buys, where it
+is dimensionally meaningful - and still unreachable there, as revision 5
+established. Test 30 regresses the reviewer's market.
+
+### 5. Token and records now cannot disagree
+
+`StoreAccepted` is an ordinary object holding both the token and the records,
+so a caller could build one containing token A and records B - and did, in the
+reproduction. `OrderBook.stage` now takes the **token alone** and reads the
+projected records from `OrderStore.recordsFor`. With one argument there is
+nothing left to mismatch.
+
+`hasCommitted` reported `consumed`, which is set *before* the writes begin, so
+it could claim success for a batch that failed mid-write. There are now two
+flags: `consumed` still rises before the writes to prevent replay,
+`committed` only after they finish, and `hasCommitted` reports the latter.
+
+The three token classes were structurally empty, so TypeScript accepted any
+object where a token was expected - which is why the mismatched wrapper
+typechecked. Each now carries a private `#brand` field, making them nominal.
+Branding immediately surfaced 21 call sites in the existing tests that had
+been passing wrappers where tokens were expected.
+
+**A cost worth recording.** Binding records to the token removed a test seam
+along with the defect. Two defensive branches are now unreachable from any
+caller: `QUANTITY_DID_NOT_DECREASE`, and the quantity rule for a reduce-to-zero
+on a still-live record. Test 25 proves the unreachability by showing every
+route closed (`NO_CHANGE`, `QUANTITY_IDENTITY_VIOLATED`, `DUPLICATE_ORDER_ID`)
+rather than quietly dropping the coverage. Both branches stay as defence in
+depth.
+
+### 6. Deep immutability
+
+The plan was shallowly frozen, so `balanceUpdates[0].availableAfter = ...` and
+`bookOperations.push(...)` both succeeded - the values staged, committed,
+returned and eventually logged could diverge by ordinary assignment.
+`deepFreeze` now walks the whole graph. `readonly` is erased at runtime and
+guarantees nothing once the value leaves the compiler.
+
+**Replay idempotency corrected.** Absolute post-transaction values do *not* by
+themselves make replay idempotent, and the previous comment implying so was
+wrong. Applying a transaction twice would advance counters twice and could
+re-create an order. Sequence checking and duplicate suppression remain
+necessary; they belong to the WAL, not to the shape of this record.
+
+### 7. Clarifications
+
+- **Unknown accounts** are rejected explicitly (`UNKNOWN_ACCOUNT`) rather than
+  falling through to `INSUFFICIENT_BALANCE` on a zero balance.
+- **Faults are no longer rejections.** `PlanResult` has three arms:
+  `PlanAccepted`, `PlanRejected` (`fault: false` - a legitimate refusal) and
+  `PlanInternalFailure` (`fault: true` - a broken invariant, tier 2, nothing
+  mutated). Conservation and sign violations are faults; limit breaches are
+  rejections. The test helpers assert the distinction.
+- **Terminology.** `priceImprovement` became `overReservationRefund`. A sell
+  taker can receive a *better execution price*; only a buy taker is *refunded*,
+  because only a buy taker over-reserves.
+- **Revision bounds** come from each component's configured `limits`, not a
+  hardcoded constant. Passing them does not guarantee staging will succeed -
+  `prepare` validates again - and that is now stated rather than implied.
+- **`stagedBalances`** is typed `StagedBalances`, not a conditional type.
+  `stagedOrders` and `stagedBook` are nullable, because a credit stages
+  neither and the previous code faked a token with a cast.
+- **Cancellation messages** match for missing and unauthorised orders, but the
+  *codes* differ and are externally visible, so this is cosmetic rather than a
+  confidentiality guarantee. Said plainly.
+
+### Soak, strengthened
+
+Test 40 now also reconstructs, after every committed transaction, each
+account's **required reservations** from its own open orders - locked base
+against open sell quantities, locked quote against exact buy reservations -
+and asserts the committed book is never crossed. Review 10 is right that
+conservation never checked whether locked amounts corresponded to anything.
+
+A representative run: 2,954 transactions committed, 2,166 fills, 651
+multi-maker sweeps, 365 self-trades, 544 over-reservation refunds. The test
+asserts minimum counts for each, so it cannot pass by bouncing off rejections.

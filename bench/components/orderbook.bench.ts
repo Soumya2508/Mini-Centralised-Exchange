@@ -41,7 +41,7 @@ function restingBook(levels: number, perLevel: number): {
     if (pending.creations.length === 0) return;
     const s = store.stage(pending.creations, []);
     if (!s.ok) throw new Error(`seed store: ${s.code}`);
-    const b = book.stage(pending.ops, s);
+    const b = book.stage(pending.ops, s.staged);
     if (!b.ok) throw new Error(`seed book: ${b.code}`);
     store.commit(s.staged);
     book.commit(b.staged);
@@ -62,7 +62,7 @@ function restingBook(levels: number, perLevel: number): {
   const lonelyPrice = price(10_000 + levels * 7 + 3);
   const s = store.stage([rec(id, lonelyPrice)], []);
   if (!s.ok) throw new Error("lonely store");
-  const b = book.stage([{ kind: "insert", orderId: id, side: "buy", price: lonelyPrice, openQty: QTY }], s);
+  const b = book.stage([{ kind: "insert", orderId: id, side: "buy", price: lonelyPrice, openQty: QTY }], s.staged);
   if (!b.ok) throw new Error("lonely book");
   store.commit(s.staged); book.commit(b.staged);
   ids.push(id);
@@ -94,7 +94,7 @@ export function orderBookBenchmarks(): BenchmarkResult[] {
         const n = id++;
         return { ops: [{ kind: "insert", orderId: n, side: "buy", price: existingPrice, openQty: QTY }] as BookOperation[], batch: stagePair(h.store, [rec(n, existingPrice)]) };
       },
-      operation: ({ ops, batch }) => h.book.stage(ops, batch),
+      operation: ({ ops, batch }) => h.book.stage(ops, batch.staged),
       note: "Validation only; never committed, so P stays fixed.",
     }));
 
@@ -109,7 +109,7 @@ export function orderBookBenchmarks(): BenchmarkResult[] {
         const p = price(10_000 + Math.floor((newId % levels)) * 7 + 3);
         return { ops: [{ kind: "insert", orderId: n, side: "buy", price: p, openQty: QTY }] as BookOperation[], batch: stagePair(h.store, [rec(n, p)]) };
       },
-      operation: ({ ops, batch }) => h.book.stage(ops, batch),
+      operation: ({ ops, batch }) => h.book.stage(ops, batch.staged),
       note: "Staging cost only. The sorted-array splice is paid at COMMIT, not here.",
     }));
   }
@@ -128,7 +128,7 @@ export function orderBookBenchmarks(): BenchmarkResult[] {
         const n = id++;
         const p = price(10_000);
         const batch = stagePair(h.store, [rec(n, p)]);
-        const b = h.book.stage([{ kind: "insert", orderId: n, side: "buy", price: p, openQty: QTY }], batch);
+        const b = h.book.stage([{ kind: "insert", orderId: n, side: "buy", price: p, openQty: QTY }], batch.staged);
         if (!b.ok) throw new Error(b.code);
         h.store.commit(batch.staged);
         return b.staged;
@@ -160,7 +160,7 @@ export function orderBookBenchmarks(): BenchmarkResult[] {
         const p = price(10_000 + levels * 7 + 100 + committed * 3);
         committed++;
         const batch = stagePair(h.store, [rec(n, p)]);
-        const b = h.book.stage([{ kind: "insert", orderId: n, side: "buy", price: p, openQty: QTY }], batch);
+        const b = h.book.stage([{ kind: "insert", orderId: n, side: "buy", price: p, openQty: QTY }], batch.staged);
         if (!b.ok) throw new Error(b.code);
         h.store.commit(batch.staged);
         return b.staged;
@@ -187,7 +187,7 @@ export function orderBookBenchmarks(): BenchmarkResult[] {
         if (!s.ok) throw new Error(s.code);
         return { ops: [{ kind: "remove", orderId: target }] as BookOperation[], batch: s };
       },
-      operation: ({ ops, batch }) => h.book.stage(ops, batch),
+      operation: ({ ops, batch }) => h.book.stage(ops, batch.staged),
       note: "Nine siblings remain, so the price level is not removed.",
     }));
   }
@@ -210,7 +210,7 @@ export function orderBookBenchmarks(): BenchmarkResult[] {
         if (r === undefined) throw new Error("missing");
         const s2 = h.store.stage([], [{ orderId: target, executedQty: r.executedQty, openQty: 0n, cancelledQty: r.openQty, status: "CANCELLED" }]);
         if (!s2.ok) throw new Error(s2.code);
-        const b = h.book.stage([{ kind: "remove", orderId: target }], s2);
+        const b = h.book.stage([{ kind: "remove", orderId: target }], s2.staged);
         if (!b.ok) throw new Error(b.code);
         h.store.commit(s2.staged);
         return b.staged;
@@ -234,7 +234,7 @@ export function orderBookBenchmarks(): BenchmarkResult[] {
         const n = id++;
         return { ops: [{ kind: "insert", orderId: n, side: "buy", price: existing, openQty: QTY }] as BookOperation[], batch: stagePair(h.store, [rec(n, existing)]) };
       },
-      operation: ({ ops, batch }) => h.book.stage(ops, batch),
+      operation: ({ ops, batch }) => h.book.stage(ops, batch.staged),
       note: "Appending to a FIFO tail must not care how long the queue is.",
     }));
   }
@@ -299,7 +299,7 @@ export function orderBookBenchmarks(): BenchmarkResult[] {
       group: "OrderBook batch validation",
       mode, config: { K: k, variant: "corrected" }, innerIterations: iters,
       setup: () => { const { ops, creations } = build(); return { ops, batch: stagePair(store, creations) }; },
-      operation: ({ ops, batch }) => current.stage(ops, batch),
+      operation: ({ ops, batch }) => current.stage(ops, batch.staged),
     }));
 
     results.push(runBenchmark({

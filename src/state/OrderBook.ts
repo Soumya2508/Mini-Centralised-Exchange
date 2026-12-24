@@ -44,9 +44,13 @@
  * store mutation - each of which leaves the two components describing
  * different worlds.
  *
- * So `stage` now takes the OrderStore's whole `StoreAccepted` result rather
- * than its records alone, and the token remembers that exact batch. At commit
- * the book requires:
+ * So `stage` takes the OrderStore staging TOKEN and reads the projected
+ * records from it, via OrderStore.recordsFor. An earlier version took the
+ * whole `StoreAccepted` wrapper, which review 10 showed was not enough: a
+ * caller could build a wrapper holding token A beside records B. With the
+ * token as the only argument there is nothing left to mismatch.
+ *
+ * At commit the book requires:
  *
  *   1. its own revision is unchanged              (no other book commit)
  *   2. the store committed THAT EXACT batch       (not merely some batch)
@@ -88,7 +92,7 @@
  */
 
 import type { Market, Side } from "../domain/units.js";
-import type { OrderId, OrderRecord, OrderStore, StagedOrders, StoreAccepted } from "./OrderStore.js";
+import type { OrderId, OrderRecord, OrderStore, StagedOrders } from "./OrderStore.js";
 
 // ---------------------------------------------------------------------------
 // Operations
@@ -170,7 +174,19 @@ export class OrderBookError extends Error {
 
 /** Opaque, single-use, instance-bound. Runtime only; never part of a plan. */
 export class StagedBook {
+  /**
+   * A private field, present only to make this type NOMINAL.
+   *
+   * Without it the class is structurally empty, so TypeScript accepts any
+   * object where a token is expected - including a wrapper that merely
+   * contains one. Review 10's mismatched-wrapper defect typechecked
+   * cleanly for exactly this reason. The runtime WeakMap lookup always
+   * caught it; now the compiler does too.
+   */
+  readonly #brand = true;
   public constructor() { Object.freeze(this); }
+  /** Never called. Exists so #brand is not reported as unused. */
+  public toString(): string { return this.#brand ? "StagedBook" : "StagedBook"; }
 }
 
 /** A resolved operation, with the previous quantity captured at stage time. */
@@ -288,6 +304,7 @@ export class OrderBook {
 
   // ── Inspection (immutable snapshots) ─────────────────────────
 
+  public get limits(): OrderBookLimits { return this.#limits; }
   public get size(): number { return this.#nodes.size; }
   public get revision(): number { return this.#revision; }
 
@@ -382,26 +399,32 @@ export class OrderBook {
    * The full membership cross-check against OrderStore lives in
    * `checkInvariants`, which is deliberately not on this path.
    */
-  public stage(ops: readonly BookOperation[], storeBatch: StoreAccepted): BookStageResult {
+  public stage(ops: readonly BookOperation[], storeBatch: StagedOrders): BookStageResult {
     const reject = (code: BookRejectionCode, message: string): BookRejected => ({ ok: false, code, message });
 
     if (this.#revision >= this.#limits.maxRevision) {
       return reject("REVISION_EXHAUSTED", `revision counter has reached its bound of ${this.#limits.maxRevision}`);
     }
-    if (typeof storeBatch !== "object" || storeBatch === null || storeBatch.ok !== true) {
-      return reject("INVALID_STORE_BATCH", "stage requires an accepted OrderStore batch");
+    if (typeof storeBatch !== "object" || storeBatch === null) {
+      return reject("INVALID_STORE_BATCH", "stage requires an OrderStore staging token");
     }
-    // The batch must belong to the store this book indexes. Caught here
-    // rather than only at commit, so a mis-wired caller fails immediately
-    // instead of after the store has already moved.
-    if (!this.#store.ownsBatch(storeBatch.staged)) {
+    if (!this.#store.ownsBatch(storeBatch)) {
       return reject("FOREIGN_STORE_BATCH", "the staged batch belongs to a different OrderStore instance");
     }
-    if (this.#store.hasCommitted(storeBatch.staged)) {
+    if (this.#store.hasCommitted(storeBatch)) {
       return reject("STORE_BATCH_ALREADY_COMMITTED", "the OrderStore batch has already been committed; stage the book first");
     }
 
-    const projected = storeBatch.recordsAfter;
+    // The records come from the TOKEN, never from the caller.
+    //
+    // They used to arrive as a second argument, and review 10 found the hole:
+    // a caller could pass batch A's token with batch B's records and the book
+    // had no way to notice. Now there is no second argument to disagree with
+    // the first, so the mismatch cannot be expressed at all.
+    const projected = this.#store.recordsFor(storeBatch);
+    if (projected === undefined) {
+      return reject("INVALID_STORE_BATCH", "the staging token has been consumed, or belongs to another OrderStore");
+    }
     const byId = new Map<OrderId, OrderRecord>();
     for (const r of projected) {
       if (byId.has(r.orderId)) return reject("DUPLICATE_PROJECTED_RECORD", `order ${r.orderId} appears twice in the projected records`);
@@ -525,7 +548,7 @@ export class OrderBook {
     const token = new StagedBook();
     stagedInternals.set(token, {
       owner: this, revision: this.#revision, ops: Object.freeze(resolved),
-      storeBatch: storeBatch.staged, storeRevision: this.#store.revision, consumed: false,
+      storeBatch, storeRevision: this.#store.revision, consumed: false,
     });
     return { ok: true, staged: token };
   }

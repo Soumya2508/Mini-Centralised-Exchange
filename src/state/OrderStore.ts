@@ -150,14 +150,37 @@ export class OrderStoreError extends Error {
 
 /** Opaque, single-use, instance-bound. Runtime only; never part of a plan. */
 export class StagedOrders {
+  /**
+   * A private field, present only to make this type NOMINAL.
+   *
+   * Without it the class is structurally empty, so TypeScript accepts any
+   * object where a token is expected - including a wrapper that merely
+   * contains one. Review 10's mismatched-wrapper defect typechecked
+   * cleanly for exactly this reason. The runtime WeakMap lookup always
+   * caught it; now the compiler does too.
+   */
+  readonly #brand = true;
   public constructor() { Object.freeze(this); }
+  /** Never called. Exists so #brand is not reported as unused. */
+  public toString(): string { return this.#brand ? "StagedOrders" : "StagedOrders"; }
 }
 
 interface StagedInternals {
   readonly owner: OrderStore;
   readonly revision: number;
   readonly records: readonly OrderRecord[];
+  /** Set when commit() begins. A consumed token can never be reused. */
   consumed: boolean;
+  /**
+   * Set only after every write has completed.
+   *
+   * These are deliberately two flags. `consumed` goes up before the writes, so
+   * that a token cannot be replayed even if the writes throw halfway. If
+   * `hasCommitted` reported `consumed`, a downstream component would be told
+   * the batch succeeded when it may have failed mid-write - so it reports
+   * `committed` instead, which means the writes finished.
+   */
+  committed: boolean;
 }
 
 const stagedInternals = new WeakMap<StagedOrders, StagedInternals>();
@@ -250,7 +273,28 @@ export class OrderStore {
 
   public hasCommitted(staged: StagedOrders): boolean {
     const internals = stagedInternals.get(staged);
-    return internals !== undefined && internals.owner === this && internals.consumed;
+    return internals !== undefined && internals.owner === this && internals.committed;
+  }
+
+  /**
+   * The post-transaction records bound to this exact token.
+   *
+   * Exists so OrderBook can obtain the projected records from the token
+   * itself rather than being handed them alongside it. When they travel as
+   * two arguments a caller can pair token A with records B, and the book has
+   * no way to tell; when the token IS the argument, the mismatch cannot be
+   * expressed. Returns undefined for a foreign or already-consumed token.
+   *
+   * This is a read. It confers no ability to commit anything.
+   */
+  public recordsFor(staged: StagedOrders): readonly OrderRecord[] | undefined {
+    const internals = stagedInternals.get(staged);
+    if (internals === undefined || internals.owner !== this || internals.consumed) return undefined;
+    return internals.records;
+  }
+
+  public get limits(): OrderStoreLimits {
+    return this.#limits;
   }
 
   /**
@@ -441,7 +485,7 @@ export class OrderStore {
 
     const token = new StagedOrders();
     const frozen = Object.freeze(resulting);
-    stagedInternals.set(token, { owner: this, revision: this.#revision, records: frozen, consumed: false });
+    stagedInternals.set(token, { owner: this, revision: this.#revision, records: frozen, consumed: false, committed: false });
     return { ok: true, staged: token, recordsAfter: frozen };
   }
 
@@ -472,6 +516,7 @@ export class OrderStore {
     internals.consumed = true;
     for (const r of internals.records) this.#orders.set(r.orderId, r);
     this.#revision++;
+    internals.committed = true;
   }
 
   // ── Inspection ───────────────────────────────────────────────

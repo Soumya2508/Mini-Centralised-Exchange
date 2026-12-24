@@ -140,7 +140,19 @@ export class AccountsError extends Error {
  * concurrency primitives, no transaction manager.
  */
 export class StagedBalances {
+  /**
+   * A private field, present only to make this type NOMINAL.
+   *
+   * Without it the class is structurally empty, so TypeScript accepts any
+   * object where a token is expected - including a wrapper that merely
+   * contains one. Review 10's mismatched-wrapper defect typechecked
+   * cleanly for exactly this reason. The runtime WeakMap lookup always
+   * caught it; now the compiler does too.
+   */
+  readonly #brand = true;
   public constructor() { Object.freeze(this); }
+  /** Never called. Exists so #brand is not reported as unused. */
+  public toString(): string { return this.#brand ? "StagedBalances" : "StagedBalances"; }
 }
 
 interface StagedInternals {

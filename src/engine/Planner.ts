@@ -5,146 +5,270 @@
  *
  * A transaction must be decided before any of it is performed. If matching
  * mutated balances as it went, a command that turned out to be invalid
- * halfway through would leave the exchange in a state no rollback could
- * undo - component staging detects a broken sequence, it cannot reverse one.
- * So the Planner reads, computes, and hands back a description. Nothing it
- * returns has touched the authoritative state.
+ * halfway through would leave the exchange in a state no rollback could undo.
+ * So the Planner reads, computes, and hands back a description.
  *
- * ── The token contradiction, resolved ───────────────────────────
+ * ── Three outcomes, not two ─────────────────────────────────────
  *
- * Review 09 noted that a "token-free" planner which returns tokens is a
- * contradiction. It is, so the two jobs are two functions:
+ * Review 10 required business rejections and internal faults to stop being
+ * the same thing. They now are not:
  *
- *   plan(...)    -> TransactionPlan   pure arithmetic over reads. No tokens,
- *                                     no staging, no mutation of any kind.
- *   prepare(...) -> PreparedTransaction  calls each component's stage() and
- *                                     collects the tokens the Engine needs.
+ *   PlanRejected        the command was legitimately refused - unfunded,
+ *                       unknown order, limits. The caller did something the
+ *                       exchange declines. Expected; the engine stays usable.
+ *   PlanInternalFailure an invariant the Planner relies on does not hold, or
+ *                       its own arithmetic came out impossible. Never the
+ *                       caller's fault, never an expected outcome. Tier 2:
+ *                       nothing was mutated, so the engine remains usable,
+ *                       but the condition is reported as a fault.
  *
- * `plan` is testable with no staging whatever, and its purity is mechanically
- * checkable: every fingerprint must be byte-identical afterwards. `prepare` is
- * a thin adapter with no arithmetic of its own, so there is nothing in it to
- * get subtly wrong.
+ * Conflating them hides bugs behind plausible-looking rejections.
  *
- * ── Reserve before matching ─────────────────────────────────────
+ * ── The token question, settled ─────────────────────────────────
  *
- * The taker's worst-case cost is moved from available to locked BEFORE the
- * book is consulted. A taker who cannot afford their own limit price is
- * rejected without any matching being attempted. This is what makes the
- * accounting safe when a sweep crosses many levels: the money was already set
- * aside at the worst price it could possibly pay.
+ *   plan(...)    -> ResolvedTransaction + PlanContext
+ *   prepare(...) -> staged batches and their tokens
  *
- * ── Who can receive price improvement ───────────────────────────
+ * `plan` performs all arithmetic and touches no staging. The
+ * ResolvedTransaction it produces is persistent data: deeply frozen, fully
+ * serializable, destined for a write-ahead log. It contains no tokens.
  *
- * Exactly one party, provably: the taker on a BUY.
+ * The PlanContext is the opposite: runtime-only, never serialized, never part
+ * of the plan. It exists to answer one question at preparation time - is the
+ * state still the state this plan was computed against?
  *
- *   - A buy taker reserves settle(limitPrice, quantity) in quote, then
- *     executes at maker prices at or below their limit. The difference is
- *     over-reservation and is released.
- *   - A sell taker reserves `quantity` in BASE. That is exact regardless of
- *     execution price, so there is nothing to release; they simply receive
- *     more quote than their limit implied.
- *   - A maker always executes at their own price, which is the price they
- *     reserved against. Never over-reserved, never released.
+ * ── Stale plans ─────────────────────────────────────────────────
  *
- * ── The provisional overlay ─────────────────────────────────────
+ * Staging tokens protect the interval between staging and commit. They say
+ * nothing about the interval between PLANNING and staging, and review 10
+ * showed what fits in that gap: plan an order needing 100 more locked, cancel
+ * an unrelated order, apply the cancellation, then prepare the stale plan. It
+ * was accepted, leaving 200 locked behind orders requiring 0. Conservation
+ * held throughout; the reservation was simply false.
  *
- * Planning reads balances through a copy-on-read overlay rather than from
- * Accounts directly. Without it, a taker sweeping two orders from the same
- * maker would compute both fills against that maker's ORIGINAL balance and
- * the second would be wrong. Every read and write during planning goes
- * through the overlay, so each step sees the effects of the ones before it.
+ * `prepare` therefore requires the PlanContext and refuses unless all three
+ * component instances are identical, all three revisions are unchanged, and
+ * the counters still match. These are runtime preconditions, not WAL data.
+ *
+ * ── Self-trading is PERMITTED ───────────────────────────────────
+ *
+ * Stage A allows an account to trade with itself. An earlier version rejected
+ * it, which review 10 correctly identified as an unapproved product change.
+ * There is no self-trade prevention here. The provisional overlay handles the
+ * accounting: both legs land on the same account, in first-touch order, and
+ * accumulate rather than overwrite.
+ *
+ * ── Who receives an over-reservation refund ─────────────────────
+ *
+ * Exactly one party, and the terminology matters. A sell taker can receive a
+ * BETTER EXECUTION PRICE than its limit - that is not a refund, because it
+ * never over-reserved: its reserve is denominated in base and is exact at any
+ * price. Only a BUY taker over-reserves, because it reserves quote at its own
+ * limit and may execute below it. Only a buy taker is refunded. A maker always
+ * executes at the price it reserved against.
  *
  * ── Determinism ─────────────────────────────────────────────────
  *
- * No clock, no randomness, no iteration whose order depends on insertion
- * history in a way that reaches the output. The new order's id is an INPUT,
- * not something the Planner allocates, because allocating would make it
- * stateful. The same command against the same state yields the same plan,
- * byte for byte.
+ * No clock, no randomness, no output that depends on iteration order.
+ * Identifiers are allocated from counters the Engine passes IN, which keeps
+ * the Planner stateless without making it unable to name things.
  */
 
 import type { AssetId, Market, Side } from "../domain/units.js";
 import { settle } from "../domain/units.js";
-import type { PlaceLimitOrderCommand, CancelOrderCommand, TradingCommand } from "../domain/validate.js";
-import type { Accounts, BalanceUpdate, BalanceView, UserId } from "../state/Accounts.js";
-import type { OrderId, OrderRecord, OrderStateAfter, OrderStore, StagedOrders, StoreAccepted } from "../state/OrderStore.js";
+import type {
+  PlaceLimitOrderCommand, CancelOrderCommand, CreditBalanceCommand, TradingCommand,
+} from "../domain/validate.js";
+import type {
+  Accounts, BalanceUpdate, BalanceView, SupplyUpdate, UserId, StagedBalances,
+} from "../state/Accounts.js";
+import type {
+  OrderId, OrderRecord, OrderStateAfter, OrderStore, StagedOrders,
+} from "../state/OrderStore.js";
 import type { BookOperation, OrderBook, StagedBook } from "../state/OrderBook.js";
 
 // ---------------------------------------------------------------------------
-// Outputs
+// Counters
 // ---------------------------------------------------------------------------
 
-/** One execution against one resting order, at the resting order's price. */
-export interface Fill {
+/**
+ * Identifier counters, owned by the Engine and passed in.
+ *
+ * Allocating provisional identifiers does not make the Planner stateful: it
+ * reads these values, derives the next ones, and returns them. It never holds
+ * them between calls.
+ */
+export interface Counters {
+  /** The sequence this transaction will occupy. Every accepted command uses one. */
+  readonly nextTransactionSeq: number;
+  /** Consumed only by an accepted placement. */
+  readonly nextOrderId: number;
+  /** One consumed per fill. */
+  readonly nextTradeId: number;
+}
+
+/** JS integers are exact only to 2^53-1; allocations must stay inside that. */
+export const MAX_COUNTER = Number.MAX_SAFE_INTEGER;
+
+// ---------------------------------------------------------------------------
+// The resolved transaction - persistent, serializable, token-free
+// ---------------------------------------------------------------------------
+
+export type TransactionKind = "credit" | "place" | "cancel";
+
+/** One execution, at the maker's price. */
+export interface TradeRecord {
+  readonly tradeId: number;
   readonly makerOrderId: OrderId;
-  readonly makerUserId: UserId;
+  readonly takerOrderId: OrderId;
+  readonly buyerUserId: UserId;
+  readonly sellerUserId: UserId;
+  readonly buyOrderId: OrderId;
+  readonly sellOrderId: OrderId;
   /** The MAKER's price. Never the taker's limit. */
   readonly price: bigint;
-  /** Base units executed. */
   readonly quantity: bigint;
-  /** settle(price, quantity) - quote units moved. */
+  /** settle(price, quantity). */
   readonly quoteAmount: bigint;
 }
 
 /**
- * What a command would do. Absolute post-transaction values throughout, never
- * deltas, so that applying this twice is indistinguishable from applying it
- * once and so the future write-ahead log records state rather than intent.
+ * The complete result of one accepted command.
+ *
+ * Absolute post-transaction values throughout, never deltas. That makes the
+ * record self-describing, but note what it does NOT give: absolute values do
+ * not by themselves make replay idempotent. Applying this twice would advance
+ * counters twice and could re-create an order. Sequence checking and
+ * duplicate suppression remain necessary and are the WAL's job, not this
+ * type's.
  */
-export interface TransactionPlan {
-  readonly kind: "place" | "cancel";
+export interface ResolvedTransaction {
+  readonly kind: TransactionKind;
+  readonly transactionSeq: number;
+  /** The sequence that must already be applied. Equals transactionSeq - 1. */
+  readonly expectedPredecessorSeq: number;
   readonly userId: UserId;
-  readonly fills: readonly Fill[];
-  readonly balanceUpdates: readonly BalanceUpdate[];
-  readonly orderCreations: readonly OrderRecord[];
+  /** The complete incoming order record. Null for credit and cancel. */
+  readonly acceptedOrder: OrderRecord | null;
+  /** Absolute post-transaction state of every pre-existing order touched. */
   readonly orderUpdates: readonly OrderStateAfter[];
+  readonly trades: readonly TradeRecord[];
+  readonly balanceUpdates: readonly BalanceUpdate[];
+  readonly supplyUpdates: readonly SupplyUpdate[];
+  readonly createdAccounts: readonly UserId[];
   readonly bookOperations: readonly BookOperation[];
-  /** Base units executed across all fills. */
+  /** Counter values once this transaction has been applied. */
+  readonly countersAfter: Counters;
   readonly executedQty: bigint;
-  /** Base units left resting. Zero for a fully-filled or non-resting order. */
   readonly restingQty: bigint;
-  /** Quote released to the taker as price improvement. Buy takers only. */
-  readonly priceImprovement: bigint;
+  /**
+   * Quote returned to a BUY taker that reserved at its limit and executed
+   * below it. Never a sell taker's better execution price, which is not a
+   * refund because nothing was over-reserved.
+   */
+  readonly overReservationRefund: bigint;
+}
+
+// ---------------------------------------------------------------------------
+// The runtime context - never serialized, never part of the plan
+// ---------------------------------------------------------------------------
+
+/**
+ * Proof of what a plan was computed against.
+ *
+ * Holds the component instances themselves plus the revision each was at.
+ * `prepare` refuses a plan whose context no longer matches, which closes the
+ * plan-to-stage window that staging tokens leave open.
+ */
+export class PlanContext {
+  public constructor(
+    public readonly accounts: Accounts,
+    public readonly store: OrderStore,
+    public readonly book: OrderBook,
+    public readonly accountsRevision: number,
+    public readonly storeRevision: number,
+    public readonly bookRevision: number,
+    public readonly counters: Counters,
+  ) {
+    Object.freeze(this);
+  }
 }
 
 export type PlanRejectionCode =
   | "INSUFFICIENT_BALANCE"
-  | "SELF_TRADE"
+  | "UNKNOWN_ACCOUNT"
   | "UNKNOWN_ORDER"
   | "DUPLICATE_ORDER_ID"
   | "NOT_ORDER_OWNER"
   | "ORDER_NOT_CANCELLABLE"
   | "NOTIONAL_LIMIT_EXCEEDED"
   | "BALANCE_LIMIT_EXCEEDED"
-  | "REVISION_EXHAUSTED"
-  | "PLAN_NOT_CONSERVATIVE";
+  | "SUPPLY_LIMIT_EXCEEDED"
+  | "COUNTER_EXHAUSTED"
+  | "REVISION_EXHAUSTED";
 
+/** The command was legitimately refused. Expected; the engine stays usable. */
 export interface PlanRejected {
   readonly ok: false;
+  readonly fault: false;
   readonly code: PlanRejectionCode;
+  readonly message: string;
+}
+
+export type PlanFaultCode =
+  | "BOOK_REFERENCES_UNKNOWN_ORDER"
+  | "PLAN_NOT_CONSERVATIVE"
+  | "NEGATIVE_BALANCE_PLANNED"
+  | "EXECUTION_OUTSIDE_LIMIT";
+
+/**
+ * An invariant the Planner relies on does not hold. Not a business outcome and
+ * never the caller's fault. Nothing was mutated, so this is tier 2.
+ */
+export interface PlanInternalFailure {
+  readonly ok: false;
+  readonly fault: true;
+  readonly code: PlanFaultCode;
   readonly message: string;
 }
 
 export interface PlanAccepted {
   readonly ok: true;
-  readonly plan: TransactionPlan;
+  readonly transaction: ResolvedTransaction;
+  /** Runtime only. Hand it to `prepare`; never serialize it. */
+  readonly context: PlanContext;
 }
 
-export type PlanResult = PlanAccepted | PlanRejected;
+export type PlanResult = PlanAccepted | PlanRejected | PlanInternalFailure;
 
-/** The authoritative state the Planner reads. Read-only by construction. */
 export interface PlanningState {
   readonly accounts: Accounts;
   readonly store: OrderStore;
   readonly book: OrderBook;
 }
 
-export interface PlanOptions {
-  /**
-   * The id the new order would receive. An input, so the Planner stays
-   * stateless. The Engine allocates; `plan` only arranges.
-   */
-  readonly newOrderId: OrderId;
+// ---------------------------------------------------------------------------
+// Deep immutability
+// ---------------------------------------------------------------------------
+
+/**
+ * Freeze an object graph.
+ *
+ * TypeScript's `readonly` is erased at runtime and guarantees nothing once the
+ * value has left the compiler. Review 10 showed what that cost: the previous
+ * plan was shallowly frozen, so `plan.balanceUpdates[0].availableAfter = ...`
+ * and `plan.bookOperations.push(...)` both succeeded. The values staged,
+ * committed, returned and eventually logged could diverge by ordinary
+ * assignment.
+ */
+function deepFreeze<T>(value: T): T {
+  if (value === null || typeof value !== "object") return value;
+  if (Object.isFrozen(value)) return value;
+  Object.freeze(value);
+  for (const key of Object.getOwnPropertyNames(value)) {
+    deepFreeze((value as unknown as Record<string, unknown>)[key]);
+  }
+  return value;
 }
 
 // ---------------------------------------------------------------------------
@@ -152,74 +276,68 @@ export interface PlanOptions {
 // ---------------------------------------------------------------------------
 
 /**
- * Copy-on-read balances for one transaction.
+ * Copy-on-read balances for one transaction, keyed `userId|asset`.
  *
- * Keys are `userId|asset`. The separator cannot occur in a userId (an integer)
- * so two distinct pairs cannot collide on one key.
+ * This is what makes self-trading work. When both legs of a fill land on the
+ * same account, each read sees the effect of every write before it, so the
+ * legs accumulate instead of the second overwriting the first. The same
+ * mechanism handles one maker filled twice in a sweep.
  */
 class BalanceOverlay {
   readonly #accounts: Accounts;
   readonly #touched = new Map<string, { available: bigint; locked: bigint }>();
   readonly #order: string[] = [];
 
-  public constructor(accounts: Accounts) {
-    this.#accounts = accounts;
-  }
+  public constructor(accounts: Accounts) { this.#accounts = accounts; }
 
-  static #key(userId: UserId, asset: AssetId): string {
-    return `${userId}|${asset}`;
-  }
+  static #key(userId: UserId, asset: AssetId): string { return `${userId}|${asset}`; }
 
   public get(userId: UserId, asset: AssetId): BalanceView {
-    const key = BalanceOverlay.#key(userId, asset);
-    const existing = this.#touched.get(key);
-    if (existing !== undefined) return { available: existing.available, locked: existing.locked };
-    const authoritative = this.#accounts.balanceOf(userId, asset);
-    this.#touched.set(key, { available: authoritative.available, locked: authoritative.locked });
-    this.#order.push(key);
-    return { available: authoritative.available, locked: authoritative.locked };
+    const b = this.#mutable(userId, asset);
+    return { available: b.available, locked: b.locked };
   }
 
-  /** Move `amount` from available to locked. The caller has checked funding. */
   public lock(userId: UserId, asset: AssetId, amount: bigint): void {
     const b = this.#mutable(userId, asset);
-    b.available -= amount;
-    b.locked += amount;
+    b.available -= amount; b.locked += amount;
   }
 
-  /** Move `amount` from locked back to available. */
   public release(userId: UserId, asset: AssetId, amount: bigint): void {
     const b = this.#mutable(userId, asset);
-    b.locked -= amount;
-    b.available += amount;
+    b.locked -= amount; b.available += amount;
   }
 
-  /** Spend `amount` out of locked. It leaves this account entirely. */
   public spendLocked(userId: UserId, asset: AssetId, amount: bigint): void {
     this.#mutable(userId, asset).locked -= amount;
   }
 
-  /** Receive `amount` into available, from another account. */
   public receive(userId: UserId, asset: AssetId, amount: bigint): void {
     this.#mutable(userId, asset).available += amount;
   }
 
   #mutable(userId: UserId, asset: AssetId): { available: bigint; locked: bigint } {
-    this.get(userId, asset);
-    return this.#touched.get(BalanceOverlay.#key(userId, asset)) as { available: bigint; locked: bigint };
+    const key = BalanceOverlay.#key(userId, asset);
+    let entry = this.#touched.get(key);
+    if (entry === undefined) {
+      const a = this.#accounts.balanceOf(userId, asset);
+      entry = { available: a.available, locked: a.locked };
+      this.#touched.set(key, entry);
+      this.#order.push(key);
+    }
+    return entry;
   }
 
-  /**
-   * Absolute post-transaction values for every account this transaction
-   * touched, in first-touch order so the output is deterministic.
-   */
+  #split(key: string): { userId: UserId; asset: AssetId } {
+    const sep = key.indexOf("|");
+    return { userId: Number(key.slice(0, sep)), asset: key.slice(sep + 1) };
+  }
+
+  /** Absolute post-transaction values, first-touch order, unchanged omitted. */
   public updates(): BalanceUpdate[] {
     const out: BalanceUpdate[] = [];
     for (const key of this.#order) {
       const b = this.#touched.get(key) as { available: bigint; locked: bigint };
-      const sep = key.indexOf("|");
-      const userId = Number(key.slice(0, sep));
-      const asset = key.slice(sep + 1);
+      const { userId, asset } = this.#split(key);
       const before = this.#accounts.balanceOf(userId, asset);
       if (b.available === before.available && b.locked === before.locked) continue;
       out.push({ userId, asset, availableAfter: b.available, lockedAfter: b.locked });
@@ -227,20 +345,14 @@ class BalanceOverlay {
     return out;
   }
 
-  /**
-   * Per-asset net change across every touched account. Must be zero for every
-   * asset: a transaction moves value, it never creates or destroys it.
-   */
+  /** Per-asset net change. Zero for every asset, or the plan is wrong. */
   public netByAsset(): Map<AssetId, bigint> {
     const net = new Map<AssetId, bigint>();
     for (const key of this.#order) {
       const b = this.#touched.get(key) as { available: bigint; locked: bigint };
-      const sep = key.indexOf("|");
-      const userId = Number(key.slice(0, sep));
-      const asset = key.slice(sep + 1);
+      const { userId, asset } = this.#split(key);
       const before = this.#accounts.balanceOf(userId, asset);
-      const delta = (b.available + b.locked) - (before.available + before.locked);
-      net.set(asset, (net.get(asset) ?? 0n) + delta);
+      net.set(asset, (net.get(asset) ?? 0n) + (b.available + b.locked) - (before.available + before.locked));
     }
     return net;
   }
@@ -250,76 +362,166 @@ class BalanceOverlay {
 // Planning
 // ---------------------------------------------------------------------------
 
-const reject = (code: PlanRejectionCode, message: string): PlanRejected => ({ ok: false, code, message });
+const reject = (code: PlanRejectionCode, message: string): PlanRejected =>
+  ({ ok: false, fault: false, code, message });
+const fault = (code: PlanFaultCode, message: string): PlanInternalFailure =>
+  ({ ok: false, fault: true, code, message });
 
-/**
- * Does `incoming` cross `resting`? Checked BEFORE the first candidate is
- * fetched, so a non-crossing order never walks the book at all.
- */
 function crosses(side: Side, limitPrice: bigint, restingPrice: bigint): boolean {
   return side === "buy" ? restingPrice <= limitPrice : restingPrice >= limitPrice;
 }
 
+function checkCounterHeadroom(counters: Counters, orderIds: number, tradeIds: number): PlanRejected | null {
+  if (counters.nextTransactionSeq >= MAX_COUNTER) {
+    return reject("COUNTER_EXHAUSTED", `transaction sequence has reached ${MAX_COUNTER}`);
+  }
+  if (counters.nextOrderId + orderIds > MAX_COUNTER) {
+    return reject("COUNTER_EXHAUSTED", `allocating ${orderIds} order id(s) would exceed ${MAX_COUNTER}`);
+  }
+  if (counters.nextTradeId + tradeIds > MAX_COUNTER) {
+    return reject("COUNTER_EXHAUSTED", `allocating ${tradeIds} trade id(s) would exceed ${MAX_COUNTER}`);
+  }
+  return null;
+}
+
+function checkRevisionHeadroom(state: PlanningState): PlanRejected | null {
+  // The components' own configured bounds, not a hardcoded constant. Note that
+  // passing these checks does NOT guarantee staging will succeed - `prepare`
+  // validates again against the state as it then is.
+  if (state.accounts.revision >= state.accounts.limits.maxRevision) {
+    return reject("REVISION_EXHAUSTED", "Accounts revision counter is exhausted");
+  }
+  if (state.store.revision >= state.store.limits.maxRevision) {
+    return reject("REVISION_EXHAUSTED", "OrderStore revision counter is exhausted");
+  }
+  if (state.book.revision >= state.book.limits.maxRevision) {
+    return reject("REVISION_EXHAUSTED", "OrderBook revision counter is exhausted");
+  }
+  return null;
+}
+
+function contextFor(state: PlanningState, counters: Counters): PlanContext {
+  return new PlanContext(
+    state.accounts, state.store, state.book,
+    state.accounts.revision, state.store.revision, state.book.revision, counters,
+  );
+}
+
+/** Plan a trading command: place or cancel. */
 export function plan(
   market: Market,
   state: PlanningState,
   command: TradingCommand,
-  options: PlanOptions,
+  counters: Counters,
 ): PlanResult {
-  // Counters are READ, never advanced. Checking headroom here means `prepare`
-  // cannot fail for exhaustion after planning has already succeeded.
-  if (state.accounts.revision >= state.accounts.limits.maxRevision) {
-    return reject("REVISION_EXHAUSTED", "Accounts revision counter is exhausted");
-  }
-  if (state.store.revision >= Number.MAX_SAFE_INTEGER) {
-    return reject("REVISION_EXHAUSTED", "OrderStore revision counter is exhausted");
-  }
-  if (state.book.revision >= Number.MAX_SAFE_INTEGER) {
-    return reject("REVISION_EXHAUSTED", "OrderBook revision counter is exhausted");
-  }
-  // The id the Engine allocated must be free. Without this, `plan` would
-  // accept and `prepare` would then fail at the store - exactly the "cannot
-  // fail after planning succeeded" property the headroom checks exist for.
-  if (command.kind === "place" && state.store.has(options.newOrderId)) {
-    return reject("DUPLICATE_ORDER_ID", `order id ${options.newOrderId} is already in use`);
-  }
+  const rev = checkRevisionHeadroom(state);
+  if (rev !== null) return rev;
   return command.kind === "place"
-    ? planPlace(market, state, command, options)
-    : planCancel(market, state, command);
+    ? planPlace(market, state, command, counters)
+    : planCancel(market, state, command, counters);
+}
+
+/**
+ * Plan an administrative credit. Structurally separate from trading.
+ *
+ * Takes no Market: Accounts already holds one and validates the asset against
+ * it, so a second copy here would be a second source of truth.
+ */
+export function planCredit(
+  state: PlanningState,
+  command: CreditBalanceCommand,
+  counters: Counters,
+): PlanResult {
+  const rev = checkRevisionHeadroom(state);
+  if (rev !== null) return rev;
+  const head = checkCounterHeadroom(counters, 0, 0);
+  if (head !== null) return head;
+
+  // Credit is planned by asking Accounts what its intent-based staging would
+  // produce, then NOT committing. That keeps stageCredit the single authority
+  // on credit semantics - review 07's split exists precisely so credit cannot
+  // be expressed as a balance rewrite - while still yielding a plan. `prepare`
+  // re-stages the same intent and checks the results agree exactly.
+  const staged = state.accounts.stageCredit({
+    userId: command.userId, asset: command.asset, amount: command.amount,
+  });
+  if (!staged.ok) {
+    const code: PlanRejectionCode =
+      staged.code === "SUPPLY_LIMIT_EXCEEDED" ? "SUPPLY_LIMIT_EXCEEDED"
+      : staged.code === "BALANCE_LIMIT_EXCEEDED" ? "BALANCE_LIMIT_EXCEEDED"
+      : staged.code === "REVISION_EXHAUSTED" ? "REVISION_EXHAUSTED"
+      : "INSUFFICIENT_BALANCE";
+    return reject(code, staged.message);
+  }
+
+  return {
+    ok: true,
+    transaction: deepFreeze({
+      kind: "credit" as const,
+      transactionSeq: counters.nextTransactionSeq,
+      expectedPredecessorSeq: counters.nextTransactionSeq - 1,
+      userId: command.userId,
+      acceptedOrder: null,
+      orderUpdates: [],
+      trades: [],
+      balanceUpdates: staged.balancesAfter.map((b) => ({ ...b })),
+      supplyUpdates: staged.supplyAfter.map((s) => ({ ...s })),
+      createdAccounts: [...staged.createdAccounts],
+      bookOperations: [],
+      countersAfter: {
+        nextTransactionSeq: counters.nextTransactionSeq + 1,
+        nextOrderId: counters.nextOrderId,
+        nextTradeId: counters.nextTradeId,
+      },
+      executedQty: 0n,
+      restingQty: 0n,
+      overReservationRefund: 0n,
+    }),
+    context: contextFor(state, counters),
+  };
 }
 
 function planPlace(
   market: Market,
   state: PlanningState,
   command: PlaceLimitOrderCommand,
-  options: PlanOptions,
+  counters: Counters,
 ): PlanResult {
   const { userId, side, price: limitPrice, quantity } = command;
+
+  // An account must exist before it can trade. Relying on zero balances would
+  // reject with INSUFFICIENT_BALANCE, which misdescribes the problem.
+  if (!state.accounts.exists(userId)) {
+    return reject("UNKNOWN_ACCOUNT", `user ${userId} has no account`);
+  }
+
+  const newOrderId = counters.nextOrderId;
+  if (state.store.has(newOrderId)) {
+    return reject("DUPLICATE_ORDER_ID", `order id ${newOrderId} is already in use`);
+  }
+
   const overlay = new BalanceOverlay(state.accounts);
 
   // ── 1. Reserve the worst case, before looking at the book ──
-  //
-  // A buy reserves quote at its own limit - the most it could ever pay. A
-  // sell reserves the base it is offering, which is exact.
   const spendAsset: AssetId = side === "buy" ? market.quote : market.base;
   const reserve = side === "buy" ? settle(market, limitPrice, quantity) : quantity;
-  // UNREACHABLE for any validated command, and deliberately kept.
-  //
-  // Validation bounds price at market.maxAlignedPrice and quantity at
-  // market.maxAlignedQuantity, and createMarket derives maxNotional such that
-  //   settle(maxAlignedPrice, maxAlignedQuantity) === maxNotional
-  // exactly - verified in test 29 for baseDecimals 8 and for 6, the smallest
-  // the exactness condition allows. So this cannot fire from the outside. It
-  // is a tier-2 assertion against validation and market construction drifting
-  // apart, and it mutates nothing if it ever does.
-  if (reserve > market.maxNotional) {
-    return reject("NOTIONAL_LIMIT_EXCEEDED", `reserve ${reserve} exceeds the market's maximum notional ${market.maxNotional}`);
+
+  // The notional bound is denominated in QUOTE units, so it applies only to a
+  // quote reserve. Review 10 found the previous version comparing a base-unit
+  // sell reserve against it, which wrongly rejected a funded sell in a market
+  // with baseDecimals 18. Restricted to buys, where it is dimensionally
+  // meaningful - and where it is also unreachable for validated input, since
+  // settle(maxAlignedPrice, maxAlignedQuantity) === maxNotional exactly. It
+  // stays as a tier-2 guard against validation and market construction
+  // drifting apart.
+  if (side === "buy" && reserve > market.maxNotional) {
+    return reject("NOTIONAL_LIMIT_EXCEEDED", `quote reserve ${reserve} exceeds the market's maximum notional ${market.maxNotional}`);
   }
-  const takerSpend = overlay.get(userId, spendAsset);
-  if (takerSpend.available < reserve) {
+
+  if (overlay.get(userId, spendAsset).available < reserve) {
     return reject(
       "INSUFFICIENT_BALANCE",
-      `user ${userId} needs ${reserve} ${spendAsset} available but holds ${takerSpend.available}`,
+      `user ${userId} needs ${reserve} ${spendAsset} available but holds ${overlay.get(userId, spendAsset).available}`,
     );
   }
   overlay.lock(userId, spendAsset, reserve);
@@ -328,54 +530,57 @@ function planPlace(
   const oppositeSide: Side = side === "buy" ? "sell" : "buy";
   const best = side === "buy" ? state.book.bestAsk() : state.book.bestBid();
 
-  const fills: Fill[] = [];
+  const trades: TradeRecord[] = [];
   const orderUpdates: OrderStateAfter[] = [];
   const bookOperations: BookOperation[] = [];
   let remaining = quantity;
   let quotePaid = 0n;
+  let nextTradeId = counters.nextTradeId;
 
-  // The crossing test happens here, before any traversal begins. An order
-  // that does not cross the best opposing price costs one comparison.
   if (best !== null && crosses(side, limitPrice, best)) {
     for (const entry of state.book.walk(oppositeSide)) {
       if (remaining === 0n) break;
-      if (!crosses(side, limitPrice, entry.price)) break; // price-ordered, so done
+      if (!crosses(side, limitPrice, entry.price)) break;
 
       const maker = state.store.view(entry.orderId);
       if (maker === undefined) {
-        // The book indexes an order the store does not hold. The
-        // cross-component checks make this unreachable; if it happens, the
-        // invariant has already been broken and planning must not paper over
-        // it by silently skipping.
-        return reject("UNKNOWN_ORDER", `book references order ${entry.orderId}, which OrderStore does not hold`);
+        return fault("BOOK_REFERENCES_UNKNOWN_ORDER", `book references order ${entry.orderId}, which OrderStore does not hold`);
       }
 
-      // Self-trade: the same account on both sides of one execution. Rejected
-      // outright rather than skipped, so the taker's intent is never silently
-      // altered. (Real venues offer cancel-newest, cancel-oldest and
-      // cancel-both instead; those need a policy input and are deferred.)
-      if (maker.userId === userId) {
-        return reject("SELF_TRADE", `order would execute against user ${userId}'s own resting order ${maker.orderId}`);
-      }
+      // Self-trading is permitted. maker.userId === userId is an ordinary
+      // case: the overlay accumulates both legs on the one account.
 
       const execQty = remaining < maker.openQty ? remaining : maker.openQty;
-      const execPrice = maker.price; // maker-price execution
+      const execPrice = maker.price;
       const quoteAmount = settle(market, execPrice, execQty);
 
-      // ── Move the value. Both legs, both parties. ──
       if (side === "buy") {
-        overlay.spendLocked(userId, market.quote, quoteAmount);   // taker pays quote
-        overlay.receive(userId, market.base, execQty);            // taker gets base
-        overlay.spendLocked(maker.userId, market.base, execQty);  // maker gives base
-        overlay.receive(maker.userId, market.quote, quoteAmount); // maker gets quote
+        overlay.spendLocked(userId, market.quote, quoteAmount);
+        overlay.receive(userId, market.base, execQty);
+        overlay.spendLocked(maker.userId, market.base, execQty);
+        overlay.receive(maker.userId, market.quote, quoteAmount);
       } else {
-        overlay.spendLocked(userId, market.base, execQty);        // taker gives base
-        overlay.receive(userId, market.quote, quoteAmount);       // taker gets quote
-        overlay.spendLocked(maker.userId, market.quote, quoteAmount); // maker pays quote
-        overlay.receive(maker.userId, market.base, execQty);      // maker gets base
+        overlay.spendLocked(userId, market.base, execQty);
+        overlay.receive(userId, market.quote, quoteAmount);
+        overlay.spendLocked(maker.userId, market.quote, quoteAmount);
+        overlay.receive(maker.userId, market.base, execQty);
       }
 
-      fills.push({ makerOrderId: maker.orderId, makerUserId: maker.userId, price: execPrice, quantity: execQty, quoteAmount });
+      if (nextTradeId >= MAX_COUNTER) {
+        return reject("COUNTER_EXHAUSTED", `trade id counter reached ${MAX_COUNTER} mid-transaction`);
+      }
+      trades.push({
+        tradeId: nextTradeId++,
+        makerOrderId: maker.orderId,
+        takerOrderId: newOrderId,
+        buyerUserId: side === "buy" ? userId : maker.userId,
+        sellerUserId: side === "buy" ? maker.userId : userId,
+        buyOrderId: side === "buy" ? newOrderId : maker.orderId,
+        sellOrderId: side === "buy" ? maker.orderId : newOrderId,
+        price: execPrice,
+        quantity: execQty,
+        quoteAmount,
+      });
 
       const makerOpenAfter = maker.openQty - execQty;
       orderUpdates.push({
@@ -396,81 +601,91 @@ function planPlace(
 
   const executedQty = quantity - remaining;
 
-  // ── 3. Release over-reservation (buy takers only; see the header) ──
-  //
-  // settle is exactly distributive over lot-aligned quantities, so
-  //   settle(limit, quantity) = settle(limit, executed) + settle(limit, resting)
-  // and the locked remainder is exactly the reserve for what still rests.
-  let improvement = 0n;
+  const head = checkCounterHeadroom(counters, 1, trades.length);
+  if (head !== null) return head;
+
+  // ── 3. Refund the buy taker's over-reservation ──
+  let refund = 0n;
   if (side === "buy" && executedQty > 0n) {
-    improvement = settle(market, limitPrice, executedQty) - quotePaid;
-    if (improvement < 0n) {
-      return reject("PLAN_NOT_CONSERVATIVE", `negative price improvement ${improvement}: a fill executed above the taker's limit`);
+    refund = settle(market, limitPrice, executedQty) - quotePaid;
+    if (refund < 0n) {
+      return fault("EXECUTION_OUTSIDE_LIMIT", `refund ${refund} is negative: a fill executed above the taker's limit`);
     }
-    if (improvement > 0n) overlay.release(userId, market.quote, improvement);
+    if (refund > 0n) overlay.release(userId, market.quote, refund);
   }
 
-  // ── 4. The remainder rests ──
-  const orderCreations: OrderRecord[] = [];
+  // ── 4. The complete incoming order record ──
+  const acceptedOrder: OrderRecord = {
+    orderId: newOrderId,
+    userId,
+    side,
+    price: limitPrice,
+    originalQty: quantity,
+    openQty: remaining,
+    executedQty,
+    cancelledQty: 0n,
+    status: remaining === 0n ? "FILLED" : executedQty > 0n ? "PARTIALLY_FILLED" : "OPEN",
+  };
   if (remaining > 0n) {
-    orderCreations.push({
-      orderId: options.newOrderId,
-      userId,
-      side,
-      price: limitPrice,
-      originalQty: quantity,
-      openQty: remaining,
-      executedQty,
-      cancelledQty: 0n,
-      status: executedQty > 0n ? "PARTIALLY_FILLED" : "OPEN",
-    });
-    bookOperations.push({ kind: "insert", orderId: options.newOrderId, side, price: limitPrice, openQty: remaining });
-  } else {
-    // Fully filled on arrival: it is recorded, but never rests.
-    orderCreations.push({
-      orderId: options.newOrderId,
-      userId,
-      side,
-      price: limitPrice,
-      originalQty: quantity,
-      openQty: 0n,
-      executedQty,
-      cancelledQty: 0n,
-      status: "FILLED",
-    });
+    bookOperations.push({ kind: "insert", orderId: newOrderId, side, price: limitPrice, openQty: remaining });
   }
 
-  return finish(market, state, overlay, {
-    kind: "place", userId, fills, orderCreations, orderUpdates, bookOperations,
-    executedQty, restingQty: remaining, priceImprovement: improvement,
-  });
+  return finish(state, overlay, {
+    kind: "place",
+    transactionSeq: counters.nextTransactionSeq,
+    expectedPredecessorSeq: counters.nextTransactionSeq - 1,
+    userId,
+    acceptedOrder,
+    orderUpdates,
+    trades,
+    supplyUpdates: [],
+    createdAccounts: [],
+    bookOperations,
+    countersAfter: {
+      nextTransactionSeq: counters.nextTransactionSeq + 1,
+      nextOrderId: counters.nextOrderId + 1,
+      nextTradeId,
+    },
+    executedQty,
+    restingQty: remaining,
+    overReservationRefund: refund,
+  }, counters);
 }
 
-function planCancel(market: Market, state: PlanningState, command: CancelOrderCommand): PlanResult {
+function planCancel(
+  market: Market,
+  state: PlanningState,
+  command: CancelOrderCommand,
+  counters: Counters,
+): PlanResult {
   const { userId, orderId } = command;
+  const head = checkCounterHeadroom(counters, 0, 0);
+  if (head !== null) return head;
+
   const order = state.store.view(orderId);
-  if (order === undefined) return reject("UNKNOWN_ORDER", `no order ${orderId}`);
+  if (order === undefined) return reject("UNKNOWN_ORDER", `no cancellable order ${orderId} for user ${userId}`);
   if (order.userId !== userId) {
-    // Deliberately the same message shape as UNKNOWN_ORDER would give, so a
-    // caller cannot probe for the existence of other users' orders.
-    return reject("NOT_ORDER_OWNER", `no order ${orderId}`);
+    // The code distinguishes these cases internally. The MESSAGE does not, but
+    // that is not a confidentiality guarantee: the codes are externally
+    // visible, so a caller can still tell existence from ownership. Hiding it
+    // properly is an API-surface decision, deferred to the HTTP layer.
+    return reject("NOT_ORDER_OWNER", `no cancellable order ${orderId} for user ${userId}`);
   }
   if (order.openQty === 0n) {
     return reject("ORDER_NOT_CANCELLABLE", `order ${orderId} is ${order.status} and has nothing open to cancel`);
   }
 
   const overlay = new BalanceOverlay(state.accounts);
-  // Release exactly what this order still has reserved: for a resting buy,
-  // the quote behind its open quantity at its own price; for a sell, the base.
   const asset: AssetId = order.side === "buy" ? market.quote : market.base;
   const held = order.side === "buy" ? settle(market, order.price, order.openQty) : order.openQty;
   overlay.release(userId, asset, held);
 
-  return finish(market, state, overlay, {
+  return finish(state, overlay, {
     kind: "cancel",
+    transactionSeq: counters.nextTransactionSeq,
+    expectedPredecessorSeq: counters.nextTransactionSeq - 1,
     userId,
-    fills: [],
-    orderCreations: [],
+    acceptedOrder: null,
     orderUpdates: [{
       orderId,
       executedQty: order.executedQty,
@@ -478,45 +693,52 @@ function planCancel(market: Market, state: PlanningState, command: CancelOrderCo
       cancelledQty: order.cancelledQty + order.openQty,
       status: "CANCELLED",
     }],
+    trades: [],
+    supplyUpdates: [],
+    createdAccounts: [],
     bookOperations: [{ kind: "remove", orderId }],
+    countersAfter: {
+      nextTransactionSeq: counters.nextTransactionSeq + 1,
+      nextOrderId: counters.nextOrderId,
+      nextTradeId: counters.nextTradeId,
+    },
     executedQty: 0n,
     restingQty: 0n,
-    priceImprovement: 0n,
-  });
+    overReservationRefund: 0n,
+  }, counters);
 }
 
-/**
- * Final checks every plan must pass before it is handed back.
- *
- * Conservation here is about the PLAN, not the engine: a plan whose balance
- * updates do not net to zero per asset is arithmetically wrong and must never
- * reach staging, where it would be accepted (Accounts validates bounds and
- * existence, not whether a transaction made sense - review 07's lesson).
- */
 function finish(
-  market: Market,
   state: PlanningState,
   overlay: BalanceOverlay,
-  draft: Omit<TransactionPlan, "balanceUpdates">,
+  draft: Omit<ResolvedTransaction, "balanceUpdates">,
+  counters: Counters,
 ): PlanResult {
+  // Conservation and sign checks are FAULTS, not rejections: the caller cannot
+  // cause them, and if one fires the Planner's own arithmetic is wrong.
   for (const [asset, delta] of overlay.netByAsset()) {
     if (delta !== 0n) {
-      return reject("PLAN_NOT_CONSERVATIVE", `plan changes total ${asset} by ${delta}; a transaction must only move value`);
+      return fault("PLAN_NOT_CONSERVATIVE", `plan changes total ${asset} by ${delta}; a transaction must only move value`);
     }
   }
 
   const balanceUpdates = overlay.updates();
   for (const u of balanceUpdates) {
     if (u.availableAfter < 0n || u.lockedAfter < 0n) {
-      return reject("PLAN_NOT_CONSERVATIVE", `plan drives user ${u.userId}'s ${u.asset} negative (${u.availableAfter}/${u.lockedAfter})`);
+      return fault("NEGATIVE_BALANCE_PLANNED", `plan drives user ${u.userId}'s ${u.asset} negative (${u.availableAfter}/${u.lockedAfter})`);
     }
+    // This one IS a rejection: a legitimate transaction can be refused because
+    // a participant would exceed the balance cap.
     if (u.availableAfter + u.lockedAfter > state.accounts.limits.maxBalance) {
       return reject("BALANCE_LIMIT_EXCEEDED", `user ${u.userId}'s ${u.asset} would reach ${u.availableAfter + u.lockedAfter}, above the limit`);
     }
   }
-  void market;
 
-  return { ok: true, plan: Object.freeze({ ...draft, balanceUpdates: Object.freeze(balanceUpdates) }) };
+  return {
+    ok: true,
+    transaction: deepFreeze({ ...draft, balanceUpdates }) as ResolvedTransaction,
+    context: contextFor(state, counters),
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -524,48 +746,118 @@ function finish(
 // ---------------------------------------------------------------------------
 
 export interface PreparedTransaction {
-  readonly plan: TransactionPlan;
-  readonly stagedBalances: ReturnType<Accounts["stageTrade"]> extends { ok: true; staged: infer S } ? S : never;
-  readonly storeBatch: StoreAccepted;
-  readonly stagedOrders: StagedOrders;
-  readonly stagedBook: StagedBook;
+  readonly transaction: ResolvedTransaction;
+  readonly stagedBalances: StagedBalances;
+  /** Null when the transaction stages no orders, as an admin credit does. */
+  readonly stagedOrders: StagedOrders | null;
+  /** Null when the transaction touches no price level. */
+  readonly stagedBook: StagedBook | null;
 }
 
 export interface PrepareFailed {
   readonly ok: false;
-  readonly stage: "accounts" | "store" | "book";
+  readonly stage: "context" | "accounts" | "store" | "book";
   readonly code: string;
   readonly message: string;
 }
 
-export type PrepareResult = { readonly ok: true; readonly prepared: PreparedTransaction } | PrepareFailed;
+export type PrepareResult =
+  | { readonly ok: true; readonly prepared: PreparedTransaction }
+  | PrepareFailed;
 
 /**
- * Turn a plan into staged, committable batches.
+ * Turn a resolved transaction into staged, committable batches.
  *
- * Deliberately has no arithmetic. Every number it passes along was computed by
- * `plan`, so a bug here can only be a wiring bug, not a financial one. Staging
- * order matters: OrderStore before OrderBook, because the book's token is
- * bound to the store's batch and verifies that the store commits first.
+ * Has no arithmetic: every number it passes along was computed by `plan`, so a
+ * bug here can only be a wiring bug. Staging order matters - OrderStore before
+ * OrderBook, because the book's token is bound to the store's batch and
+ * verifies at commit that the store committed first.
  */
-export function prepare(state: PlanningState, plan: TransactionPlan): PrepareResult {
-  const balances = state.accounts.stageTrade(plan.balanceUpdates);
+export function prepare(
+  state: PlanningState,
+  transaction: ResolvedTransaction,
+  context: PlanContext,
+  counters: Counters,
+): PrepareResult {
+  // ── The staleness gate ──
+  //
+  // Everything below was computed against a specific state. If any of it has
+  // moved, the absolute values in this transaction describe a world that no
+  // longer exists - and they will still conserve, still stage, and still be
+  // wrong.
+  const stale = (what: string): PrepareFailed =>
+    ({ ok: false, stage: "context", code: "STALE_PLAN", message: `plan was computed against a different ${what}` });
+
+  if (context.accounts !== state.accounts) return stale("Accounts instance");
+  if (context.store !== state.store) return stale("OrderStore instance");
+  if (context.book !== state.book) return stale("OrderBook instance");
+  if (context.accountsRevision !== state.accounts.revision) return stale(`Accounts revision (planned at ${context.accountsRevision}, now ${state.accounts.revision})`);
+  if (context.storeRevision !== state.store.revision) return stale(`OrderStore revision (planned at ${context.storeRevision}, now ${state.store.revision})`);
+  if (context.bookRevision !== state.book.revision) return stale(`OrderBook revision (planned at ${context.bookRevision}, now ${state.book.revision})`);
+  if (context.counters.nextTransactionSeq !== counters.nextTransactionSeq
+    || context.counters.nextOrderId !== counters.nextOrderId
+    || context.counters.nextTradeId !== counters.nextTradeId) {
+    return stale("counter set");
+  }
+
+  // ── Balances ──
+  let balances;
+  if (transaction.kind === "credit") {
+    // Re-stage the ORIGINAL INTENT, so stageCredit's guarantees apply rather
+    // than being re-expressed as a balance rewrite - then check the staged
+    // result agrees with the plan exactly.
+    const bu = transaction.balanceUpdates[0];
+    const su = transaction.supplyUpdates[0];
+    if (bu === undefined || su === undefined) {
+      return { ok: false, stage: "accounts", code: "MALFORMED_CREDIT_PLAN", message: "a credit transaction must carry one balance and one supply update" };
+    }
+    const before = state.accounts.balanceOf(bu.userId, bu.asset);
+    const amount = (bu.availableAfter + bu.lockedAfter) - (before.available + before.locked);
+    balances = state.accounts.stageCredit({ userId: bu.userId, asset: bu.asset, amount });
+    if (balances.ok) {
+      const agree =
+        balances.balancesAfter.length === transaction.balanceUpdates.length &&
+        balances.supplyAfter.length === transaction.supplyUpdates.length &&
+        balances.createdAccounts.length === transaction.createdAccounts.length &&
+        balances.balancesAfter.every((b, i) => {
+          const t = transaction.balanceUpdates[i];
+          return t !== undefined && b.userId === t.userId && b.asset === t.asset
+            && b.availableAfter === t.availableAfter && b.lockedAfter === t.lockedAfter;
+        }) &&
+        balances.supplyAfter.every((s, i) => {
+          const t = transaction.supplyUpdates[i];
+          return t !== undefined && s.asset === t.asset && s.supplyAfter === t.supplyAfter;
+        }) &&
+        balances.createdAccounts.every((u, i) => u === transaction.createdAccounts[i]);
+      if (!agree) {
+        return { ok: false, stage: "accounts", code: "CREDIT_PLAN_DISAGREES", message: "re-staging the credit intent produced a different result from the plan" };
+      }
+    }
+  } else {
+    balances = state.accounts.stageTrade(transaction.balanceUpdates);
+  }
   if (!balances.ok) return { ok: false, stage: "accounts", code: balances.code, message: balances.message };
 
-  const orders = state.store.stage(plan.orderCreations, plan.orderUpdates);
+  // ── Orders ──
+  const creations = transaction.acceptedOrder === null ? [] : [transaction.acceptedOrder];
+  if (creations.length === 0 && transaction.orderUpdates.length === 0) {
+    return {
+      ok: true,
+      prepared: { transaction, stagedBalances: balances.staged, stagedOrders: null, stagedBook: null },
+    };
+  }
+  const orders = state.store.stage(creations, transaction.orderUpdates);
   if (!orders.ok) return { ok: false, stage: "store", code: orders.code, message: orders.message };
 
-  const book = state.book.stage(plan.bookOperations, orders);
+  // ── Book ──
+  if (transaction.bookOperations.length === 0) {
+    return { ok: true, prepared: { transaction, stagedBalances: balances.staged, stagedOrders: orders.staged, stagedBook: null } };
+  }
+  const book = state.book.stage(transaction.bookOperations, orders.staged);
   if (!book.ok) return { ok: false, stage: "book", code: book.code, message: book.message };
 
   return {
     ok: true,
-    prepared: {
-      plan,
-      stagedBalances: balances.staged as PreparedTransaction["stagedBalances"],
-      storeBatch: orders,
-      stagedOrders: orders.staged,
-      stagedBook: book.staged,
-    },
+    prepared: { transaction, stagedBalances: balances.staged, stagedOrders: orders.staged, stagedBook: book.staged },
   };
 }

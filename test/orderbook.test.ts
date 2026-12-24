@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { createMarket } from "../src/domain/units.js";
 import type { Market, Side } from "../src/domain/units.js";
 import { OrderStore } from "../src/state/OrderStore.js";
-import type { OrderId, OrderRecord, OrderStateAfter, StoreAccepted } from "../src/state/OrderStore.js";
+import type { OrderId, OrderRecord, OrderStateAfter, StagedOrders } from "../src/state/OrderStore.js";
 import {
   OrderBook, StagedBook, StaleStagedBookError, OrderBookError,
 } from "../src/state/OrderBook.js";
@@ -87,7 +87,7 @@ function apply(h: Harness, creations: OrderRecord[], updates: OrderStateAfter[],
   const s = h.store.stage(creations, updates);
   assert.equal(s.ok, true, s.ok ? "" : `store rejected: ${s.code} ${s.message}`);
   if (!s.ok) return;
-  const b = h.book.stage(ops, s);
+  const b = h.book.stage(ops, s.staged);
   assert.equal(b.ok, true, b.ok ? "" : `book rejected: ${b.code} ${b.message}`);
   if (!b.ok) return;
   h.store.commit(s.staged);
@@ -121,19 +121,33 @@ function cancel(h: Harness, orderId: number): void {
 }
 
 /**
- * A batch for exercising book validation paths that a real OrderStore would
- * block before the book ever saw them.
+ * A genuine OrderStore token carrying exactly `records`.
  *
- * The TOKEN is genuine - minted by the harness's own store from a throwaway
- * record and never committed - so it passes the ownership check. Only the
- * accompanying records are synthetic.
+ * The book now reads its projected records from the token rather than from a
+ * second argument (review 10), so synthetic records are no longer possible -
+ * which is the whole point of that change. These tests therefore stage the
+ * records they want FOR REAL and use the resulting token.
+ *
+ * One branch became unreachable as a result: a token whose projected set is
+ * empty cannot exist, because OrderStore rejects an empty batch. Tests that
+ * previously forged one now pair a valid operation with a deliberately bad
+ * one, which reaches the same validation branch through a real token.
  */
 let throwawayId = 900_000;
-function fakeBatch(h: Harness, records: readonly OrderRecord[]): StoreAccepted {
-  const real = h.store.stage([record(throwawayId++, { price: P1 })], []);
-  assert.equal(real.ok, true);
+function tokenFor(h: Harness, records: readonly OrderRecord[], updates: readonly OrderStateAfter[] = []): StagedOrders {
+  const real = h.store.stage(records, updates);
+  assert.equal(real.ok, true, "the harness must be able to stage these records for real");
   if (!real.ok) throw new Error("could not mint a batch token");
-  return { ok: true, staged: real.staged, recordsAfter: Object.freeze([...records]) };
+  return real.staged;
+}
+/** A real token plus the insert op its throwaway record requires. */
+function spareToken(h: Harness): { token: StagedOrders; op: BookOperation; id: number } {
+  const id = throwawayId++;
+  return {
+    token: tokenFor(h, [record(id, { price: P1 })]),
+    op: { kind: "insert", orderId: id, side: "buy", price: P1, openQty: 10n * LOT },
+    id,
+  };
 }
 
 function rejectsBook(h: Harness, creations: OrderRecord[], updates: OrderStateAfter[],
@@ -142,7 +156,7 @@ function rejectsBook(h: Harness, creations: OrderRecord[], updates: OrderStateAf
   const s = h.store.stage(creations, updates);
   assert.equal(s.ok, true, s.ok ? "" : `store rejected first: ${s.code}`);
   if (!s.ok) return;
-  const b = h.book.stage(ops, s);
+  const b = h.book.stage(ops, s.staged);
   assert.equal(b.ok, false, `${label}: expected book rejection`);
   if (!b.ok) assert.equal(b.code, code, `${label}: expected ${code}, got ${b.code} - ${b.message}`);
   assert.equal(h.book.fingerprint(), before, `${label}: staging mutated the book`);
@@ -334,7 +348,7 @@ describe("validation against projected records", () => {
     assert.equal(s.ok, true);
     if (!s.ok) return;
     assert.equal(h.store.has(1), false, "the order is not in the store yet");
-    const b = h.book.stage([{ kind: "insert", orderId: 1, side: "buy", price: P1, openQty: 10n * LOT }], s);
+    const b = h.book.stage([{ kind: "insert", orderId: 1, side: "buy", price: P1, openQty: 10n * LOT }], s.staged);
     assert.equal(b.ok, true, "the book validates against the projected record");
     h.store.commit(s.staged);
     h.book.commit(b.ok ? b.staged : new StagedBook());
@@ -376,9 +390,16 @@ describe("validation against projected records", () => {
     place(h, 1, "buy", P1, 10n * LOT);
     rejectsBook(h, [], [{ orderId: 1, executedQty: 10n * LOT, openQty: 0n, cancelledQty: 0n, status: "FILLED" }],
       [{ kind: "reduce", orderId: 1, openQtyAfter: 0n }], "TERMINAL_ORDER", "reduce a filled order");
-    // And a reduce to zero on a still-live record is caught on the quantity.
+    // A reduce to zero via a real OrderStore update. Note which rule fires:
+    // any projected record with openQty 0 is terminal, so TERMINAL_ORDER is
+    // reached before the quantity rule. The quantity rule for a reduce-to-zero
+    // on a still-LIVE record is therefore unreachable from outside - a live
+    // record by definition has openQty > 0. See test 25.
     place(h, 2, "buy", P1, 10n * LOT);
-    const b = h.book.stage([{ kind: "reduce", orderId: 2, openQtyAfter: 0n }], fakeBatch(h, [{ ...record(2, { price: P1 }), openQty: 0n, executedQty: 10n * LOT, status: "FILLED" }]));
+    const b = h.book.stage(
+      [{ kind: "reduce", orderId: 2, openQtyAfter: 0n }],
+      tokenFor(h, [], [{ orderId: 2, executedQty: 10n * LOT, openQty: 0n, cancelledQty: 0n, status: "FILLED" }]),
+    );
     assert.equal(b.ok, false);
     if (!b.ok) assert.equal(b.code, "TERMINAL_ORDER");
   });
@@ -418,31 +439,52 @@ describe("validation against projected records", () => {
     apply(h, [record(1, { executedQty: 10n * LOT, openQty: 0n, status: "FILLED" })], [], []);
 
     // No projected record at all.
-    const a = h.book.stage([{ kind: "remove", orderId: 1 }], fakeBatch(h, []));
+    const spare = spareToken(h);
+    const a = h.book.stage([spare.op, { kind: "remove", orderId: 1 }], spare.token);
     assert.equal(a.ok, false);
     if (!a.ok) assert.equal(a.code, "NO_PROJECTED_RECORD");
 
-    // A projected record exists, but the order was never in the book.
-    const b = h.book.stage([{ kind: "remove", orderId: 1 }], fakeBatch(h, [{ ...record(1, { price: P1 }), executedQty: 10n * LOT, openQty: 0n, status: "FILLED" }]));
+    // A projected record exists, but the order was never in the book: a fresh
+    // order created already FILLED, exactly as an immediately-filled incoming
+    // order is recorded.
+    const b = h.book.stage([{ kind: "remove", orderId: 2 }], tokenFor(h, [{ ...record(2, { price: P1 }), executedQty: 10n * LOT, openQty: 0n, status: "FILLED" }]));
     assert.equal(b.ok, false);
     if (!b.ok) assert.equal(b.code, "NOT_RESTING");
 
-    const c = h.book.stage([{ kind: "reduce", orderId: 999, openQtyAfter: LOT }], fakeBatch(h, [{ ...record(999, { price: P1 }), openQty: LOT, originalQty: LOT }]));
+    const c = h.book.stage([{ kind: "reduce", orderId: 999, openQtyAfter: LOT }], tokenFor(h, [{ ...record(999, { price: P1 }), openQty: LOT, originalQty: LOT }]));
     assert.equal(c.ok, false);
     if (!c.ok) assert.equal(c.code, "NOT_RESTING");
   });
 
-  test("25. a reduction that does not decrease is refused", () => {
+  test("25. QUANTITY_DID_NOT_DECREASE is now UNREACHABLE, and here is the proof", () => {
+    // Before review 10 the book took projected records as a second argument,
+    // so a test could hand it a record the store would never have produced.
+    // Now the records come from the token, and reaching this branch would
+    // require a committed batch whose projected record leaves openQty exactly
+    // as it is. Every route to that is closed:
     const h = harness();
     place(h, 1, "buy", P1, 10n * LOT);
-    const s = h.store.stage([], [{ orderId: 1, executedQty: 0n, openQty: 10n * LOT, cancelledQty: 0n, status: "OPEN" }]);
-    assert.equal(s.ok, false, "OrderStore rejects the no-op first");
-    // Reaching the book's own check needs a projected record the store would
-    // accept, so this asserts the book's rule directly.
-    const fake = fakeBatch(h, [{ ...record(1, { price: P1 }), openQty: 10n * LOT }]);
-    const b = h.book.stage([{ kind: "reduce", orderId: 1, openQtyAfter: 10n * LOT }], fake);
-    assert.equal(b.ok, false);
-    if (!b.ok) assert.equal(b.code, "QUANTITY_DID_NOT_DECREASE");
+
+    //   (a) an update that changes nothing - OrderStore refuses it.
+    const noop = h.store.stage([], [{ orderId: 1, executedQty: 0n, openQty: 10n * LOT, cancelledQty: 0n, status: "OPEN" }]);
+    assert.equal(noop.ok, false);
+    if (!noop.ok) assert.equal(noop.code, "NO_CHANGE");
+
+    //   (b) an update that keeps openQty while moving the other quantities -
+    //       it breaks original = executed + cancelled + open.
+    const identity = h.store.stage([], [{ orderId: 1, executedQty: 2n * LOT, openQty: 10n * LOT, cancelledQty: 0n, status: "PARTIALLY_FILLED" }]);
+    assert.equal(identity.ok, false);
+    if (!identity.ok) assert.equal(identity.code, "QUANTITY_IDENTITY_VIOLATED");
+
+    //   (c) re-creating the order to supply a fresh record - it already exists.
+    const dup = h.store.stage([record(1, { price: P1 })], []);
+    assert.equal(dup.ok, false);
+    if (!dup.ok) assert.equal(dup.code, "DUPLICATE_ORDER_ID");
+
+    // So the branch survives as defence in depth, not as reachable behaviour.
+    // That is a real consequence of binding records to the token: it removed a
+    // test seam along with the defect, and this test records the trade rather
+    // than quietly dropping the coverage.
   });
 
   test("26. duplicate operations for one order are refused", () => {
@@ -464,7 +506,7 @@ describe("validation against projected records", () => {
     const b = h.book.stage([
       { kind: "insert", orderId: 3, side: "buy", price: P1, openQty: 10n * LOT },
       { kind: "remove", orderId: 99 },
-    ], s);
+    ], s.staged);
     assert.equal(b.ok, false);
     assert.equal(h.book.fingerprint(), before, "the valid insert must not apply either");
   });
@@ -476,7 +518,7 @@ describe("tokens", () => {
     const s = h.store.stage([record(1, { price: P1 })], []);
     assert.equal(s.ok, true);
     if (!s.ok) return;
-    const b = h.book.stage([{ kind: "insert", orderId: 1, side: "buy", price: P1, openQty: 10n * LOT }], s);
+    const b = h.book.stage([{ kind: "insert", orderId: 1, side: "buy", price: P1, openQty: 10n * LOT }], s.staged);
     assert.equal(b.ok, true);
     if (!b.ok) return;
     h.store.commit(s.staged);            // the book's token must NOT be invalidated by this
@@ -492,8 +534,8 @@ describe("tokens", () => {
     const s1 = h.store.stage([], [{ orderId: 1, executedQty: LOT, openQty: 9n * LOT, cancelledQty: 0n, status: "PARTIALLY_FILLED" }]);
     assert.equal(s1.ok, true);
     if (!s1.ok) return;
-    const b1 = h.book.stage([{ kind: "reduce", orderId: 1, openQtyAfter: 9n * LOT }], s1);
-    const b2 = h.book.stage([{ kind: "reduce", orderId: 1, openQtyAfter: 9n * LOT }], s1);
+    const b1 = h.book.stage([{ kind: "reduce", orderId: 1, openQtyAfter: 9n * LOT }], s1.staged);
+    const b2 = h.book.stage([{ kind: "reduce", orderId: 1, openQtyAfter: 9n * LOT }], s1.staged);
     assert.equal(b1.ok && b2.ok, true);
     if (!b1.ok || !b2.ok) return;
 
@@ -515,7 +557,7 @@ describe("tokens", () => {
     const s = h.store.stage([record(2, { price: P1 })], []);
     assert.equal(s.ok, true);
     if (!s.ok) return;
-    const b = h.book.stage([{ kind: "insert", orderId: 2, side: "buy", price: P1, openQty: 10n * LOT }], s);
+    const b = h.book.stage([{ kind: "insert", orderId: 2, side: "buy", price: P1, openQty: 10n * LOT }], s.staged);
     assert.equal(b.ok, false);
     if (!b.ok) assert.equal(b.code, "REVISION_EXHAUSTED");
   });
@@ -599,9 +641,9 @@ describe("randomized differential testing against the reference model", () => {
         const before = h.book.fingerprint();
         const id = nextId;
         const variants: Array<() => ReturnType<OrderBook["stage"]>> = [
-          () => h.book.stage([{ kind: "remove", orderId: 999_999 }], fakeBatch(h, [])),
-          () => h.book.stage([{ kind: "insert", orderId: id, side: "buy", price: P1, openQty: LOT }], fakeBatch(h, [])),
-          () => h.book.stage([{ kind: "reduce", orderId: 999_999, openQtyAfter: LOT }], fakeBatch(h, [])),
+          () => { const sp = spareToken(h); return h.book.stage([sp.op, { kind: "remove", orderId: 999_999 }], sp.token); },
+          () => { const sp = spareToken(h); return h.book.stage([sp.op, { kind: "insert", orderId: id, side: "buy", price: P1, openQty: LOT }], sp.token); },
+          () => { const sp = spareToken(h); return h.book.stage([sp.op, { kind: "reduce", orderId: 999_999, openQtyAfter: LOT }], sp.token); },
         ];
         const pick = variants[next() % variants.length];
         const r = pick === undefined ? null : pick();
@@ -655,8 +697,8 @@ describe("REGRESSION: the book cannot commit out of step with OrderStore", () =>
     const s = h.store.stage([record(id, { price: P1 })], []);
     assert.equal(s.ok, true);
     const b = s.ok
-      ? h.book.stage([{ kind: "insert", orderId: id, side: "buy", price: P1, openQty: 10n * LOT }], s)
-      : h.book.stage([], fakeBatch(h, []));
+      ? h.book.stage([{ kind: "insert", orderId: id, side: "buy", price: P1, openQty: 10n * LOT }], s.staged)
+      : h.book.stage([], tokenFor(h, [record(999_000, { price: P1 })]));
     return { s, b };
   }
 
@@ -703,7 +745,7 @@ describe("REGRESSION: the book cannot commit out of step with OrderStore", () =>
     const foreign = foreignStore.stage([record(1, { price: P1 })], []);
     assert.equal(foreign.ok, true);
     if (!foreign.ok) return;
-    const b = h.book.stage([{ kind: "insert", orderId: 1, side: "buy", price: P1, openQty: 10n * LOT }], foreign);
+    const b = h.book.stage([{ kind: "insert", orderId: 1, side: "buy", price: P1, openQty: 10n * LOT }], foreign.staged);
     assert.equal(b.ok, false, "the book indexes one store and must reject another's batch");
     if (!b.ok) assert.equal(b.code, "FOREIGN_STORE_BATCH");
     assert.equal(h.book.size, 0);
@@ -716,7 +758,7 @@ describe("REGRESSION: the book cannot commit out of step with OrderStore", () =>
     assert.equal(foreign.ok, true);
     if (!foreign.ok) return;
     foreignStore.commit(foreign.staged);
-    const b = h.book.stage([{ kind: "insert", orderId: 1, side: "buy", price: P1, openQty: 10n * LOT }], foreign);
+    const b = h.book.stage([{ kind: "insert", orderId: 1, side: "buy", price: P1, openQty: 10n * LOT }], foreign.staged);
     assert.equal(b.ok, false, "a committed foreign batch is still foreign");
     if (!b.ok) assert.equal(b.code, "FOREIGN_STORE_BATCH");
     assert.equal(h.book.size, 0);
@@ -741,7 +783,7 @@ describe("REGRESSION: the book cannot commit out of step with OrderStore", () =>
     assert.equal(s.ok, true);
     if (!s.ok) return;
     h.store.commit(s.staged);
-    const b = h.book.stage([{ kind: "insert", orderId: 1, side: "buy", price: P1, openQty: 10n * LOT }], s);
+    const b = h.book.stage([{ kind: "insert", orderId: 1, side: "buy", price: P1, openQty: 10n * LOT }], s.staged);
     assert.equal(b.ok, false);
     if (!b.ok) assert.equal(b.code, "STORE_BATCH_ALREADY_COMMITTED");
   });
