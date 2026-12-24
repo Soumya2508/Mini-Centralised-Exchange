@@ -1458,3 +1458,151 @@ conservation never checked whether locked amounts corresponded to anything.
 A representative run: 2,954 transactions committed, 2,166 fills, 651
 multi-maker sweeps, 365 self-trades, 544 over-reservation refunds. The test
 asserts minimum counts for each, so it cannot pass by bouncing off rejections.
+
+---
+
+## Revision 7 — the Engine, and independent verification (review 10, parts 2-3)
+
+### Public interface
+
+```ts
+class ExchangeEngine {
+  constructor(marketInput: unknown, initialCounters?: Counters)
+
+  execute(raw: unknown): ExecutionOutcome        // trading
+  executeAdmin(raw: unknown): ExecutionOutcome   // credit only
+
+  // ordinary reads - all refused when poisoned
+  get market(): Market
+  get counters(): Counters
+  balanceOf(userId, asset): BalanceView
+  supplyOf(asset): bigint
+  orderOf(orderId): OrderRecord | undefined
+  bestBid() / bestAsk(): bigint | null
+  bookSnapshot(side): readonly LevelView[]
+  knownAccounts(): readonly UserId[]
+  allOrders(): readonly OrderRecord[]
+
+  // diagnostics - available when poisoned, which is their purpose
+  get poisoned(): boolean
+  diagnosticSnapshot(): DiagnosticSnapshot
+  checkInvariants(): readonly string[]
+}
+```
+
+`ExecutionOutcome` is one of four shapes: accepted (carrying the resolved
+transaction), `rejected`, `internal`, `poisoned`. No component instance and no
+staging token is reachable through any of it.
+
+### Execution and failure flow
+
+```
+validate -> plan -> prepare  │  commit accounts -> store -> book -> counters
+            (pure)  (stages) │
+   reversible by discarding  │  not reversible at all
+```
+
+| what happened | authoritative state | identifiers | engine |
+|---|---|---|---|
+| business rejection | untouched | none consumed | usable |
+| fault before application | untouched | none consumed | usable, fault reported |
+| anything thrown after the first commit | partially applied | sequence not advanced | **poisoned** |
+
+Poisoned refuses `execute`, `executeAdmin` and every ordinary read, because
+those reads implicitly promise invariants the state no longer satisfies. Only
+`diagnosticSnapshot()` and `checkInvariants()` survive, and the snapshot
+carries `potentiallyInconsistent: true` unconditionally - a snapshot is a
+warning by nature. **No rollback is claimed.**
+
+`PoisonRecord` records `completed: ApplyStep[]` and `failedAt`, not a single
+phase. A phase field could not answer the question forensics asks: recording
+"accounts" left it ambiguous between the accounts commit failing and it
+succeeding while the next step failed.
+
+### Counter ownership
+
+The Engine owns all three counters; the Planner is stateless and receives
+them. Allocation:
+
+| command | transaction seq | order id | trade id |
+|---|---|---|---|
+| credit | 1 | 0 | 0 |
+| cancel | 1 | 0 | 0 |
+| place, no fill | 1 | 1 | 0 |
+| place, n fills | 1 | 1 | n |
+
+Counters advance only after every component has committed, so a rejected
+command consumes nothing and the next accepted placement takes the id the
+rejection did not. Exhaustion is a **rejection**, not a fault, and the three
+counters fail independently: an exhausted sequence stops everything including
+credits, an exhausted order id stops only placements, an exhausted trade id
+stops only a placement that would fill.
+
+The constructor's optional `initialCounters` is initial state, not a mutation
+hook - it cannot change a running engine. A resumed engine will need exactly
+it, and meanwhile it makes exhaustion testable without issuing 2^53 commands.
+
+### The ten integrated invariants
+
+1-3 delegate to Accounts, OrderStore and OrderBook (the last with
+`crossComponent: true`). Then:
+
+4. each account's **locked base** equals the summed open quantity of its
+   active sells;
+5. each account's **locked quote** equals the summed exact reservations of its
+   active buys;
+6. the committed book is not crossed;
+7. counters are positive safe integers, never below a high-water mark, and no
+   stored order id reaches `nextOrderId`;
+8. every active order belongs to an existing account;
+9. lifecycle representation - open means resting, terminal means not, and the
+   quantity identity closes;
+10. credited supply equals everything held.
+
+4 and 5 are the ones conservation could never give. Conservation says no asset
+was created; it says nothing about whether locked amounts correspond to any
+outstanding obligation. These rebuild the obligation from the orders
+themselves. The check is full-state and deliberately off the transaction path.
+
+### Fault injection
+
+`src/engine/faults.ts` is the entire capability: it can make a commit throw at
+one named step and can do nothing else. No balance, order or counter is
+reachable through it, and no production path imports it.
+
+### Independent verification
+
+`test/reference/ReferenceExchange.ts` is a second implementation written to be
+obviously correct rather than efficient, sharing no code with the first: a flat
+array of orders re-sorted on demand instead of sorted price arrays with linked
+FIFO queues and cached totals; a plain balance map mutated in place with no
+staging, tokens, two-phase commit or overlay; its own validation and lifecycle
+handling.
+
+**One thing is not independent, and the file says so.** The settlement formula
+is `(p * q) / 10^baseDecimals` and there is no second correct way to write it.
+The reference derives it from the market parameters without importing anything,
+so a typo would diverge - but an error in the formula itself would be shared.
+That risk is covered by the hand-calculated settlement tests, not by this.
+
+The differential harness compares, after **every** command: acceptance or
+rejection and the code, trades and execution order with every identifier, the
+accepted order id, executed and resting quantities, the refund, created
+accounts, every account's available and locked balance in both assets,
+credited supply, every order's lifecycle state, best bid and ask, the full book
+level by level with order ids in time order, and all three counters.
+
+Six permanent deterministic scenarios plus five workload shapes across five
+seeds: 10,170 commands, 6,599 accepted, 4,451 fills, 1,252 multi-maker sweeps,
+279 cancellations, 1,160 self-trades, 787 refunds, 3,571 rejections over seven
+codes. Minimum counts are asserted so the suite cannot pass by bouncing off
+rejections.
+
+**The harness was verified to fail.** Four injected defects were each caught:
+execution at the taker's price (30 of 32 tests failed), reversed time priority
+within a price level (26), no over-reservation refund (29), cancellation
+releasing half the reservation (27). The time-priority case is the one that
+matters most: it is invisible to every conservation and reservation invariant,
+because the right total moves to the wrong account. That is precisely the class
+of defect a production-checks-production oracle cannot see, and the reason this
+reference exists.
