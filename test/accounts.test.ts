@@ -580,8 +580,11 @@ describe("seeded randomized workload", () => {
       const makeInvalid = next() % 10 === 0;       // ~10% deliberately invalid
       let r: ReturnType<Accounts["stageTrade"]>;
 
+      let expectInvalid = false;
+      let changesState = false;
       if (makeInvalid) {
         invalidAttempts++;
+        expectInvalid = true;
         switch (next() % 5) {
           case 0:  // destroy value
             r = a.stageTrade([{ userId: u1, asset, availableAfter: a.balanceOf(u1, asset).available + 1n, lockedAfter: a.balanceOf(u1, asset).locked }]);
@@ -605,18 +608,20 @@ describe("seeded randomized workload", () => {
         const op = next() % 4;
         const b1 = a.balanceOf(u1, asset);
         if (op === 0) {
+          // A positive credit always changes state, so it counts as meaningful.
           r = a.stageCredit({ userId: u1, asset, amount: BigInt(next() % 1_000) + 1n });
+          changesState = true;
         } else if (op === 1) {
           const amt = b1.available === 0n ? 0n : BigInt(next() % 1_000) % b1.available;
           r = a.stageTrade([{ userId: u1, asset, availableAfter: b1.available - amt, lockedAfter: b1.locked + amt }]);
-          if (amt === 0n) noop++; else meaningful++;
+          changesState = amt !== 0n;
         } else if (op === 2) {
           const amt = b1.locked === 0n ? 0n : BigInt(next() % 1_000) % b1.locked;
           r = a.stageTrade([{ userId: u1, asset, availableAfter: b1.available + amt, lockedAfter: b1.locked - amt }]);
-          if (amt === 0n) noop++; else meaningful++;
+          changesState = amt !== 0n;
         } else if (u1 === u2) {
           r = a.stageTrade([{ userId: u1, asset, availableAfter: b1.available, lockedAfter: b1.locked }]);
-          noop++;
+          changesState = false;
         } else {
           const b2 = a.balanceOf(u2, asset);
           const amt = b1.available === 0n ? 0n : BigInt(next() % 1_000) % b1.available;
@@ -624,13 +629,23 @@ describe("seeded randomized workload", () => {
             { userId: u1, asset, availableAfter: b1.available - amt, lockedAfter: b1.locked },
             { userId: u2, asset, availableAfter: b2.available + amt, lockedAfter: b2.locked },
           ]);
-          if (amt === 0n) noop++; else meaningful++;
+          changesState = amt !== 0n;
         }
+      }
+
+      // Every deliberately invalid operation must be rejected individually -
+      // not merely absorbed into an aggregate rejection count.
+      if (expectInvalid) {
+        assert.equal(r.ok, false, `iteration ${i}: a deliberately invalid operation was accepted`);
       }
 
       if (r.ok) {
         a.commit(r.staged);
         committed++;
+        // Counted only AFTER commitment, so a successful no-op is never
+        // mistaken for a real financial transition.
+        if (changesState) meaningful++; else noop++;
+        assert.notEqual(a.fingerprint(), before, `iteration ${i}: a commit changed nothing`);
         const failures = a.checkInvariants();
         assert.deepEqual(failures, [], `iteration ${i}: ${failures.join("; ")}`);
       } else {

@@ -72,7 +72,19 @@ export interface OrderRecord {
   readonly status: OrderStatus;
 }
 
-/** The mutable subset, as absolute post-transaction values. */
+/**
+ * The mutable subset of an order, as absolute post-transaction values.
+ *
+ * TRUSTED INTERNAL REPRESENTATION. This is produced by the future Planner
+ * from already-validated commands, not parsed from anything untrusted, so it
+ * is not subject to the runtime input contract that governs `domain/validate`.
+ * OrderStore still checks every rule it depends on, because a Planner bug is
+ * exactly what these checks exist to catch.
+ *
+ * Note what is ABSENT: orderId aside, no identity field appears here. An
+ * update therefore cannot change userId, side, price or originalQty - not
+ * because that is rejected, but because there is no way to express it.
+ */
 export interface OrderStateAfter {
   readonly orderId: OrderId;
   readonly executedQty: bigint;
@@ -309,6 +321,17 @@ export class OrderStore {
           `order ${c.orderId}: ${c.executedQty} + ${c.openQty} + ${c.cancelledQty} != ${c.originalQty}`,
         );
       }
+      // Every LIFECYCLE quantity must also respect market granularity, not
+      // just originalQty. Checking the total alone let an order be split into
+      // sub-lot pieces - executed 1, open 99_999 of an original 100_000 -
+      // which satisfies the identity and the status rules while violating the
+      // lot size the market is configured with.
+      for (const [field, v] of [["executedQty", c.executedQty], ["openQty", c.openQty],
+                                ["cancelledQty", c.cancelledQty]] as const) {
+        if (v % this.#market.lotSize !== 0n) {
+          return reject("LOT_MISALIGNED", `order ${c.orderId}: ${field} ${v} is not a multiple of lotSize ${this.#market.lotSize}`);
+        }
+      }
       // An accepted order arrives OPEN, PARTIALLY_FILLED or FILLED. It cannot
       // be born cancelled: cancellation is an action on an existing order.
       if (c.status === "CANCELLED") {
@@ -353,6 +376,12 @@ export class OrderStore {
           "QUANTITY_IDENTITY_VIOLATED",
           `order ${u.orderId}: ${u.executedQty} + ${u.openQty} + ${u.cancelledQty} != ${before.originalQty}`,
         );
+      }
+      for (const [field, v] of [["executedQty", u.executedQty], ["openQty", u.openQty],
+                                ["cancelledQty", u.cancelledQty]] as const) {
+        if (v % this.#market.lotSize !== 0n) {
+          return reject("LOT_MISALIGNED", `order ${u.orderId}: ${field} ${v} is not a multiple of lotSize ${this.#market.lotSize}`);
+        }
       }
 
       const dExec = u.executedQty - before.executedQty;
@@ -460,19 +489,39 @@ export class OrderStore {
   /** Full-state check, for tests and diagnostics only. O(orders). */
   public checkInvariants(): readonly string[] {
     const failures: string[] = [];
-    for (const r of this.#orders.values()) {
+    for (const [storedKey, r] of this.#orders) {
+      const at = `order ${r.orderId}`;
+
+      // identity
+      if (storedKey !== r.orderId) failures.push(`map key ${storedKey} does not match ${at}`);
+      if (!isValidId(r.orderId)) failures.push(`${at}: invalid order id`);
+      if (!isValidId(r.userId)) failures.push(`${at}: invalid user id ${String(r.userId)}`);
+      if (r.side !== "buy" && r.side !== "sell") failures.push(`${at}: invalid side ${String(r.side)}`);
+
+      // price
+      if (typeof r.price !== "bigint") failures.push(`${at}: price is not a bigint`);
+      else {
+        if (r.price <= 0n) failures.push(`${at}: price ${r.price} is not positive`);
+        if (r.price > MAX_PRICE) failures.push(`${at}: price ${r.price} above bound`);
+        if (r.price % this.#market.tickSize !== 0n) failures.push(`O7 ${at}: price misaligned`);
+      }
+
+      // quantities
+      if (r.originalQty <= 0n) failures.push(`${at}: originalQty not positive`);
+      if (r.originalQty > MAX_QUANTITY) failures.push(`${at}: originalQty above bound`);
+      if (r.executedQty < 0n || r.openQty < 0n || r.cancelledQty < 0n) failures.push(`O2 ${at}: negative quantity`);
+      if (r.executedQty > r.originalQty) failures.push(`O2 ${at}: executed exceeds original`);
       if (r.executedQty + r.openQty + r.cancelledQty !== r.originalQty) {
-        failures.push(`O1 quantity identity broken for order ${r.orderId}`);
+        failures.push(`O1 ${at}: quantity identity broken`);
       }
-      if (r.originalQty <= 0n) failures.push(`originalQty not positive for order ${r.orderId}`);
-      if (r.executedQty < 0n || r.openQty < 0n || r.cancelledQty < 0n) {
-        failures.push(`O2 negative quantity on order ${r.orderId}`);
+      for (const [field, v] of [["originalQty", r.originalQty], ["executedQty", r.executedQty],
+                                ["openQty", r.openQty], ["cancelledQty", r.cancelledQty]] as const) {
+        if (v % this.#market.lotSize !== 0n) failures.push(`O7 ${at}: ${field} ${v} misaligned to lotSize`);
       }
-      if (r.executedQty > r.originalQty) failures.push(`O2 executed exceeds original on order ${r.orderId}`);
-      if (!statusMatchesQuantities(r)) failures.push(`O4 status ${r.status} inconsistent on order ${r.orderId}`);
-      if (r.price % this.#market.tickSize !== 0n) failures.push(`O7 price misaligned on order ${r.orderId}`);
-      if (r.originalQty % this.#market.lotSize !== 0n) failures.push(`O7 quantity misaligned on order ${r.orderId}`);
-      if (!Object.isFrozen(r)) failures.push(`canonical record for order ${r.orderId} is not frozen`);
+
+      // status and ownership
+      if (!statusMatchesQuantities(r)) failures.push(`O4 ${at}: status ${String(r.status)} inconsistent`);
+      if (!Object.isFrozen(r)) failures.push(`${at}: canonical record is not frozen`);
     }
     return Object.freeze(failures);
   }

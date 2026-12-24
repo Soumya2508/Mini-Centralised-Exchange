@@ -135,6 +135,85 @@ describe("creation", () => {
   });
 });
 
+// ── REGRESSION: lot alignment of lifecycle quantities (review 08) ──
+
+describe("REGRESSION: every lifecycle quantity must be lot-aligned", () => {
+  test("L1. misaligned executed and open quantities at creation are refused", () => {
+    const s = fresh();
+    // The exact state from the review: identity and status both hold, but the
+    // pieces are sub-lot.
+    rejects(s, [openOrder(101, { executedQty: 1n, openQty: 99_999n, status: "PARTIALLY_FILLED" })], [],
+      "LOT_MISALIGNED", "executed 1 of 100000");
+    rejects(s, [openOrder(101, { executedQty: 10_000n, openQty: 90_000n - 1n, cancelledQty: 1n, status: "PARTIALLY_FILLED" })], [],
+      "LOT_MISALIGNED", "sub-lot cancelled");
+    assert.equal(s.size, 0);
+  });
+
+  test("L2. a misaligned partial-fill update is refused", () => {
+    const s = fresh();
+    create(s, openOrder(101));
+    rejects(s, [], [{ orderId: 101, executedQty: 1n, openQty: 99_999n, cancelledQty: 0n, status: "PARTIALLY_FILLED" }],
+      "LOT_MISALIGNED", "sub-lot fill");
+    assert.equal(s.view(101)?.executedQty, 0n);
+  });
+
+  test("L3. an aligned partial-fill update is accepted", () => {
+    const s = fresh();
+    create(s, openOrder(101));
+    update(s, { orderId: 101, executedQty: 10_000n, openQty: 90_000n, cancelledQty: 0n, status: "PARTIALLY_FILLED" });
+    assert.equal(s.view(101)?.executedQty, 10_000n);
+    assertSound(s);
+  });
+
+  test("L4. whole-remainder cancellation after an aligned partial fill stays aligned", () => {
+    const s = fresh();
+    create(s, openOrder(101));
+    update(s, { orderId: 101, executedQty: 30_000n, openQty: 70_000n, cancelledQty: 0n, status: "PARTIALLY_FILLED" });
+    update(s, { orderId: 101, executedQty: 30_000n, openQty: 0n, cancelledQty: 70_000n, status: "CANCELLED" });
+    const v = s.view(101);
+    assert.equal(v?.cancelledQty, 70_000n);
+    assert.equal((v?.cancelledQty ?? 1n) % MARKET.lotSize, 0n);
+    assertSound(s);
+  });
+
+  test("L5. one misaligned update rejects the whole batch", () => {
+    const s = fresh();
+    create(s, openOrder(101), openOrder(102, { userId: 2, side: "sell" }));
+    const before = s.fingerprint();
+    const r = s.stage([], [
+      { orderId: 101, executedQty: 30_000n, openQty: 70_000n, cancelledQty: 0n, status: "PARTIALLY_FILLED" },
+      { orderId: 102, executedQty: 1n,      openQty: 99_999n, cancelledQty: 0n, status: "PARTIALLY_FILLED" },
+    ]);
+    assert.equal(r.ok, false);
+    if (!r.ok) assert.equal(r.code, "LOT_MISALIGNED");
+    assert.equal(s.fingerprint(), before, "the valid update must not apply");
+    assert.equal(s.view(101)?.executedQty, 0n);
+  });
+
+  test("L6. checkInvariants covers all four quantity fields, per the market's lotSize", () => {
+    // A finer market accepts quantities the reference market would reject,
+    // which shows the check reads lotSize from the market rather than
+    // assuming one. The corrupted-state branch itself is unreachable from
+    // outside the class - #orders is private and stage() now refuses every
+    // misaligned value - so it is asserted by L1 and L2 rather than here.
+    const fine = new OrderStore(createMarket({
+      base: "BTC", quote: "USDT", baseDecimals: 8, quoteDecimals: 6,
+      // lotSize 1 needs tickSize 10^8 for (tick * lot) % 10^baseDecimals === 0.
+      tickSize: 100_000_000n, lotSize: 1n,
+    }));
+    const r = fine.stage([{ orderId: 1, userId: 1, side: "buy", price: 50_000_000_000n,
+      originalQty: 100_000n, executedQty: 1n, openQty: 99_999n, cancelledQty: 0n,
+      status: "PARTIALLY_FILLED" }], []);
+    assert.equal(r.ok, true, "lot size 1 makes these quantities legal");
+    if (r.ok) fine.commit(r.staged);
+    assert.deepEqual(fine.checkInvariants(), [], "and the invariant check agrees");
+
+    // The same quantities in the reference market are refused outright.
+    rejects(fresh(), [openOrder(1, { executedQty: 1n, openQty: 99_999n, status: "PARTIALLY_FILLED" })], [],
+      "LOT_MISALIGNED", "same quantities, coarser market");
+  });
+});
+
 // ── lifecycle ──────────────────────────────────────────────────
 
 describe("lifecycle", () => {
