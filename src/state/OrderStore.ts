@@ -1,0 +1,479 @@
+/**
+ * Canonical order records.
+ *
+ * OrderStore owns exactly one authoritative record for every order the
+ * exchange has ever accepted, in every state including terminal ones. It does
+ * not match, does not settle money, and does not index by price.
+ *
+ * ── Why this is separate from the order book ───────────────────
+ *
+ * An order record and an order-book entry are not the same thing. The store
+ * holds all four states; the book holds only the ones that can still execute.
+ *
+ *     OrderStore    #101 OPEN   #102 FILLED   #103 PARTIAL   #104 CANCELLED
+ *     OrderBook     #101        .             #103           .
+ *
+ * A filled or cancelled order still has history worth keeping, but it can
+ * never participate in a match again.
+ *
+ * ── The ownership boundary with the future OrderBook ───────────
+ *
+ * There is ONE mutable record per order, and it lives here. The book will not
+ * hold order objects - it will hold order IDs, plus a cache of the order's
+ * IMMUTABLE identity fields (side and price), which cannot drift because
+ * nothing can ever change them.
+ *
+ * The only mutable field the matching loop needs is `openQty`, and
+ * `openQtyOf()` returns it as a primitive `bigint`. A primitive cannot alias,
+ * so the book can read it on every visit without any shared mutable object
+ * existing between the two modules. That is how two independently mutable
+ * representations are avoided: there is only ever one.
+ *
+ * ── Two phases ─────────────────────────────────────────────────
+ *
+ * Same shape as Accounts: `stage` validates a whole batch and mutates
+ * nothing; `commit` applies a single-use, instance-bound token. One invalid
+ * entry rejects the entire batch, so a transaction touching several orders
+ * can never leave the store half-updated.
+ *
+ * See docs/STAGE_A_LLD.md sections A.4, A.5 and F.
+ */
+
+import { MAX_PRICE, MAX_QUANTITY } from "../domain/units.js";
+import type { Market, Side } from "../domain/units.js";
+import type { UserId } from "./Accounts.js";
+
+export type OrderId = number;
+
+export type OrderStatus = "OPEN" | "PARTIALLY_FILLED" | "FILLED" | "CANCELLED";
+
+/** FILLED and CANCELLED are terminal: no further update is legal. */
+const TERMINAL: ReadonlySet<OrderStatus> = new Set<OrderStatus>(["FILLED", "CANCELLED"]);
+
+/**
+ * A complete order record.
+ *
+ * Identity fields - orderId, userId, side, price, originalQty - are fixed for
+ * the order's lifetime. Lifecycle fields - executedQty, openQty, cancelledQty,
+ * status - change, always subject to
+ *
+ *     originalQty === executedQty + openQty + cancelledQty
+ */
+export interface OrderRecord {
+  /** Also the arrival priority: one counter serves both. */
+  readonly orderId: OrderId;
+  readonly userId: UserId;
+  readonly side: Side;
+  readonly price: bigint;
+  readonly originalQty: bigint;
+  readonly executedQty: bigint;
+  readonly openQty: bigint;
+  readonly cancelledQty: bigint;
+  readonly status: OrderStatus;
+}
+
+/** The mutable subset, as absolute post-transaction values. */
+export interface OrderStateAfter {
+  readonly orderId: OrderId;
+  readonly executedQty: bigint;
+  readonly openQty: bigint;
+  readonly cancelledQty: bigint;
+  readonly status: OrderStatus;
+}
+
+export type OrderStoreRejectionCode =
+  | "INVALID_ORDER_ID"
+  | "INVALID_USER_ID"
+  | "INVALID_SIDE"
+  | "NOT_A_BIGINT"
+  | "PRICE_NOT_POSITIVE"
+  | "PRICE_ABOVE_BOUND"
+  | "TICK_MISALIGNED"
+  | "QUANTITY_NOT_POSITIVE"
+  | "QUANTITY_ABOVE_BOUND"
+  | "LOT_MISALIGNED"
+  | "NEGATIVE_QUANTITY"
+  | "QUANTITY_IDENTITY_VIOLATED"
+  | "INVALID_STATUS"
+  | "STATUS_INCONSISTENT"
+  | "DUPLICATE_ORDER_ID"
+  | "DUPLICATE_UPDATE"
+  | "UNKNOWN_ORDER"
+  | "ORDER_IS_TERMINAL"
+  | "EXECUTED_DECREASED"
+  | "CANCELLED_DECREASED"
+  | "OPEN_INCREASED"
+  | "FILL_AND_CANCEL_COMBINED"
+  | "PARTIAL_CANCELLATION"
+  | "NO_CHANGE"
+  | "EMPTY_TRANSACTION"
+  | "REVISION_EXHAUSTED";
+
+export interface StoreRejected {
+  readonly ok: false;
+  readonly code: OrderStoreRejectionCode;
+  readonly message: string;
+}
+
+export interface StoreAccepted {
+  readonly ok: true;
+  readonly staged: StagedOrders;
+  /** Absolute post-transaction records, for the future TransactionPlan. */
+  readonly recordsAfter: readonly OrderRecord[];
+}
+
+export type StoreStageResult = StoreAccepted | StoreRejected;
+
+export class StaleStagedOrdersError extends Error {
+  constructor(message: string) { super(message); this.name = "StaleStagedOrdersError"; }
+}
+
+export class OrderStoreError extends Error {
+  constructor(message: string) { super(message); this.name = "OrderStoreError"; }
+}
+
+// ---------------------------------------------------------------------------
+// Staging token - same mechanism as Accounts
+// ---------------------------------------------------------------------------
+
+/** Opaque, single-use, instance-bound. Runtime only; never part of a plan. */
+export class StagedOrders {
+  public constructor() { Object.freeze(this); }
+}
+
+interface StagedInternals {
+  readonly owner: OrderStore;
+  readonly revision: number;
+  readonly records: readonly OrderRecord[];
+  consumed: boolean;
+}
+
+const stagedInternals = new WeakMap<StagedOrders, StagedInternals>();
+
+// ---------------------------------------------------------------------------
+
+function isValidId(v: unknown): v is number {
+  return typeof v === "number" && Number.isInteger(v) && v >= 1 && v <= Number.MAX_SAFE_INTEGER;
+}
+
+/**
+ * Status must agree with the quantities, exactly.
+ *
+ * OPEN              open > 0, executed == 0, cancelled == 0
+ * PARTIALLY_FILLED  executed > 0, open > 0, cancelled == 0
+ * FILLED            executed == original, open == 0, cancelled == 0
+ * CANCELLED         cancelled > 0, open == 0, executed retained as-is
+ */
+function statusMatchesQuantities(r: {
+  originalQty: bigint; executedQty: bigint; openQty: bigint; cancelledQty: bigint; status: OrderStatus;
+}): boolean {
+  switch (r.status) {
+    case "OPEN":
+      return r.openQty > 0n && r.executedQty === 0n && r.cancelledQty === 0n;
+    case "PARTIALLY_FILLED":
+      return r.executedQty > 0n && r.openQty > 0n && r.cancelledQty === 0n;
+    case "FILLED":
+      return r.executedQty === r.originalQty && r.openQty === 0n && r.cancelledQty === 0n;
+    case "CANCELLED":
+      return r.cancelledQty > 0n && r.openQty === 0n;
+    default:
+      return false;
+  }
+}
+
+export interface OrderStoreLimits {
+  readonly maxRevision: number;
+}
+
+export const DEFAULT_ORDER_STORE_LIMITS: OrderStoreLimits = Object.freeze({
+  maxRevision: Number.MAX_SAFE_INTEGER,
+});
+
+export class OrderStore {
+  readonly #market: Market;
+  readonly #limits: OrderStoreLimits;
+  /** The single canonical record per order. Never handed out by reference. */
+  readonly #orders = new Map<OrderId, OrderRecord>();
+  #revision = 0;
+
+  public constructor(market: Market, limits: OrderStoreLimits = DEFAULT_ORDER_STORE_LIMITS) {
+    this.#market = market;
+    if (typeof limits !== "object" || limits === null) {
+      throw new OrderStoreError("limits must be an object");
+    }
+    const mr = (limits as unknown as Record<string, unknown>)["maxRevision"];
+    if (typeof mr !== "number" || !Number.isInteger(mr) || mr < 1 || mr > Number.MAX_SAFE_INTEGER) {
+      throw new OrderStoreError(`limits.maxRevision must be an integer in 1..2^53-1, got ${String(mr)}`);
+    }
+    this.#limits = Object.freeze({ maxRevision: mr });
+  }
+
+  // ── Lookup ───────────────────────────────────────────────────
+
+  public has(orderId: OrderId): boolean {
+    return this.#orders.has(orderId);
+  }
+
+  public get size(): number {
+    return this.#orders.size;
+  }
+
+  public get revision(): number {
+    return this.#revision;
+  }
+
+  /**
+   * A frozen copy of the canonical record, or undefined if unknown.
+   *
+   * A copy, so no caller can reach the authoritative object. The records in
+   * the Map are themselves frozen too, which makes the copy belt and braces -
+   * but the copy is what guarantees a future refactor cannot accidentally
+   * start handing out the live object.
+   */
+  public view(orderId: OrderId): OrderRecord | undefined {
+    const r = this.#orders.get(orderId);
+    return r === undefined ? undefined : Object.freeze({ ...r });
+  }
+
+  /**
+   * The order's remaining open quantity, as a primitive.
+   *
+   * This is the single mutable field the future OrderBook needs during
+   * matching. Returning a `bigint` rather than a record means the book can
+   * read it on every node visit with no allocation and no shared mutable
+   * object - the ownership boundary described at the top of this file.
+   *
+   * @throws OrderStoreError for an unknown order, which only a bug can ask for.
+   */
+  public openQtyOf(orderId: OrderId): bigint {
+    const r = this.#orders.get(orderId);
+    if (r === undefined) throw new OrderStoreError(`unknown order ${orderId}`);
+    return r.openQty;
+  }
+
+  // ── Staging ──────────────────────────────────────────────────
+
+  /**
+   * Validate a batch of creations and updates. Mutates nothing.
+   *
+   * Cost is proportional to the batch, not to the number of stored orders.
+   */
+  public stage(
+    creations: readonly OrderRecord[],
+    updates: readonly OrderStateAfter[],
+  ): StoreStageResult {
+    const reject = (code: OrderStoreRejectionCode, message: string): StoreRejected =>
+      ({ ok: false, code, message });
+
+    if (this.#revision >= this.#limits.maxRevision) {
+      return reject("REVISION_EXHAUSTED", `revision counter has reached its bound of ${this.#limits.maxRevision}`);
+    }
+    if (creations.length === 0 && updates.length === 0) {
+      return reject("EMPTY_TRANSACTION", "a batch must contain at least one creation or update");
+    }
+
+    const touched = new Set<OrderId>();
+    const resulting: OrderRecord[] = [];
+
+    // ── creations ──
+    for (const c of creations) {
+      if (!isValidId(c.orderId)) return reject("INVALID_ORDER_ID", `orderId must be an integer in 1..2^53-1, got ${String(c.orderId)}`);
+      if (touched.has(c.orderId)) return reject("DUPLICATE_ORDER_ID", `order ${c.orderId} appears twice in this batch`);
+      if (this.#orders.has(c.orderId)) return reject("DUPLICATE_ORDER_ID", `order ${c.orderId} already exists`);
+      touched.add(c.orderId);
+
+      if (!isValidId(c.userId)) return reject("INVALID_USER_ID", `userId must be an integer in 1..2^53-1, got ${String(c.userId)}`);
+      if (c.side !== "buy" && c.side !== "sell") return reject("INVALID_SIDE", `side must be "buy" or "sell", got ${String(c.side)}`);
+
+      for (const [field, v] of [["price", c.price], ["originalQty", c.originalQty], ["executedQty", c.executedQty],
+                                ["openQty", c.openQty], ["cancelledQty", c.cancelledQty]] as const) {
+        if (typeof v !== "bigint") return reject("NOT_A_BIGINT", `${field} must be a bigint, got ${typeof v}`);
+      }
+
+      if (c.price <= 0n) return reject("PRICE_NOT_POSITIVE", `price must be > 0, got ${c.price}`);
+      if (c.price > MAX_PRICE) return reject("PRICE_ABOVE_BOUND", `price must be <= ${MAX_PRICE}, got ${c.price}`);
+      if (c.price % this.#market.tickSize !== 0n) {
+        return reject("TICK_MISALIGNED", `price ${c.price} is not a multiple of tickSize ${this.#market.tickSize}`);
+      }
+      if (c.originalQty <= 0n) return reject("QUANTITY_NOT_POSITIVE", `originalQty must be > 0, got ${c.originalQty}`);
+      if (c.originalQty > MAX_QUANTITY) return reject("QUANTITY_ABOVE_BOUND", `originalQty must be <= ${MAX_QUANTITY}, got ${c.originalQty}`);
+      if (c.originalQty % this.#market.lotSize !== 0n) {
+        return reject("LOT_MISALIGNED", `originalQty ${c.originalQty} is not a multiple of lotSize ${this.#market.lotSize}`);
+      }
+      if (c.executedQty < 0n || c.openQty < 0n || c.cancelledQty < 0n) {
+        return reject("NEGATIVE_QUANTITY", `order ${c.orderId} has a negative quantity`);
+      }
+      if (c.executedQty + c.openQty + c.cancelledQty !== c.originalQty) {
+        return reject(
+          "QUANTITY_IDENTITY_VIOLATED",
+          `order ${c.orderId}: ${c.executedQty} + ${c.openQty} + ${c.cancelledQty} != ${c.originalQty}`,
+        );
+      }
+      // An accepted order arrives OPEN, PARTIALLY_FILLED or FILLED. It cannot
+      // be born cancelled: cancellation is an action on an existing order.
+      if (c.status === "CANCELLED") {
+        return reject("INVALID_STATUS", `order ${c.orderId} cannot be created in the CANCELLED state`);
+      }
+      if (!statusMatchesQuantities(c)) {
+        return reject("STATUS_INCONSISTENT", `order ${c.orderId}: status ${String(c.status)} does not match its quantities`);
+      }
+
+      resulting.push(Object.freeze({
+        orderId: c.orderId, userId: c.userId, side: c.side, price: c.price,
+        originalQty: c.originalQty, executedQty: c.executedQty,
+        openQty: c.openQty, cancelledQty: c.cancelledQty, status: c.status,
+      }));
+    }
+
+    // ── updates ──
+    for (const u of updates) {
+      if (!isValidId(u.orderId)) return reject("INVALID_ORDER_ID", `orderId must be an integer in 1..2^53-1, got ${String(u.orderId)}`);
+      if (touched.has(u.orderId)) return reject("DUPLICATE_UPDATE", `order ${u.orderId} appears twice in this batch`);
+      touched.add(u.orderId);
+
+      const before = this.#orders.get(u.orderId);
+      if (before === undefined) return reject("UNKNOWN_ORDER", `order ${u.orderId} does not exist`);
+      if (TERMINAL.has(before.status)) {
+        return reject("ORDER_IS_TERMINAL", `order ${u.orderId} is ${before.status} and cannot be modified`);
+      }
+
+      for (const [field, v] of [["executedQty", u.executedQty], ["openQty", u.openQty],
+                                ["cancelledQty", u.cancelledQty]] as const) {
+        if (typeof v !== "bigint") return reject("NOT_A_BIGINT", `${field} must be a bigint, got ${typeof v}`);
+      }
+      if (u.executedQty < 0n || u.openQty < 0n || u.cancelledQty < 0n) {
+        return reject("NEGATIVE_QUANTITY", `order ${u.orderId} has a negative quantity`);
+      }
+
+      // Identity is not in OrderStateAfter at all, so it cannot be changed
+      // through this path. The quantity identity still has to hold against
+      // the order's own, unchanged originalQty.
+      if (u.executedQty + u.openQty + u.cancelledQty !== before.originalQty) {
+        return reject(
+          "QUANTITY_IDENTITY_VIOLATED",
+          `order ${u.orderId}: ${u.executedQty} + ${u.openQty} + ${u.cancelledQty} != ${before.originalQty}`,
+        );
+      }
+
+      const dExec = u.executedQty - before.executedQty;
+      const dCanc = u.cancelledQty - before.cancelledQty;
+      const dOpen = u.openQty - before.openQty;
+
+      if (dExec < 0n) return reject("EXECUTED_DECREASED", `order ${u.orderId}: executed would fall from ${before.executedQty} to ${u.executedQty}`);
+      if (dCanc < 0n) return reject("CANCELLED_DECREASED", `order ${u.orderId}: cancelled would fall from ${before.cancelledQty} to ${u.cancelledQty}`);
+      // Amendment is unsupported, so an order can never gain open quantity.
+      if (dOpen > 0n) return reject("OPEN_INCREASED", `order ${u.orderId}: open would rise from ${before.openQty} to ${u.openQty}`);
+      if (dExec === 0n && dCanc === 0n) return reject("NO_CHANGE", `order ${u.orderId} would not change`);
+
+      // A fill and a cancellation are different commands and never share one
+      // update. Allowing both would make the transaction ambiguous about how
+      // much was traded versus withdrawn.
+      if (dExec > 0n && dCanc > 0n) {
+        return reject("FILL_AND_CANCEL_COMBINED", `order ${u.orderId} would be filled and cancelled in one update`);
+      }
+      // Cancellation withdraws the WHOLE remaining quantity; there is no
+      // partial cancel command.
+      if (dCanc > 0n && (dCanc !== before.openQty || u.openQty !== 0n)) {
+        return reject(
+          "PARTIAL_CANCELLATION",
+          `order ${u.orderId}: a cancellation must withdraw all ${before.openQty} remaining, not ${dCanc}`,
+        );
+      }
+      if (!statusMatchesQuantities({ ...u, originalQty: before.originalQty })) {
+        return reject("STATUS_INCONSISTENT", `order ${u.orderId}: status ${String(u.status)} does not match its quantities`);
+      }
+
+      resulting.push(Object.freeze({
+        orderId: before.orderId, userId: before.userId, side: before.side,
+        price: before.price, originalQty: before.originalQty,
+        executedQty: u.executedQty, openQty: u.openQty,
+        cancelledQty: u.cancelledQty, status: u.status,
+      }));
+    }
+
+    const token = new StagedOrders();
+    const frozen = Object.freeze(resulting);
+    stagedInternals.set(token, { owner: this, revision: this.#revision, records: frozen, consumed: false });
+    return { ok: true, staged: token, recordsAfter: frozen };
+  }
+
+  // ── Commit ───────────────────────────────────────────────────
+
+  /**
+   * Apply a staged batch.
+   *
+   * As with Accounts: every expected failure was caught during staging, which
+   * is not the same as "cannot fail". An unexpected internal error remains
+   * possible and the Engine must then fail-stop; no rollback is attempted.
+   *
+   * @throws StaleStagedOrdersError for a forged, foreign, used or stale
+   *   token - always before any mutation.
+   */
+  public commit(staged: StagedOrders): void {
+    const internals = stagedInternals.get(staged);
+    if (internals === undefined) throw new StaleStagedOrdersError("not a staged batch produced by this module");
+    if (internals.owner !== this) throw new StaleStagedOrdersError("staged against a different OrderStore instance");
+    if (internals.consumed) throw new StaleStagedOrdersError("this staged batch has already been committed");
+    if (internals.revision !== this.#revision) {
+      throw new StaleStagedOrdersError(`staged against revision ${internals.revision}, current revision is ${this.#revision}`);
+    }
+    if (this.#revision >= this.#limits.maxRevision) {
+      throw new StaleStagedOrdersError(`revision counter is exhausted at ${this.#revision}`);
+    }
+
+    internals.consumed = true;
+    for (const r of internals.records) this.#orders.set(r.orderId, r);
+    this.#revision++;
+  }
+
+  // ── Inspection ───────────────────────────────────────────────
+
+  /** Frozen copies of every record, ordered by order id. */
+  public all(): readonly OrderRecord[] {
+    return Object.freeze(
+      [...this.#orders.values()]
+        .sort((a, b) => a.orderId - b.orderId)
+        .map((r) => Object.freeze({ ...r })),
+    );
+  }
+
+  /** Order ids whose orders can still execute, in arrival order. */
+  public activeOrderIds(): readonly OrderId[] {
+    return Object.freeze(
+      [...this.#orders.values()]
+        .filter((r) => !TERMINAL.has(r.status))
+        .map((r) => r.orderId)
+        .sort((a, b) => a - b),
+    );
+  }
+
+  public fingerprint(): string {
+    const rows = [...this.#orders.values()]
+      .sort((a, b) => a.orderId - b.orderId)
+      .map((r) =>
+        `${r.orderId}:${r.userId}:${r.side}:${r.price.toString()}:` +
+        `${r.originalQty.toString()}/${r.executedQty.toString()}/${r.openQty.toString()}/` +
+        `${r.cancelledQty.toString()}:${r.status}`);
+    return `rev:${this.#revision}|orders:[${rows.join(",")}]`;
+  }
+
+  /** Full-state check, for tests and diagnostics only. O(orders). */
+  public checkInvariants(): readonly string[] {
+    const failures: string[] = [];
+    for (const r of this.#orders.values()) {
+      if (r.executedQty + r.openQty + r.cancelledQty !== r.originalQty) {
+        failures.push(`O1 quantity identity broken for order ${r.orderId}`);
+      }
+      if (r.originalQty <= 0n) failures.push(`originalQty not positive for order ${r.orderId}`);
+      if (r.executedQty < 0n || r.openQty < 0n || r.cancelledQty < 0n) {
+        failures.push(`O2 negative quantity on order ${r.orderId}`);
+      }
+      if (r.executedQty > r.originalQty) failures.push(`O2 executed exceeds original on order ${r.orderId}`);
+      if (!statusMatchesQuantities(r)) failures.push(`O4 status ${r.status} inconsistent on order ${r.orderId}`);
+      if (r.price % this.#market.tickSize !== 0n) failures.push(`O7 price misaligned on order ${r.orderId}`);
+      if (r.originalQty % this.#market.lotSize !== 0n) failures.push(`O7 quantity misaligned on order ${r.orderId}`);
+      if (!Object.isFrozen(r)) failures.push(`canonical record for order ${r.orderId} is not frozen`);
+    }
+    return Object.freeze(failures);
+  }
+}
