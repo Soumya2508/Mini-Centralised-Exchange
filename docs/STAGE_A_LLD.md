@@ -1090,3 +1090,71 @@ Constraints carried from the review:
 9. The sorted-array price index is an unverified performance hypothesis.
 10. `nextTxSequence` verification is unexercised in normal Stage A operation and
     exists for Stage D.
+
+
+---
+
+## Revision 4 change log — independent review 09, part 1
+
+### 1. Batch validation was quadratic
+
+`OrderBook.stage` validated projected records against resolved operations with
+`resolved.find(...)` inside the loop — O(K²) for a K-order batch, contradicting
+the "proportional to the work actually done" claim above. Now indexed by order
+id in a `Map`, giving O(K).
+
+### 2. Component tokens did not constrain each other
+
+A book token was bound only to the book's own revision. That was deliberate —
+OrderStore is expected to commit in between — but it was too weak. Four
+sequences were reproduced against commit `c59692c`, all accepted:
+
+| | sequence | outcome |
+|---|---|---|
+| A | book commits before the store | book rested an order the store had never heard of |
+| B | a different store batch commits in between | book rested an uncommitted order; the committed one was absent from the book |
+| C | an extra store mutation afterwards | a `FILLED` order left resting |
+| D | projected records from another `OrderStore` | book rested an order while its own store held none |
+
+**Correction.** `stage` now takes OrderStore's whole `StoreAccepted` rather
+than its `recordsAfter` alone. Pairing one batch's records with another
+batch's token is then impossible — there is only one argument. The token
+records that exact batch and the store's revision at staging time.
+
+Staging rejects a batch belonging to a different `OrderStore` instance
+(`FOREIGN_STORE_BATCH`) or one already committed
+(`STORE_BATCH_ALREADY_COMMITTED`). Commit additionally requires:
+
+1. the book's own revision is unchanged;
+2. `store.hasCommitted(token)` — that exact batch went through;
+3. `store.revision === storeRevisionAtStage + 1` — exactly one commit since,
+   so nothing intervened.
+
+`OrderStore.ownsBatch` and `OrderStore.hasCommitted` are reads, not
+capabilities: they answer a yes/no question and expose none of the token's
+contents.
+
+**What this does and does not give.** It detects a broken sequence; it cannot
+undo one. Cases A, B and D are caught before any mutation. Case C is caught
+before the *book* mutates, but the store has already committed twice by then —
+the engine is left inconsistent and must fail-stop. Whole-engine atomicity
+remains the Engine's responsibility: stage every component, let nothing
+intervene, apply synchronously.
+
+### 3. Complexity documentation corrected
+
+The header of `OrderBook.ts` now carries a table distinguishing:
+
+- insertion into an **existing** level — O(1), map lookup then list append;
+- insertion creating a **new** level — O(log P) search plus an O(P) `splice`;
+- removal where the level **survives** — O(1) unlink;
+- removal that **empties** the level — unlink plus an O(P) `splice`;
+- `stage` **validation** — O(K), separate from the per-level splice costs paid
+  at commit;
+- `checkInvariants` cross-component pass — O(N + H), where H is every order
+  OrderStore has ever held, because it walks historical active ids. Diagnostic
+  only, never on the transaction path.
+
+A batch creating or emptying many distinct levels is therefore O(K · P), not
+O(K). Accepted for now: P is small for a single pair, and the structure is not
+to be replaced before it has been measured.

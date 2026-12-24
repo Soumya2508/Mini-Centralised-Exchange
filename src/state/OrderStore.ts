@@ -244,6 +244,10 @@ export class OrderStore {
    *
    * This is a read, not a capability: the token's contents stay private.
    */
+  public ownsBatch(staged: StagedOrders): boolean {
+    return stagedInternals.get(staged)?.owner === this;
+  }
+
   public hasCommitted(staged: StagedOrders): boolean {
     const internals = stagedInternals.get(staged);
     return internals !== undefined && internals.owner === this && internals.consumed;

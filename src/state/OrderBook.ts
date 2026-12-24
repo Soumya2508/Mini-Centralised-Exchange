@@ -127,6 +127,7 @@ export type BookOperation = BookInsert | BookReduce | BookRemove;
 export type BookRejectionCode =
   | "EMPTY_TRANSACTION"
   | "INVALID_STORE_BATCH"
+  | "FOREIGN_STORE_BATCH"
   | "STORE_BATCH_ALREADY_COMMITTED"
   | "UNKNOWN_OPERATION_KIND"
   | "DUPLICATE_OPERATION"
@@ -390,8 +391,12 @@ export class OrderBook {
     if (typeof storeBatch !== "object" || storeBatch === null || storeBatch.ok !== true) {
       return reject("INVALID_STORE_BATCH", "stage requires an accepted OrderStore batch");
     }
-    // The batch must belong to the store this book indexes. A token from
-    // another instance has never been committed by ours, and never will be.
+    // The batch must belong to the store this book indexes. Caught here
+    // rather than only at commit, so a mis-wired caller fails immediately
+    // instead of after the store has already moved.
+    if (!this.#store.ownsBatch(storeBatch.staged)) {
+      return reject("FOREIGN_STORE_BATCH", "the staged batch belongs to a different OrderStore instance");
+    }
     if (this.#store.hasCommitted(storeBatch.staged)) {
       return reject("STORE_BATCH_ALREADY_COMMITTED", "the OrderStore batch has already been committed; stage the book first");
     }
