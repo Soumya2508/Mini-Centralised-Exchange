@@ -1,0 +1,443 @@
+/**
+ * The exchange engine: one sequential, in-memory, non-durable matching engine.
+ *
+ * ── What it owns ────────────────────────────────────────────────
+ *
+ * Accounts, OrderStore and OrderBook, privately. None of them is reachable
+ * through the public API, and neither is any staging token: a caller gets
+ * resolved transactions and read-only views, never a handle it could commit.
+ *
+ * It also owns the three counters, because identity has to be allocated
+ * somewhere and the Planner is deliberately stateless. The Engine reads them,
+ * passes them into planning, and advances them only once application has
+ * succeeded - so a rejected command consumes no order id.
+ *
+ * ── The execution path ──────────────────────────────────────────
+ *
+ *   validate -> plan -> prepare -> | -> commit accounts -> store -> book
+ *   (pure)     (pure)   (stages)   |
+ *                                  +-- everything left of this line is
+ *                                      reversible by discarding; everything
+ *                                      right of it is not.
+ *
+ * All expected validation finishes before the line. Nothing crosses it that
+ * has not already been checked against the state as it is at that instant -
+ * that is what PlanContext is for.
+ *
+ * Synchronous throughout. No await, no network, no filesystem, no database in
+ * the critical section. Not because those are slow, but because an await is a
+ * place where another command could interleave, and this engine's correctness
+ * rests on there being no such place.
+ *
+ * ── Failure policy ──────────────────────────────────────────────
+ *
+ * | what happened | state | engine |
+ * |---|---|---|
+ * | business rejection | untouched; no id consumed | usable |
+ * | internal fault before application | untouched | usable, fault reported |
+ * | anything thrown once application began | partially applied | POISONED |
+ *
+ * Poisoned means: `execute` and `executeAdmin` refuse, and so does every
+ * ordinary authoritative read, because the state no longer satisfies the
+ * invariants those reads implicitly promise. Only `diagnosticSnapshot()` and
+ * `checkInvariants()` remain, and both say plainly that what they return may
+ * be inconsistent.
+ *
+ * No rollback is claimed. There is none to claim.
+ */
+
+import { createMarket, settle, type Market, type Side } from "../domain/units.js";
+import { validateTradingCommand, validateAdminCommand } from "../domain/validate.js";
+import { Accounts, type BalanceView, type UserId } from "../state/Accounts.js";
+import { OrderStore, type OrderId, type OrderRecord } from "../state/OrderStore.js";
+import { OrderBook, type LevelView } from "../state/OrderBook.js";
+import {
+  plan, planCredit, prepare,
+  type Counters, type ResolvedTransaction,
+} from "./Planner.js";
+import { checkApplyFault } from "./faults.js";
+
+// ---------------------------------------------------------------------------
+// Outcomes
+// ---------------------------------------------------------------------------
+
+export interface ExecutionAccepted {
+  readonly ok: true;
+  readonly transaction: ResolvedTransaction;
+}
+
+/** The command was legitimately refused. Nothing changed; nothing consumed. */
+export interface ExecutionRejected {
+  readonly ok: false;
+  readonly kind: "rejected";
+  readonly code: string;
+  readonly message: string;
+}
+
+/** A fault before application. Nothing changed; the engine is still usable. */
+export interface ExecutionInternalFailure {
+  readonly ok: false;
+  readonly kind: "internal";
+  readonly code: string;
+  readonly message: string;
+}
+
+/** The engine is poisoned and will not act. */
+export interface ExecutionRefused {
+  readonly ok: false;
+  readonly kind: "poisoned";
+  readonly code: "ENGINE_POISONED";
+  readonly message: string;
+}
+
+export type ExecutionOutcome =
+  | ExecutionAccepted | ExecutionRejected | ExecutionInternalFailure | ExecutionRefused;
+
+export type ApplyStep = "accounts" | "store" | "book" | "counters";
+
+/**
+ * What poisoned the engine, and how far application had got.
+ *
+ * `completed` lists the steps that finished, which is the question forensics
+ * actually asks. A single "phase" field could not answer it: recording
+ * "accounts" left it ambiguous whether the accounts commit had failed or had
+ * succeeded and the next step failed.
+ */
+export interface PoisonRecord {
+  readonly transactionSeq: number;
+  readonly completed: readonly ApplyStep[];
+  /** The step that was being attempted when it threw. */
+  readonly failedAt: ApplyStep;
+  readonly message: string;
+}
+
+export interface DiagnosticSnapshot {
+  /** Always true in this type: a snapshot is only meaningful as a warning. */
+  readonly potentiallyInconsistent: boolean;
+  readonly poisoned: boolean;
+  readonly poison: PoisonRecord | null;
+  readonly counters: Counters;
+  readonly accountsFingerprint: string;
+  readonly storeFingerprint: string;
+  readonly bookFingerprint: string;
+  readonly accountCount: number;
+  readonly orderCount: number;
+  readonly restingCount: number;
+  readonly invariantFailures: readonly string[];
+}
+
+export class EnginePoisonedError extends Error {
+  constructor(message: string) { super(message); this.name = "EnginePoisonedError"; }
+}
+
+// ---------------------------------------------------------------------------
+// The engine
+// ---------------------------------------------------------------------------
+
+export class ExchangeEngine {
+  readonly #market: Market;
+  readonly #accounts: Accounts;
+  readonly #store: OrderStore;
+  readonly #book: OrderBook;
+
+  #counters: Counters = Object.freeze({ nextTransactionSeq: 1, nextOrderId: 1, nextTradeId: 1 });
+  #poison: PoisonRecord | null = null;
+  /** The highest counters ever observed, for the monotonicity invariant. */
+  #highWater: Counters = Object.freeze({ nextTransactionSeq: 1, nextOrderId: 1, nextTradeId: 1 });
+
+  /**
+   * `marketInput` goes through createMarket, which validates it and freezes
+   * the result - including the exactness condition that makes settlement
+   * arithmetic exact. An engine therefore cannot exist with a market whose
+   * arithmetic does not close.
+   */
+  public constructor(marketInput: unknown, initialCounters?: Counters) {
+    this.#market = createMarket(marketInput);
+    if (initialCounters !== undefined) {
+      // Initial state, not a mutation hook: this cannot change a running
+      // engine, only where a new one begins. A resumed engine will need
+      // exactly this, and until then it lets counter exhaustion be tested
+      // without issuing 2^53 commands.
+      for (const [name, value] of Object.entries(initialCounters)) {
+        if (!Number.isSafeInteger(value) || value < 1) {
+          throw new RangeError(`initialCounters.${name} must be a positive safe integer, got ${String(value)}`);
+        }
+      }
+      this.#counters = Object.freeze({ ...initialCounters });
+      this.#highWater = this.#counters;
+    }
+    this.#accounts = new Accounts(this.#market);
+    this.#store = new OrderStore(this.#market);
+    this.#book = new OrderBook(this.#market, this.#store);
+  }
+
+  // ── Ordinary reads. Refused when poisoned. ──
+
+  public get market(): Market { this.#requireUsable("market"); return this.#market; }
+  public get counters(): Counters { this.#requireUsable("counters"); return this.#counters; }
+
+  public balanceOf(userId: UserId, asset: string): BalanceView {
+    this.#requireUsable("balanceOf");
+    return this.#accounts.balanceOf(userId, asset);
+  }
+
+  public supplyOf(asset: string): bigint {
+    this.#requireUsable("supplyOf");
+    return this.#accounts.supplyOf(asset);
+  }
+
+  public orderOf(orderId: OrderId): OrderRecord | undefined {
+    this.#requireUsable("orderOf");
+    return this.#store.view(orderId);
+  }
+
+  public bestBid(): bigint | null { this.#requireUsable("bestBid"); return this.#book.bestBid(); }
+  public bestAsk(): bigint | null { this.#requireUsable("bestAsk"); return this.#book.bestAsk(); }
+
+  public bookSnapshot(side: Side): readonly LevelView[] {
+    this.#requireUsable("bookSnapshot");
+    return this.#book.snapshot(side);
+  }
+
+  public knownAccounts(): readonly UserId[] {
+    this.#requireUsable("knownAccounts");
+    return this.#accounts.knownAccounts();
+  }
+
+  public allOrders(): readonly OrderRecord[] {
+    this.#requireUsable("allOrders");
+    return this.#store.all();
+  }
+
+  // ── Diagnostics. Permitted when poisoned; that is their purpose. ──
+
+  public get poisoned(): boolean { return this.#poison !== null; }
+
+  /**
+   * State for forensics. Everything here may be inconsistent when the engine
+   * is poisoned, which is exactly when it is worth reading - hence the flag,
+   * which is always true rather than conditionally true: a snapshot is a
+   * warning by nature.
+   */
+  public diagnosticSnapshot(): DiagnosticSnapshot {
+    return Object.freeze({
+      potentiallyInconsistent: true,
+      poisoned: this.poisoned,
+      poison: this.#poison,
+      counters: this.#counters,
+      accountsFingerprint: this.#accounts.fingerprint(),
+      storeFingerprint: this.#store.fingerprint(),
+      bookFingerprint: this.#book.fingerprint(),
+      accountCount: this.#accounts.knownAccounts().length,
+      orderCount: this.#store.size,
+      restingCount: this.#book.size,
+      invariantFailures: this.checkInvariants(),
+    });
+  }
+
+  // ── Execution ──
+
+  /** Trading commands. Administrative credit is structurally unreachable here. */
+  public execute(raw: unknown): ExecutionOutcome {
+    if (this.#poison !== null) return this.#refuse();
+    const validated = validateTradingCommand(this.#market, raw);
+    if (!validated.ok) return { ok: false, kind: "rejected", code: validated.code, message: validated.message };
+    return this.#run((counters) => plan(this.#market, this.#state(), validated.value, counters));
+  }
+
+  /** Administrative commands. The only path that can mint supply. */
+  public executeAdmin(raw: unknown): ExecutionOutcome {
+    if (this.#poison !== null) return this.#refuse();
+    const validated = validateAdminCommand(this.#market, raw);
+    if (!validated.ok) return { ok: false, kind: "rejected", code: validated.code, message: validated.message };
+    return this.#run((counters) => planCredit(this.#state(), validated.value, counters));
+  }
+
+  #state(): { accounts: Accounts; store: OrderStore; book: OrderBook } {
+    return { accounts: this.#accounts, store: this.#store, book: this.#book };
+  }
+
+  #refuse(): ExecutionRefused {
+    return {
+      ok: false, kind: "poisoned", code: "ENGINE_POISONED",
+      message: `engine is poisoned at transaction ${this.#poison?.transactionSeq}: `
+        + `completed [${this.#poison?.completed.join(", ")}], failed at ${this.#poison?.failedAt}. `
+        + `No further commands are accepted.`,
+    };
+  }
+
+  #requireUsable(operation: string): void {
+    if (this.#poison === null) return;
+    throw new EnginePoisonedError(
+      `${operation} is unavailable: the engine is poisoned and its state may be inconsistent. ` +
+      `Use diagnosticSnapshot() or checkInvariants().`,
+    );
+  }
+
+  /**
+   * Plan, prepare, then apply. The split between the reversible part and the
+   * irreversible part is the whole design of this method.
+   */
+  #run(planner: (counters: Counters) => ReturnType<typeof plan>): ExecutionOutcome {
+    const counters = this.#counters;
+
+    // ── Reversible: nothing here touches authoritative state ──
+    let prepared;
+    try {
+      const planned = planner(counters);
+      if (!planned.ok) {
+        return planned.fault
+          ? { ok: false, kind: "internal", code: planned.code, message: planned.message }
+          : { ok: false, kind: "rejected", code: planned.code, message: planned.message };
+      }
+      const p = prepare(this.#state(), planned.transaction, planned.context, counters);
+      if (!p.ok) {
+        // The Planner promised something the components refused. Not the
+        // caller's fault, and nothing was mutated: tier 2.
+        return { ok: false, kind: "internal", code: `${p.stage}/${p.code}`, message: p.message };
+      }
+      prepared = p.prepared;
+    } catch (error) {
+      return {
+        ok: false, kind: "internal", code: "PLANNING_THREW",
+        message: error instanceof Error ? error.message : String(error),
+      };
+    }
+
+    // ── Irreversible: from the first commit, any throw poisons ──
+    const seq = prepared.transaction.transactionSeq;
+    const completed: ApplyStep[] = [];
+    let failedAt: ApplyStep = "accounts";
+    try {
+      this.#accounts.commit(prepared.stagedBalances);
+      completed.push("accounts");
+      failedAt = "store";
+      checkApplyFault(this, "afterAccounts");
+
+      if (prepared.stagedOrders !== null) this.#store.commit(prepared.stagedOrders);
+      completed.push("store");
+      failedAt = "book";
+      checkApplyFault(this, "afterStore");
+
+      if (prepared.stagedBook !== null) this.#book.commit(prepared.stagedBook);
+      completed.push("book");
+      failedAt = "counters";
+      checkApplyFault(this, "afterBook");
+
+      // Counters advance ONLY here, once every component has accepted.
+      this.#counters = prepared.transaction.countersAfter;
+      this.#highWater = Object.freeze({
+        nextTransactionSeq: Math.max(this.#highWater.nextTransactionSeq, this.#counters.nextTransactionSeq),
+        nextOrderId: Math.max(this.#highWater.nextOrderId, this.#counters.nextOrderId),
+        nextTradeId: Math.max(this.#highWater.nextTradeId, this.#counters.nextTradeId),
+      });
+    } catch (error) {
+      this.#poison = Object.freeze({
+        transactionSeq: seq,
+        completed: Object.freeze([...completed]),
+        failedAt,
+        message: error instanceof Error ? error.message : String(error),
+      });
+      return this.#refuse();
+    }
+
+    return { ok: true, transaction: prepared.transaction };
+  }
+
+  // ── Integrated invariants ──
+
+  /**
+   * The ten checks review 10 requires. Full-state and deliberately NOT on the
+   * transaction path: it walks every account, every order and the whole book.
+   *
+   * Checks 4 and 5 are the ones conservation could never give. Conservation
+   * says no asset was created; it says nothing about whether the locked
+   * amounts correspond to any outstanding obligation. These reconstruct every
+   * account's required reservation from its own open orders and compare.
+   */
+  public checkInvariants(): readonly string[] {
+    const failures: string[] = [];
+    const tag = (n: number, m: string): void => { failures.push(`I${n}: ${m}`); };
+
+    // 1-3. Delegate to each component.
+    for (const m of this.#accounts.checkInvariants()) tag(1, m);
+    for (const m of this.#store.checkInvariants()) tag(2, m);
+    for (const m of this.#book.checkInvariants({ crossComponent: true })) tag(3, m);
+
+    // 4-5. Aggregate reservations, rebuilt from the orders themselves.
+    const needBase = new Map<UserId, bigint>();
+    const needQuote = new Map<UserId, bigint>();
+    for (const o of this.#store.all()) {
+      if (o.openQty === 0n) continue;
+      if (o.side === "sell") {
+        needBase.set(o.userId, (needBase.get(o.userId) ?? 0n) + o.openQty);
+      } else {
+        needQuote.set(o.userId, (needQuote.get(o.userId) ?? 0n) + settle(this.#market, o.price, o.openQty));
+      }
+      // 8. Every active order belongs to an existing account.
+      if (!this.#accounts.exists(o.userId)) tag(8, `order ${o.orderId} belongs to unknown account ${o.userId}`);
+    }
+    const everyone = new Set<UserId>([...this.#accounts.knownAccounts(), ...needBase.keys(), ...needQuote.keys()]);
+    for (const u of everyone) {
+      const lockedBase = this.#accounts.balanceOf(u, this.#market.base).locked;
+      const lockedQuote = this.#accounts.balanceOf(u, this.#market.quote).locked;
+      const wantBase = needBase.get(u) ?? 0n;
+      const wantQuote = needQuote.get(u) ?? 0n;
+      if (lockedBase !== wantBase) {
+        tag(4, `user ${u} has ${lockedBase} ${this.#market.base} locked but its active sells require ${wantBase}`);
+      }
+      if (lockedQuote !== wantQuote) {
+        tag(5, `user ${u} has ${lockedQuote} ${this.#market.quote} locked but its active buys require ${wantQuote}`);
+      }
+    }
+
+    // 6. The committed book is never crossed.
+    const bid = this.#book.bestBid();
+    const ask = this.#book.bestAsk();
+    if (bid !== null && ask !== null && bid >= ask) {
+      tag(6, `book is crossed: best bid ${bid} >= best ask ${ask}`);
+    }
+
+    // 7. Counter validity and monotonicity.
+    for (const [name, value] of Object.entries(this.#counters)) {
+      if (!Number.isSafeInteger(value) || value < 1) tag(7, `${name} is not a positive safe integer: ${value}`);
+    }
+    if (this.#counters.nextTransactionSeq < this.#highWater.nextTransactionSeq
+      || this.#counters.nextOrderId < this.#highWater.nextOrderId
+      || this.#counters.nextTradeId < this.#highWater.nextTradeId) {
+      tag(7, `counters went backwards: now ${JSON.stringify(this.#counters)}, high water ${JSON.stringify(this.#highWater)}`);
+    }
+    for (const o of this.#store.all()) {
+      if (o.orderId >= this.#counters.nextOrderId) {
+        tag(7, `order ${o.orderId} exists at or above nextOrderId ${this.#counters.nextOrderId}`);
+      }
+    }
+
+    // 9. Lifecycle representation: open means resting, terminal means not.
+    for (const o of this.#store.all()) {
+      const resting = this.#book.isResting(o.orderId);
+      const shouldRest = o.openQty > 0n;
+      if (shouldRest && !resting) tag(9, `order ${o.orderId} is ${o.status} with ${o.openQty} open but is not in the book`);
+      if (!shouldRest && resting) tag(9, `order ${o.orderId} is ${o.status} with nothing open but is still in the book`);
+      if (o.originalQty !== o.executedQty + o.cancelledQty + o.openQty) {
+        tag(9, `order ${o.orderId} quantities do not close: ${o.originalQty} != ${o.executedQty}+${o.cancelledQty}+${o.openQty}`);
+      }
+      if ((o.status === "FILLED") !== (o.executedQty === o.originalQty && o.openQty === 0n)) {
+        tag(9, `order ${o.orderId} status ${o.status} disagrees with its quantities`);
+      }
+    }
+
+    // 10. Credited supply equals everything held.
+    for (const asset of [this.#market.base, this.#market.quote]) {
+      let held = 0n;
+      for (const u of this.#accounts.knownAccounts()) {
+        const b = this.#accounts.balanceOf(u, asset);
+        held += b.available + b.locked;
+      }
+      const credited = this.#accounts.supplyOf(asset);
+      if (held !== credited) tag(10, `${asset}: accounts hold ${held} but ${credited} was credited`);
+    }
+
+    return Object.freeze(failures);
+  }
+}
