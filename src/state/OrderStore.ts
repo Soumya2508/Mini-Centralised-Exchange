@@ -235,6 +235,21 @@ export class OrderStore {
   }
 
   /**
+   * Did THIS store commit THAT exact staged batch?
+   *
+   * Exists so a downstream component - OrderBook - can confirm that the
+   * specific batch its own staging was validated against actually went
+   * through, rather than merely observing that the revision moved. A token
+   * from another OrderStore instance returns false.
+   *
+   * This is a read, not a capability: the token's contents stay private.
+   */
+  public hasCommitted(staged: StagedOrders): boolean {
+    const internals = stagedInternals.get(staged);
+    return internals !== undefined && internals.owner === this && internals.consumed;
+  }
+
+  /**
    * A frozen copy of the canonical record, or undefined if unknown.
    *
    * A copy, so no caller can reach the authoritative object. The records in

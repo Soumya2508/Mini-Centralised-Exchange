@@ -36,23 +36,59 @@
  *      previous quantities are therefore captured during staging and carried
  *      in the token.
  *
- * ── What a token does and does not guarantee ───────────────────
+ * ── The cross-component token contract ─────────────────────────
  *
- * A token is instance-bound, single-use, and bound to the BOOK's own
- * revision - deliberately not to OrderStore's, because OrderStore is expected
- * to commit in between and that must not invalidate a legitimate staged
- * operation.
+ * A book token is instance-bound, single-use, and bound to the book's own
+ * revision. That alone proved insufficient: it allowed the book to commit
+ * BEFORE its OrderStore batch, or AFTER a different batch, or after an extra
+ * store mutation - each of which leaves the two components describing
+ * different worlds.
  *
- * Component tokens give no whole-engine atomicity. That is the Engine's job:
- * stage every component before mutating any of them, allow nothing to
- * intervene, apply synchronously, and fail-stop if an unexpected error occurs
- * once application has begun. No rollback is offered or claimed.
+ * So `stage` now takes the OrderStore's whole `StoreAccepted` result rather
+ * than its records alone, and the token remembers that exact batch. At commit
+ * the book requires:
+ *
+ *   1. its own revision is unchanged              (no other book commit)
+ *   2. the store committed THAT EXACT batch       (not merely some batch)
+ *   3. the store's revision advanced by exactly 1 (no extra mutation)
+ *
+ * Taking the whole result also makes it impossible to pair one batch's
+ * records with another batch's token: there is only one argument.
+ *
+ * Component tokens still give NO whole-engine atomicity and no rollback. They
+ * detect a broken sequence; they cannot undo one. That is the Engine's job:
+ * stage every component before mutating any, allow nothing to intervene,
+ * apply synchronously, and fail-stop if an unexpected error occurs once
+ * application has begun.
+ *
+ * ── Actual complexity ─────────────────────────────────────────
+ *
+ * P is distinct price levels on a side, K the affected orders in a batch,
+ * N the resting orders, H the total orders OrderStore has ever held.
+ *
+ *   bestBid / bestAsk               O(1)        array index
+ *   walk(), per yield               O(1)        no allocation beyond the pair
+ *   insert into an EXISTING level   O(1)        map lookup, then list append
+ *   insert creating a NEW level     O(log P + P) binary search, then a splice
+ *   reduce                          O(1)        cached total only
+ *   remove, level survives          O(1)        unlink
+ *   remove, level empties           O(log P + P) plus a splice out of the array
+ *   stage() validation              O(K)        indexed both ways
+ *   snapshot(side)                  O(N on that side), and it COPIES
+ *   checkInvariants, structural     O(N)
+ *   checkInvariants, cross-component O(N + H)   it walks OrderStore's active
+ *                                               ids, which is historical state
+ *
+ * The splice terms are real: a batch creating or emptying many distinct
+ * levels is O(K * P), not O(K). That is accepted for now because P is small
+ * for one pair, and because the structure is not to be replaced before it has
+ * been measured.
  *
  * See docs/STAGE_A_LLD.md sections C and F.
  */
 
 import type { Market, Side } from "../domain/units.js";
-import type { OrderId, OrderRecord, OrderStore } from "./OrderStore.js";
+import type { OrderId, OrderRecord, OrderStore, StagedOrders, StoreAccepted } from "./OrderStore.js";
 
 // ---------------------------------------------------------------------------
 // Operations
@@ -90,6 +126,8 @@ export type BookOperation = BookInsert | BookReduce | BookRemove;
 
 export type BookRejectionCode =
   | "EMPTY_TRANSACTION"
+  | "INVALID_STORE_BATCH"
+  | "STORE_BATCH_ALREADY_COMMITTED"
   | "UNKNOWN_OPERATION_KIND"
   | "DUPLICATE_OPERATION"
   | "DUPLICATE_PROJECTED_RECORD"
@@ -150,6 +188,10 @@ interface StagedInternals {
   readonly owner: OrderBook;
   readonly revision: number;
   readonly ops: readonly ResolvedOp[];
+  /** The exact OrderStore batch this staging was validated against. */
+  readonly storeBatch: StagedOrders;
+  /** OrderStore's revision when this was staged; it must advance by exactly 1. */
+  readonly storeRevision: number;
   consumed: boolean;
 }
 
@@ -331,16 +373,30 @@ export class OrderBook {
    * operation it requires. An omitted update and an invented one are both
    * rejected.
    *
-   * Cost is proportional to the number of affected orders. The full
-   * membership cross-check against OrderStore lives in `checkInvariants`.
+   * Validation is O(K) in the affected orders: both directions are indexed
+   * by order id, so nothing is searched repeatedly. Note that this covers
+   * VALIDATION only - applying the batch at commit time can additionally cost
+   * a sorted-array splice per distinct level created or emptied.
+   *
+   * The full membership cross-check against OrderStore lives in
+   * `checkInvariants`, which is deliberately not on this path.
    */
-  public stage(ops: readonly BookOperation[], projected: readonly OrderRecord[]): BookStageResult {
+  public stage(ops: readonly BookOperation[], storeBatch: StoreAccepted): BookStageResult {
     const reject = (code: BookRejectionCode, message: string): BookRejected => ({ ok: false, code, message });
 
     if (this.#revision >= this.#limits.maxRevision) {
       return reject("REVISION_EXHAUSTED", `revision counter has reached its bound of ${this.#limits.maxRevision}`);
     }
+    if (typeof storeBatch !== "object" || storeBatch === null || storeBatch.ok !== true) {
+      return reject("INVALID_STORE_BATCH", "stage requires an accepted OrderStore batch");
+    }
+    // The batch must belong to the store this book indexes. A token from
+    // another instance has never been committed by ours, and never will be.
+    if (this.#store.hasCommitted(storeBatch.staged)) {
+      return reject("STORE_BATCH_ALREADY_COMMITTED", "the OrderStore batch has already been committed; stage the book first");
+    }
 
+    const projected = storeBatch.recordsAfter;
     const byId = new Map<OrderId, OrderRecord>();
     for (const r of projected) {
       if (byId.has(r.orderId)) return reject("DUPLICATE_PROJECTED_RECORD", `order ${r.orderId} appears twice in the projected records`);
@@ -349,6 +405,9 @@ export class OrderBook {
 
     const seen = new Set<OrderId>();
     const resolved: ResolvedOp[] = [];
+    // Indexed, not searched. The previous version called resolved.find() once
+    // per projected record, which is O(K^2) for a K-order batch.
+    const resolvedById = new Map<OrderId, ResolvedOp>();
     /** Highest id inserted at each (side, price) within this batch, for FIFO. */
     const batchTail = new Map<string, OrderId>();
 
@@ -386,6 +445,8 @@ export class OrderBook {
           batchTail.set(levelKey, op.orderId);
 
           resolved.push({ kind: "insert", orderId: op.orderId, side: rec.side, price: rec.price, openBefore: 0n, openAfter: op.openQty });
+
+          resolvedById.set(op.orderId, resolved[resolved.length - 1] as ResolvedOp);
           break;
         }
 
@@ -407,6 +468,7 @@ export class OrderBook {
             return reject("QUANTITY_DID_NOT_DECREASE", `order ${op.orderId}: open quantity would go from ${before} to ${op.openQtyAfter}`);
           }
           resolved.push({ kind: "reduce", orderId: op.orderId, side: node.side, price: node.price, openBefore: before, openAfter: op.openQtyAfter });
+          resolvedById.set(op.orderId, resolved[resolved.length - 1] as ResolvedOp);
           break;
         }
 
@@ -419,6 +481,7 @@ export class OrderBook {
 
           const before = this.#store.openQtyOf(op.orderId);
           resolved.push({ kind: "remove", orderId: op.orderId, side: node.side, price: node.price, openBefore: before, openAfter: 0n });
+          resolvedById.set(op.orderId, resolved[resolved.length - 1] as ResolvedOp);
           break;
         }
 
@@ -436,7 +499,7 @@ export class OrderBook {
         : rec.openQty > 0n ? "reduce"
         : "remove";
 
-      const provided = resolved.find((r) => r.orderId === rec.orderId);
+      const provided = resolvedById.get(rec.orderId);
       if (required === null) {
         if (provided !== undefined) {
           return reject("UNEXPECTED_BOOK_OPERATION",
@@ -455,7 +518,10 @@ export class OrderBook {
     }
 
     const token = new StagedBook();
-    stagedInternals.set(token, { owner: this, revision: this.#revision, ops: Object.freeze(resolved), consumed: false });
+    stagedInternals.set(token, {
+      owner: this, revision: this.#revision, ops: Object.freeze(resolved),
+      storeBatch: storeBatch.staged, storeRevision: this.#store.revision, consumed: false,
+    });
     return { ok: true, staged: token };
   }
 
@@ -481,6 +547,21 @@ export class OrderBook {
     }
     if (this.#revision >= this.#limits.maxRevision) {
       throw new StaleStagedBookError(`revision counter is exhausted at ${this.#revision}`);
+    }
+
+    // ── Cross-component sequencing ──
+    // The corresponding OrderStore batch must have gone through already, and
+    // it must be the only thing that did.
+    if (!this.#store.hasCommitted(internals.storeBatch)) {
+      throw new StaleStagedBookError(
+        "the corresponding OrderStore batch has not been committed; the store must commit before the book",
+      );
+    }
+    if (this.#store.revision !== internals.storeRevision + 1) {
+      throw new StaleStagedBookError(
+        `OrderStore moved from revision ${internals.storeRevision} to ${this.#store.revision}; ` +
+        `exactly one commit was expected, so another transaction intervened`,
+      );
     }
 
     internals.consumed = true;
@@ -551,7 +632,11 @@ export class OrderBook {
   }
 
   /**
-   * Structural and cross-component diagnostic checks. O(resting orders).
+   * Structural and cross-component diagnostic checks.
+   *
+   * Structural checks are O(resting orders). The cross-component pass is
+   * O(resting + total orders ever stored), because it walks OrderStore's
+   * active ids - historical state, not just the book. Diagnostics only.
    *
    * STANDALONE STRUCTURAL checks need nothing but the book: ordering, level
    * correspondence, linked-list integrity, index membership, FIFO.
