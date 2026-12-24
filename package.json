@@ -1,0 +1,28 @@
+{
+  "name": "mini-centralised-exchange",
+  "version": "1.0.0",
+  "main": "index.js",
+  "scripts": {
+    "dev": "npx tsx src/server.ts",
+    "test": "tsx src/test/invariants.ts",
+    "seed:load": "docker exec -i exchange_postgres psql -U exchange -d db_exchange -f /dev/stdin < db/seed-load.sql",
+    "projector": "tsx src/projection/worker.ts",
+    "readapi": "tsx src/readapi/server.ts"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "description": "",
+  "dependencies": {
+    "express": "^5.2.1",
+    "pg": "^8.23.0"
+  },
+  "devDependencies": {
+    "@types/express": "^5.0.6",
+    "@types/node": "^26.4.0",
+    "@types/pg": "^8.23.1",
+    "ts-node": "^10.9.2",
+    "tsx": "^4.23.12",
+    "typescript": "^7.0.2"
+  }
+}
