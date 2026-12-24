@@ -15,8 +15,10 @@ const REF_MARKET: RefMarket = {
   base: "BTC", quote: "USDT", baseDecimals: 8,
   tickSize: 10_000n, lotSize: 10_000n,
   maxBalance: 10n ** 30n,
+  maxSupply: 10n ** 30n,
   maxPrice: 10n ** 18n,
   maxQuantity: 10n ** 18n,
+  maxCreditAmount: 10n ** 18n,
 };
 
 type Command =
@@ -158,6 +160,15 @@ function runWorkload(commands: readonly Command[], users: readonly number[], lab
 }
 
 // ═══ Workload generation ════════════════════════════════════════
+//
+// Two kinds. The generators below build every command up front, which is
+// reproducible from a seed alone but blind: a cancellation can only name an
+// ATTEMPTED placement, and a rejected placement consumes no order id, so some
+// targets never existed. That is deliberate - it drives UNKNOWN_ORDER and
+// NOT_ORDER_OWNER hard - but it means genuine cancellations are incidental.
+// The feedback-driven driver at the end of this file fixes that by deciding
+// each command from the reference's own view of what is active.
+
 
 function xorshift(seed: number): () => number {
   let s = seed >>> 0;
@@ -242,7 +253,7 @@ describe("Differential: deterministic scenarios", () => {
 
   const scenarios: Array<{ name: string; commands: Command[] }> = [
     {
-      name: "a sweep across three price levels with a refund",
+      name: "a buy sweeping three ask levels, with an over-reservation refund",
       commands: [
         { kind: "credit", userId: 1, asset: "USDT", amount: usdt(10_000) },
         { kind: "credit", userId: 2, asset: "BTC", amount: btc(10) },
@@ -263,7 +274,7 @@ describe("Differential: deterministic scenarios", () => {
       ],
     },
     {
-      name: "time priority at one price, then cancellation of the head",
+      name: "two asks at one price, the head cancelled, then a buy taking 1.5",
       commands: [
         { kind: "credit", userId: 1, asset: "BTC", amount: btc(5) },
         { kind: "credit", userId: 2, asset: "BTC", amount: btc(5) },
@@ -275,7 +286,7 @@ describe("Differential: deterministic scenarios", () => {
       ],
     },
     {
-      name: "a maker filled twice within one sweep",
+      name: "one account's two asks at adjacent prices, both filled by one buy",
       commands: [
         { kind: "credit", userId: 1, asset: "BTC", amount: btc(5) },
         { kind: "credit", userId: 2, asset: "USDT", amount: usdt(5_000) },
@@ -285,7 +296,7 @@ describe("Differential: deterministic scenarios", () => {
       ],
     },
     {
-      name: "partial fill, cancel the remainder, re-place it",
+      name: "a buy partly filled, its remainder cancelled, then a lower buy placed",
       commands: [
         { kind: "credit", userId: 1, asset: "BTC", amount: btc(1) },
         { kind: "credit", userId: 2, asset: "USDT", amount: usdt(1_000) },
@@ -296,7 +307,7 @@ describe("Differential: deterministic scenarios", () => {
       ],
     },
     {
-      name: "sell taker receiving a better price than its limit",
+      name: "a sell at 90 executing against a resting bid at 100",
       commands: [
         { kind: "credit", userId: 1, asset: "USDT", amount: usdt(1_000) },
         { kind: "credit", userId: 2, asset: "BTC", amount: btc(5) },
@@ -356,5 +367,156 @@ describe("Differential: randomized workloads", () => {
     assert.ok(totals.invalid > 100, `invalid commands: ${totals.invalid}`);
     assert.ok(totals.refunds > 50, `over-reservation refunds: ${totals.refunds}`);
     console.log(`#       differential: ${totals.commands} commands, ${totals.accepted} accepted, ${totals.fills} fills, ${totals.sweeps} sweeps, ${totals.cancellations} cancels, ${totals.selfTrades} self-trades, ${totals.refunds} refunds, ${totals.rejected} rejected ${JSON.stringify(totals.rejectionCodes)}`);
+  });
+});
+
+// ═══ Feedback-driven workload ═══════════════════════════════════
+//
+// The generators above build every command up front, so a cancellation can
+// only name an ATTEMPTED placement - and a rejected placement consumes no
+// order id, so some targets never existed. That is useful (it exercises
+// UNKNOWN_ORDER and NOT_ORDER_OWNER heavily) but it means genuine
+// cancellations are a by-product rather than the point.
+//
+// This driver decides each command as it goes, from a model it maintains
+// itself. It learns which order ids exist by watching the REFERENCE's
+// outcomes - the independent side - and never takes a financial value from
+// either implementation: it chooses WHICH command to issue, never what the
+// result should be. The comparison remains the only oracle.
+
+interface ActiveOrderView { orderId: number; userId: number; openQty: bigint }
+
+class WorkloadDriver {
+  readonly #rnd: () => number;
+  readonly #users: readonly number[];
+  /** Order ids this driver has seen accepted, with their owner. */
+  readonly #known = new Map<number, number>();
+
+  public constructor(seed: number, users: readonly number[]) {
+    this.#rnd = xorshift(seed);
+    this.#users = users;
+  }
+
+  public learn(orderId: number, userId: number): void { this.#known.set(orderId, userId); }
+
+  /** Next command, given the reference's view of what is currently active. */
+  public next(active: readonly ActiveOrderView[]): Command {
+    const roll = this.#rnd();
+    const pick = <T>(xs: readonly T[]): T => xs[Math.floor(this.#rnd() * xs.length)] as T;
+
+    // Cancel a CONFIRMED active order, as its real owner.
+    if (roll < 0.3 && active.length > 0) {
+      const target = pick(active);
+      return { kind: "cancel", userId: target.userId, orderId: target.orderId };
+    }
+    // Deliberately cancel as the wrong owner, to keep that path exercised.
+    if (roll < 0.35 && active.length > 0) {
+      const target = pick(active);
+      const other = this.#users.find((u) => u !== target.userId) ?? target.userId;
+      return { kind: "cancel", userId: other, orderId: target.orderId };
+    }
+    // A taker sized to consume a known share of the resting depth, so sweeps
+    // happen on purpose rather than by chance.
+    if (roll < 0.6 && active.length > 0) {
+      const side: Side = this.#rnd() < 0.5 ? "buy" : "sell";
+      const depth = active.reduce((a, o) => a + o.openQty, 0n);
+      const share = depth / BigInt(1 + Math.floor(this.#rnd() * 3));
+      const lots = share / BigInt(Math.round(0.05 * 1e8));
+      const qty = (lots > 0n ? lots : 1n) * BigInt(Math.round(0.05 * 1e8));
+      return {
+        kind: "place", userId: pick(this.#users), side,
+        price: BigInt(Math.round((side === "buy" ? 104 : 96) * 1e6)),
+        quantity: qty > BigInt(Math.round(3 * 1e8)) ? BigInt(Math.round(3 * 1e8)) : qty,
+      };
+    }
+    // Otherwise rest something.
+    const side: Side = this.#rnd() < 0.5 ? "buy" : "sell";
+    return {
+      kind: "place", userId: pick(this.#users), side,
+      price: BigInt(Math.round((98 + Math.floor(this.#rnd() * 5)) * 1e6)),
+      quantity: BigInt(1 + Math.floor(this.#rnd() * 8)) * BigInt(Math.round(0.05 * 1e8)),
+    };
+  }
+}
+
+function runDriven(seed: number, steps: number, label: string): RunStats {
+  const e = new ExchangeEngine(MARKET_INPUT);
+  const r = new ReferenceExchange(REF_MARKET);
+  const users = [1, 2, 3, 4];
+  const stats: RunStats = {
+    commands: 0, accepted: 0, rejected: 0, fills: 0, sweeps: 0,
+    cancellations: 0, selfTrades: 0, invalid: 0, refunds: 0, rejectionCodes: {},
+  };
+
+  const usdt = (n: number): bigint => BigInt(Math.round(n * 1e6));
+  const btc = (n: number): bigint => BigInt(Math.round(n * 1e8));
+  const issue = (c: Command): void => {
+    const raw = c.kind === "credit"
+      ? { kind: "credit", userId: c.userId, asset: c.asset, amount: c.amount.toString() }
+      : c.kind === "place"
+        ? { kind: "place", userId: c.userId, side: c.side, price: c.price.toString(), quantity: c.quantity.toString() }
+        : { kind: "cancel", userId: c.userId, orderId: c.orderId };
+    const eo = c.kind === "credit" ? e.executeAdmin(raw) : e.execute(raw);
+    const ro = c.kind === "credit" ? r.credit(c.userId, c.asset, c.amount)
+      : c.kind === "place" ? r.place(c.userId, c.side, c.price, c.quantity)
+      : r.cancel(c.userId, c.orderId);
+    const context = `${label} command ${stats.commands} ${JSON.stringify(c, (_k, v) => (typeof v === "bigint" ? v.toString() : v))}`;
+
+    assert.equal(eo.ok, ro.ok,
+      `${context}: engine ${eo.ok ? "accepted" : `rejected (${eo.code})`}, reference ${ro.ok ? "accepted" : `rejected (${ro.code})`}`);
+    stats.commands++;
+    if (!eo.ok) {
+      stats.rejected++;
+      if (!ro.ok) { stats.rejectionCodes[ro.code] = (stats.rejectionCodes[ro.code] ?? 0) + 1; stats.invalid++; }
+    } else if (ro.ok) {
+      stats.accepted++;
+      stats.fills += eo.transaction.trades.length;
+      if (eo.transaction.trades.length > 1) stats.sweeps++;
+      if (eo.transaction.kind === "cancel") stats.cancellations++;
+      if (eo.transaction.overReservationRefund > 0n) stats.refunds++;
+      if (eo.transaction.trades.some((x) => x.buyerUserId === x.sellerUserId)) stats.selfTrades++;
+      if (ro.orderId !== null) driver.learn(ro.orderId, c.kind === "place" ? c.userId : 0);
+    }
+    const divergences = compare(e, r, users);
+    if (divergences.length > 0) {
+      assert.fail(`${context}: ${divergences.length} divergence(s)\n` +
+        divergences.slice(0, 5).map((d) => `  ${d.what}\n    engine:    ${d.engine}\n    reference: ${d.reference}`).join("\n"));
+    }
+    assert.deepEqual(e.checkInvariants(), [], `${context}: engine invariants`);
+  };
+
+  const driver = new WorkloadDriver(seed, users);
+  for (const u of users) {
+    issue({ kind: "credit", userId: u, asset: "BTC", amount: btc(200) });
+    issue({ kind: "credit", userId: u, asset: "USDT", amount: usdt(40_000) });
+  }
+
+  for (let i = 0; i < steps; i++) {
+    // The reference's own view of what is active. Production is not consulted.
+    const active: ActiveOrderView[] = r.allOrders()
+      .filter((o) => o.openQty > 0n)
+      .map((o) => ({ orderId: o.orderId, userId: o.userId, openQty: o.openQty }));
+    issue(driver.next(active));
+  }
+  return stats;
+}
+
+describe("Differential: feedback-driven workload", () => {
+  const seeds = [0xD21E1, 0xA11CE, 0x0B0B];
+  const totals = { commands: 0, cancellations: 0, fills: 0, sweeps: 0, selfTrades: 0, refunds: 0 };
+
+  for (const seed of seeds) {
+    test(`D: driven workload, seed 0x${seed.toString(16)}`, () => {
+      const s = runDriven(seed, 500, `driven/0x${seed.toString(16)}`);
+      totals.commands += s.commands; totals.cancellations += s.cancellations;
+      totals.fills += s.fills; totals.sweeps += s.sweeps;
+      totals.selfTrades += s.selfTrades; totals.refunds += s.refunds;
+    });
+  }
+
+  test("D: the driven workload cancelled confirmed active orders", () => {
+    assert.ok(totals.cancellations > 300, `cancellations: ${totals.cancellations}`);
+    assert.ok(totals.sweeps > 100, `sweeps: ${totals.sweeps}`);
+    console.log(`#       driven: ${totals.commands} commands, ${totals.cancellations} cancellations, ${totals.fills} fills, ${totals.sweeps} sweeps, ${totals.selfTrades} self-trades, ${totals.refunds} refunds`);
   });
 });

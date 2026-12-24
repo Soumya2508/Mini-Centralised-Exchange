@@ -28,6 +28,30 @@
  * but an error in the FORMULA ITSELF would be shared. That risk is covered by
  * the hand-calculated settlement tests, not by this.
  *
+ * ── Known limitations, stated rather than discovered ───────────
+ *
+ * 1. **Input-contract validation is not modelled.** The reference takes typed
+ *    arguments, so it cannot reject a prototype-polluted object, an accessor
+ *    property, a JSON number where a string was required, or an oversized
+ *    message. Those are tested against the production path alone
+ *    (test/input-contract.test.ts, test/validate.test.ts). The differential
+ *    harness therefore feeds both sides structurally well-formed commands and
+ *    compares BUSINESS outcomes.
+ *
+ * 2. **Limits are represented independently, not imported.** maxBalance,
+ *    maxSupply, maxQuantity and maxCreditAmount are supplied to the
+ *    constructor as separate fields even where two of them coincide, so a
+ *    change to either side's understanding of a bound shows up as a
+ *    divergence rather than being silently shared. Keeping them separate is
+ *    the point; the duplication is deliberate.
+ *
+ * 3. **Settlement shares its formula** - see the paragraph above.
+ *
+ * 4. **No concurrency, staging or durability.** The reference mutates in
+ *    place and has no notion of a token, a revision or a two-phase commit. It
+ *    cannot check anything about those mechanisms; it checks the financial
+ *    and lifecycle results they are supposed to produce.
+ *
  * Nothing here is imported by production code.
  */
 
@@ -84,9 +108,24 @@ export interface RefMarket {
   baseDecimals: number;
   tickSize: bigint;
   lotSize: bigint;
+  /** Per (account, asset) ceiling on available + locked. */
   maxBalance: bigint;
+  /**
+   * Ceiling on total credited supply per asset. Review 11 found this missing:
+   * the reference enforced the per-account cap but not the aggregate one, so a
+   * workload that credited past it would have diverged without the reference
+   * knowing why. Represented here independently rather than imported.
+   */
+  maxSupply: bigint;
   maxPrice: bigint;
+  /** Ceiling on an order quantity. */
   maxQuantity: bigint;
+  /**
+   * Ceiling on a single credit amount. A separate bound from maxQuantity even
+   * where the two happen to coincide - they constrain different commands, and
+   * conflating them would hide a change to either.
+   */
+  maxCreditAmount: bigint;
 }
 
 export class ReferenceExchange {
@@ -180,10 +219,11 @@ export class ReferenceExchange {
     if (!Number.isSafeInteger(userId) || userId < 1) return { ok: false, code: "INVALID_USER_ID" };
     if (asset !== this.m.base && asset !== this.m.quote) return { ok: false, code: "UNSUPPORTED_ASSET" };
     if (amount <= 0n) return { ok: false, code: "AMOUNT_NOT_POSITIVE" };
-    if (amount > this.m.maxQuantity) return { ok: false, code: "AMOUNT_ABOVE_COMMAND_LIMIT" };
+    if (amount > this.m.maxCreditAmount) return { ok: false, code: "AMOUNT_ABOVE_COMMAND_LIMIT" };
 
     const b = this.balance(userId, asset);
     if (b.available + b.locked + amount > this.m.maxBalance) return { ok: false, code: "BALANCE_LIMIT_EXCEEDED" };
+    if (this.supplyOf(asset) + amount > this.m.maxSupply) return { ok: false, code: "SUPPLY_LIMIT_EXCEEDED" };
 
     const created = this.accounts.has(userId) ? null : userId;
     this.accounts.add(userId);
