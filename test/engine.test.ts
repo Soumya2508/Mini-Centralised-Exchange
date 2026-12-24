@@ -431,7 +431,7 @@ describe("Engine: poisoning and fail-stop", () => {
     assert.equal(e.poisoned, true);
   });
 
-  test("E21. a fault during planning does NOT poison the engine", () => {
+  test("E21. a business rejection does not poison the engine (see E29 for a real planning fault)", () => {
     const e = engine();
     fund(e, ALICE, "USDT", usdt(1_000));
     const before = fingerprint(e);
