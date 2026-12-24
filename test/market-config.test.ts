@@ -166,6 +166,34 @@ describe("the exactness condition", () => {
   });
 });
 
+describe("tick and lot sizes that do not divide the bounds evenly", () => {
+  // tickSize 30000: 30000 * 10000 = 3*10^8, divisible by 10^8, so the
+  // exactness condition holds - but 30000 does not divide MAX_PRICE evenly.
+  const UNEVEN = { ...VALID, tickSize: 30_000n, lotSize: 10_000n } as const;
+
+  test("the configuration is accepted", () => {
+    assert.ok(createMarket(UNEVEN));
+  });
+
+  test("maxAlignedPrice is the largest multiple at or below MAX_PRICE, not MAX_PRICE", () => {
+    const m = createMarket(UNEVEN);
+    assert.equal(m.maxAlignedPrice, (MAX_PRICE / 30_000n) * 30_000n);
+    assert.equal(m.maxAlignedPrice, 999_999_999_999_990_000n);   // hand-computed
+    assert.ok(m.maxAlignedPrice < MAX_PRICE);
+    assert.equal(m.maxAlignedPrice % 30_000n, 0n);
+  });
+
+  test("maxAlignedQuantity divides evenly here, so it equals MAX_QUANTITY", () => {
+    assert.equal(createMarket(UNEVEN).maxAlignedQuantity, MAX_QUANTITY);
+  });
+
+  test("a lot size that does not divide MAX_QUANTITY evenly", () => {
+    const m = createMarket({ ...VALID, tickSize: 10_000n, lotSize: 30_000n });
+    assert.equal(m.maxAlignedQuantity, (MAX_QUANTITY / 30_000n) * 30_000n);
+    assert.ok(m.maxAlignedQuantity < MAX_QUANTITY);
+  });
+});
+
 describe("maximum notional against the balance limit", () => {
   test("rejects a market whose largest possible notional exceeds MAX_BALANCE", () => {
     // baseDecimals 0 means baseScale 1, so the notional is price*quantity with

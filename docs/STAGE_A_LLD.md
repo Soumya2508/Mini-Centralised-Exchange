@@ -1039,6 +1039,25 @@ Conceptual only; each stage is designed and reviewed when reached.
 | **I** | fresh benchmarks |
 | **J** | optional frontend |
 
+**A future API concern, recorded now and deliberately not fixed yet.**
+
+Numeric JSON identifiers lose their original representation before any
+validation can see them. `JSON.parse("9007199254740991.1")` yields the integer
+`9007199254740991`, and `JSON.parse("1.0")` and `JSON.parse("1e2")` yield `1`
+and `100` — all verified. So a caller can send a fractional or
+exponent-notation identifier and our validator will accept the rounded integer,
+because by the time it runs the original text is gone.
+
+This is the same class of problem the canonical-string rule already solves for
+money. The fix, when the HTTP boundary arrives at Stage H, is to accept
+identifiers as canonical integer strings too. Internal identifiers are not
+being redesigned now — inside the process they are allocated by the engine and
+never parsed from text.
+
+Separately, and more importantly: the public API must derive the acting user
+from **authenticated context**, never from a `userId` the client supplies. A
+validated identifier is still an identifier the caller chose.
+
 Constraints carried from the review:
 
 - The **exclusive process lock must exist before** a durable engine is allowed

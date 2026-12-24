@@ -24,7 +24,7 @@
  */
 
 import type { Market, Side } from "./units.js";
-import { MAX_PRICE, MAX_QUANTITY, MAX_FINANCIAL_DIGITS } from "./units.js";
+import { MAX_PRICE, MAX_QUANTITY, MAX_FINANCIAL_DIGITS, snapshotPlainObject } from "./units.js";
 
 // ---------------------------------------------------------------------------
 // Results
@@ -125,7 +125,25 @@ const CREDIT_KEYS = ["kind", "userId", "asset", "amount"] as const;
 const CANONICAL_INTEGER = /^(0|[1-9][0-9]{0,39})$/;
 
 /**
- * Describe an untrusted value for an error message without ever throwing.
+ * Longest fragment of an untrusted value that may appear in a rejection
+ * message. Without this, a megabyte-long invalid asset name or property key
+ * would be echoed back in full - the financial length cap does not cover
+ * those fields.
+ */
+export const MAX_MESSAGE_VALUE_CHARS = 32;
+
+/** At most 64 properties on a command. Well above any legitimate shape. */
+const MAX_COMMAND_KEYS = 64;
+
+function clip(text: string): string {
+  return text.length <= MAX_MESSAGE_VALUE_CHARS
+    ? text
+    : `${text.slice(0, MAX_MESSAGE_VALUE_CHARS)}... (${text.length} chars)`;
+}
+
+/**
+ * Describe an untrusted value for an error message without ever throwing, and
+ * without echoing an unbounded amount of it back.
  *
  * `JSON.stringify` throws a TypeError on a BigInt, and `String()` throws on an
  * object with a null prototype. Either would turn a rejection into an
@@ -134,16 +152,25 @@ const CANONICAL_INTEGER = /^(0|[1-9][0-9]{0,39})$/;
 function describeValue(value: unknown): string {
   const t = typeof value;
   if (value === null) return "null";
-  if (t === "bigint") return `${String(value)}n`;
-  if (t === "symbol") return String(value);
-  if (t === "string") return JSON.stringify(value);
+  if (t === "bigint") return clip(`${String(value)}n`);
+  if (t === "symbol") return clip(String(value));
+  if (t === "string") return clip(JSON.stringify(value));
   if (t === "object" || t === "function") return t;
-  return String(value);
+  return clip(String(value));
 }
 
+/**
+ * Snapshot a command's own enumerable string-keyed properties.
+ *
+ * See the supported input contract in units.ts. Inherited, symbol-keyed and
+ * non-enumerable properties are not read, so a required field present only on
+ * the prototype counts as missing. A key literally named `__proto__`, which
+ * `JSON.parse` can produce, lands here as an ordinary own property and is
+ * therefore caught by the unknown-property check rather than doing anything
+ * to a prototype.
+ */
 function asPlainObject(raw: unknown): Record<string, unknown> | null {
-  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return null;
-  return raw as Record<string, unknown>;
+  return snapshotPlainObject(raw, MAX_COMMAND_KEYS);
 }
 
 function has(o: Record<string, unknown>, key: string): boolean {
@@ -161,7 +188,7 @@ function has(o: Record<string, unknown>, key: string): boolean {
 function checkNoUnknownKeys(o: Record<string, unknown>, allowed: readonly string[]): Rejection | null {
   for (const key of Object.keys(o)) {
     if (!allowed.includes(key)) {
-      return reject("UNKNOWN_PROPERTY", `unexpected property "${key}"`, key);
+      return reject("UNKNOWN_PROPERTY", `unexpected property ${describeValue(key)}`, clip(key));
     }
   }
   return null;
@@ -242,7 +269,7 @@ function readAsset(market: Market, value: unknown): ValidationResult<string> {
     return reject("UNKNOWN_ASSET", `asset must be a string, got ${typeof value}`, "asset");
   }
   if (value !== market.base && value !== market.quote) {
-    return reject("UNKNOWN_ASSET", `asset must be "${market.base}" or "${market.quote}", got "${value}"`, "asset");
+    return reject("UNKNOWN_ASSET", `asset must be "${market.base}" or "${market.quote}", got ${describeValue(value)}`, "asset");
   }
   return accept(value);
 }
@@ -250,7 +277,7 @@ function readAsset(market: Market, value: unknown): ValidationResult<string> {
 function readKind(raw: unknown): ValidationResult<Record<string, unknown>> {
   const o = asPlainObject(raw);
   if (o === null) {
-    return reject("MALFORMED_COMMAND", `command must be a plain object, got ${raw === null ? "null" : Array.isArray(raw) ? "array" : typeof raw}`);
+    return reject("MALFORMED_COMMAND", `command must be an ordinary data object with at most ${MAX_COMMAND_KEYS} properties (see the supported input contract); got ${describeValue(raw)}`);
   }
   if (!has(o, "kind")) {
     return reject("MISSING_FIELD", `missing required field "kind"`, "kind");

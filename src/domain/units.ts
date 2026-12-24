@@ -26,6 +26,69 @@
 export type AssetId = string;
 export type Side = "buy" | "sell";
 
+/**
+ * TRUST BOUNDARY
+ *
+ * `Market` is a structural type, so TypeScript alone cannot prove that a value
+ * of that shape came from `createMarket`. Every function in this module and in
+ * `validate.ts` assumes it did: they rely on the exactness condition and the
+ * notional bound having already been checked, and they do not re-verify them.
+ *
+ * A hand-built object that merely matches the shape is outside the contract
+ * and can produce inexact settlement. The rule is therefore simple and
+ * enforced by convention rather than by a branding framework: a `Market` is
+ * only ever obtained from `createMarket`, and the future `ExchangeEngine` will
+ * construct its own through that factory rather than accepting one from a
+ * caller.
+ */
+
+/**
+ * SUPPORTED INPUT CONTRACT
+ *
+ * Configuration and commands must be ordinary JSON-like data objects: a plain
+ * object literal, or the result of `JSON.parse`. Specifically, the prototype
+ * must be `Object.prototype` or `null`, and only own enumerable string-keyed
+ * properties are read.
+ *
+ * Out of contract, and rejected outright: class instances, `Date`, `Map`, and
+ * anything else whose prototype is neither `Object.prototype` nor `null`. That
+ * includes `Object.create(someObject)`, so **inheritance is handled by
+ * rejecting the object form, not by ignoring inherited fields** - which is the
+ * stricter and simpler rule. Within the contract the question cannot arise,
+ * because an object whose prototype is `Object.prototype` has no inherited
+ * enumerable data properties to confuse matters.
+ *
+ * Symbol-keyed and non-enumerable own properties are not read at all, so a
+ * required field supplied only in one of those forms counts as missing.
+ *
+ * A getter is evaluated exactly once while snapshotting. If it throws, the
+ * input is rejected as malformed. No attempt is made to defend against
+ * arbitrary adversarial JavaScript executing inside our own process - a Proxy
+ * with hostile traps is outside the threat model, because anything able to
+ * install one can already do worse.
+ */
+const MAX_CONFIG_KEYS = 32;
+
+/** Own enumerable string-keyed properties, or null if out of contract. */
+function snapshotPlainObject(raw: unknown, maxKeys: number): Record<string, unknown> | null {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return null;
+  const proto: unknown = Object.getPrototypeOf(raw);
+  if (proto !== Object.prototype && proto !== null) return null;
+  // Null prototype, so a key literally named "__proto__" becomes an ordinary
+  // own property here rather than reassigning the prototype.
+  const out = Object.create(null) as Record<string, unknown>;
+  try {
+    const entries = Object.entries(raw as object);
+    if (entries.length > maxKeys) return null;
+    for (const [k, v] of entries) out[k] = v;
+  } catch {
+    return null;   // a getter threw
+  }
+  return out;
+}
+
+export { snapshotPlainObject };
+
 // ---------------------------------------------------------------------------
 // Bounds
 //
@@ -183,10 +246,14 @@ function readAssetId(value: unknown, field: string): AssetId {
  *         with an invalid or inexact market.
  */
 export function createMarket(input: unknown): Market {
-  if (typeof input !== "object" || input === null || Array.isArray(input)) {
-    throw new MarketConfigError("NOT_AN_OBJECT", "<config>", `must be a plain object, got ${input === null ? "null" : Array.isArray(input) ? "array" : typeof input}`);
+  const o = snapshotPlainObject(input, MAX_CONFIG_KEYS);
+  if (o === null) {
+    throw new MarketConfigError(
+      "NOT_AN_OBJECT", "<config>",
+      `must be an ordinary data object with at most ${MAX_CONFIG_KEYS} properties ` +
+      `(see the supported input contract); got ${input === null ? "null" : Array.isArray(input) ? "array" : typeof input}`,
+    );
   }
-  const o = input as Record<string, unknown>;
 
   const base = readAssetId(o["base"], "base");
   const quote = readAssetId(o["quote"], "quote");

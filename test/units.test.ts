@@ -105,14 +105,32 @@ describe("settle: exactness", () => {
     }
   });
 
+  test("float64 cannot represent 2^53 + 1, and BigInt can", () => {
+    // A direct numerical assertion, not a comparison of formatted strings.
+    const exact = 9_007_199_254_740_993n;          // 2^53 + 1
+    assert.equal(BigInt(Number(exact)), 9_007_199_254_740_992n);
+    assert.notEqual(BigInt(Number(exact)), exact);
+  });
+
+  test("settle returns 2^53 + 1 exactly, which float64 could not", () => {
+    // tickSize 1 and lotSize 10^8 keep the exactness condition satisfied
+    // (1 * 10^8 is divisible by 10^8) while allowing an arbitrary integer
+    // price, so the awkward value can actually be used.
+    const fine = createMarket({
+      base: "BTC", quote: "USDT",
+      baseDecimals: 8, quoteDecimals: 6,
+      tickSize: 1n, lotSize: 100_000_000n,
+    });
+    const price = 9_007_199_254_740_993n;          // 2^53 + 1
+    const got = settle(fine, price, 100_000_000n);
+    assert.equal(got, 9_007_199_254_740_993n);
+    assert.notEqual(got, BigInt(Number(price)));   // float64 would give ...992
+  });
+
   test("precision is preserved far above Number.MAX_SAFE_INTEGER", () => {
-    const p = 10n ** 17n;
-    const q = 10n ** 17n;
-    const got = settle(BTC_USDT, p, q);
+    const got = settle(BTC_USDT, 10n ** 17n, 10n ** 17n);
     assert.equal(got, 10n ** 26n);
     assert.ok(got > BigInt(Number.MAX_SAFE_INTEGER));
-    // The same computation in float64 loses the value entirely.
-    assert.notEqual(got.toString(), String(Number(p) * Number(q) / 1e8));
   });
 });
 
