@@ -1,6 +1,8 @@
 # Stage A — frozen baseline
 
-**Baseline commit:** see the final commit on `main` carrying this file.
+**Baseline commit:** `2785826` — the commit that first carried this file. Later
+commits on `main` add documentation (the PostgreSQL design proposal) and the
+SHA above remains the frozen baseline.
 **Local tag:** `stage-a-baseline` (annotated). The push was refused by this
 session's git proxy with HTTP 403; branch pushes work, tag pushes do not. The
 tag therefore exists locally only and must be pushed from a normal clone:
