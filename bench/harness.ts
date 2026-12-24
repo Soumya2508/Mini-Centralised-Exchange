@@ -69,7 +69,12 @@ export interface Stats {
   readonly maxNs: number;
   readonly stdDevNs: number;
   readonly relativeStdDev: number;
-  readonly opsPerSecond: number;
+  /**
+   * 1 / median latency. An ESTIMATE of what throughput would be if operations
+   * were the only thing happening, not a measurement of throughput. Compare
+   * `measuredThroughputPerSecond` on results that have one.
+   */
+  readonly reciprocalOfMedianLatencyPerSecond: number;
 }
 
 function percentile(sorted: readonly number[], q: number): number {
@@ -99,9 +104,12 @@ function summarise(samplesNs: readonly number[], basis: Stats["percentileBasis"]
     maxNs: sorted[n - 1] as number,
     stdDevNs: sd,
     relativeStdDev: mean > 0 ? sd / mean : 0,
-    // Derived from the MEDIAN, not the mean: on a shared vCPU a few preempted
-    // samples drag the mean somewhere nothing actually ran.
-    opsPerSecond: p50 > 0 ? 1e9 / p50 : 0,
+    // NOT a measured throughput. This is 1 / median latency, which is what a
+    // single operation's cost implies if nothing else ever happened - no
+    // interleaving, no amortisation, no queueing. A real throughput figure
+    // comes from dividing a command count by wall time, and is reported
+    // separately as measuredThroughputPerSecond where it was measured.
+    reciprocalOfMedianLatencyPerSecond: p50 > 0 ? 1e9 / p50 : 0,
   };
 }
 
@@ -113,11 +121,34 @@ export interface BenchmarkResult {
   readonly warmupIterations: number;
   readonly runs: number;
   readonly innerIterations: number;
-  readonly totalDurationMs: number;
-  readonly cpuUserMs: number;
-  readonly cpuSystemMs: number;
-  readonly heapUsedDeltaBytes: number;
+  /**
+   * Wall time for the whole benchmark INCLUDING per-sample setup, which is not
+   * timed into the samples themselves. For a benchmark whose setup is
+   * expensive this is dominated by setup and says nothing about the operation.
+   */
+  readonly totalDurationIncludingSetupMs: number;
+  readonly cpuUserIncludingSetupMs: number;
+  readonly cpuSystemIncludingSetupMs: number;
+  /**
+   * Heap change across the whole benchmark, setup included. In throughput mode
+   * setup allocates state for every sample before timing begins, so this
+   * reflects that allocation rather than the operation's own footprint.
+   */
+  readonly heapUsedDeltaIncludingSetupBytes: number;
   readonly stats: Stats;
+  /**
+   * Every individual timing, nanoseconds, in the order measured. In latency
+   * mode one entry is one operation; in throughput mode one entry is the mean
+   * of one timed run. Preserved so the summary above can be re-derived or
+   * challenged - a median is a claim, these are the evidence for it.
+   */
+  readonly samplesNs: readonly number[];
+  /**
+   * Commands divided by wall time, where that was actually measured. Absent
+   * for component benchmarks, which measure one operation in isolation and so
+   * have no throughput to report.
+   */
+  readonly measuredThroughputPerSecond?: number;
   readonly note?: string;
 }
 
@@ -184,11 +215,12 @@ export function runBenchmark<S>(spec: BenchmarkSpec<S>): BenchmarkResult {
     warmupIterations: warmup,
     runs,
     innerIterations: inner,
-    totalDurationMs: Number(wallEnd - wallStart) / 1e6,
-    cpuUserMs: cpu.user / 1000,
-    cpuSystemMs: cpu.system / 1000,
-    heapUsedDeltaBytes: heapAfter - heapBefore,
+    totalDurationIncludingSetupMs: Number(wallEnd - wallStart) / 1e6,
+    cpuUserIncludingSetupMs: cpu.user / 1000,
+    cpuSystemIncludingSetupMs: cpu.system / 1000,
+    heapUsedDeltaIncludingSetupBytes: heapAfter - heapBefore,
     stats: summarise(samplesNs, mode === "latency" ? "individual operations" : "run means"),
+    samplesNs: Object.freeze([...samplesNs]),
     ...(spec.note === undefined ? {} : { note: spec.note }),
   };
   return result;

@@ -14,6 +14,7 @@ import { settlementBenchmarks } from "./components/settlement.bench.js";
 import { accountsBenchmarks } from "./components/accounts.bench.js";
 import { orderStoreBenchmarks } from "./components/orderstore.bench.js";
 import { orderBookBenchmarks } from "./components/orderbook.bench.js";
+import { engineBenchmarks, reportEngineLine, type EngineBenchmarkResult } from "./engine.bench.js";
 
 function currentCommit(): string {
   try {
@@ -30,6 +31,7 @@ const SUITES: ReadonlyArray<readonly [string, () => BenchmarkResult[]]> = [
   ["accounts", accountsBenchmarks],
   ["orderstore", orderStoreBenchmarks],
   ["orderbook", orderBookBenchmarks],
+  ["engine", engineBenchmarks],
 ];
 
 function main(): void {
@@ -55,7 +57,7 @@ function main(): void {
     let group = "";
     for (const r of results) {
       if (r.group !== group) { group = r.group; console.log(`\n  -- ${group} --`); }
-      console.log(reportLine(r));
+      console.log(r.group === "Engine end-to-end" ? reportEngineLine(r as EngineBenchmarkResult) : reportLine(r));
     }
     console.log("");
     all.push(...results);
@@ -73,7 +75,12 @@ function main(): void {
       "Components measured in isolation. No I/O, no durability, no network, no concurrency, no engine. These are NOT exchange throughput figures.",
       "Single process, single thread, warm JIT. Cold-start and GC-pause behaviour is not characterised.",
       "Throughput-mode benchmarks time a batch and divide, so they report a mean and a spread across runs, not per-operation percentiles. Percentiles appear only for latency-mode benchmarks, where each sample was timed individually.",
-      "Setup allocates state for every sample before timing begins, so throughput-mode heap deltas reflect that allocation, not the operation.",
+      "Metrics named *IncludingSetup cover the whole benchmark, per-sample setup included, and for an expensive setup are dominated by it. The samples themselves exclude setup.",
+      "stats.reciprocalOfMedianLatencyPerSecond is 1 / median latency, an estimate of what throughput would be if operations were the only thing happening. It is NOT a measured throughput. Only results carrying measuredThroughputPerSecond have one.",
+      "samplesNs preserves every individual timing in measurement order, so the summary statistics can be re-derived or challenged independently.",
+      "The OrderBook pre-fix comparison changes more than the validation loop: the frozen baseline also performs different token and record validation, since it accepts a wrapper while the corrected version resolves records from the token. The measured difference is therefore 'the corrected implementation versus the pre-fix one', not 'the Map versus the find' in isolation.",
+      "The balanceOf working-set experiment is CONSISTENT WITH a memory-hierarchy explanation and rules out Map size as the cause. It does not conclusively isolate cache behaviour: no counters were read, and allocation and pointer-chasing effects were not separated.",
+      "Engine end-to-end results are in-process, single-threaded and non-durable. No write-ahead log, database, network or client. They are not client-facing throughput and must not be compared with the previous implementation's durable figures.",
     ],
     results: all,
   }, (_k, v) => (typeof v === "bigint" ? v.toString() : v), 2) + "\n");
