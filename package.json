@@ -3,15 +3,10 @@
   "version": "1.0.0",
   "main": "index.js",
   "scripts": {
+    "clean": "node -e \"require('fs').rmSync('build',{recursive:true,force:true})\"",
     "typecheck": "tsc --noEmit",
     "build": "npm run clean && tsc",
-    "test": "npm run build && node --test 'build/test/*.test.js'",
-    "legacy:dev": "npx tsx src/server.ts",
-    "legacy:test": "tsx src/test/invariants.ts",
-    "legacy:projector": "tsx src/projection/worker.ts",
-    "legacy:readapi": "tsx src/readapi/server.ts",
-    "seed:load": "docker exec -i exchange_postgres psql -U exchange -d db_exchange -f /dev/stdin < db/seed-load.sql",
-    "clean": "node -e \"require('fs').rmSync('build',{recursive:true,force:true})\""
+    "test": "npm run build && node --test 'build/test/*.test.js'"
   },
   "keywords": [],
   "author": "",

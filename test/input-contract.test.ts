@@ -79,18 +79,28 @@ describe("property visibility", () => {
     assert.equal(validateTradingCommand(MARKET, o).ok, true);
   });
 
-  test("a throwing getter rejects rather than propagating", () => {
+  test("a throwing getter is rejected WITHOUT being executed", () => {
+    let executed = false;
     const o = { kind: "place", userId: 1, side: "buy", quantity: "1000000",
-      get price(): string { throw new Error("boom"); } };
+      get price(): string { executed = true; throw new Error("boom"); } };
     assert.equal(rejectionOf(o).code, "MALFORMED_COMMAND");
+    assert.equal(executed, false, "the getter must never run");
   });
 
-  test("a non-throwing getter is read exactly once", () => {
+  test("an innocuous getter is also rejected, and never executed", () => {
+    // Property descriptors are inspected rather than values read, so no
+    // caller-supplied code runs inside the validator at all.
     let reads = 0;
     const o = { kind: "place", userId: 1, side: "buy", quantity: "1000000",
       get price(): string { reads++; return "50000000000"; } };
-    assert.equal(validateTradingCommand(MARKET, o).ok, true);
-    assert.equal(reads, 1);
+    assert.equal(rejectionOf(o).code, "MALFORMED_COMMAND");
+    assert.equal(reads, 0, "the getter must never run");
+  });
+
+  test("a setter-only property is rejected too", () => {
+    const o: Record<string, unknown> = { kind: "place", userId: 1, side: "buy", quantity: "1000000" };
+    Object.defineProperty(o, "price", { set(_v: string) { /* ignored */ }, enumerable: true, configurable: true });
+    assert.equal(rejectionOf(o).code, "MALFORMED_COMMAND");
   });
 });
 
@@ -149,7 +159,9 @@ describe("rejection messages stay bounded", () => {
     const { message } = rejectionOf({ ...PLACE, side: over });
     assert.ok(message !== undefined);
     assert.ok(!message.includes(over));
-    assert.ok(message.includes(`(${over.length + 2} chars)`));   // +2 for the JSON quotes
+    // The raw length is reported, because the value is clipped BEFORE being
+    // serialised rather than serialised in full and trimmed afterwards.
+    assert.ok(message.includes(`(${over.length} chars)`));
   });
 });
 
@@ -239,8 +251,10 @@ describe("market configuration follows the same input contract", () => {
     assert.throws(() => createMarket(child), /NOT_AN_OBJECT/);
   });
 
-  test("a throwing getter in the configuration is rejected", () => {
-    const o = { ...VALID_CFG, get tickSize(): bigint { throw new Error("boom"); } };
+  test("a getter in the configuration is rejected without being executed", () => {
+    let executed = false;
+    const o = { ...VALID_CFG, get tickSize(): bigint { executed = true; throw new Error("boom"); } };
     assert.throws(() => createMarket(o), /NOT_AN_OBJECT/);
+    assert.equal(executed, false, "the getter must never run");
   });
 });

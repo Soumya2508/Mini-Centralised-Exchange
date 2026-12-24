@@ -26,5 +26,6 @@
     "declaration": false,
     "sourceMap": true
   },
-  "include": ["src/domain/**/*.ts", "test/**/*.ts"]
+  "include": ["src/**/*.ts", "test/**/*.ts"],
+  "exclude": ["legacy", "build", "node_modules"]
 }

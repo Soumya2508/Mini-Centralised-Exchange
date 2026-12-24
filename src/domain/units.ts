@@ -61,28 +61,41 @@ export type Side = "buy" | "sell";
  * Symbol-keyed and non-enumerable own properties are not read at all, so a
  * required field supplied only in one of those forms counts as missing.
  *
- * A getter is evaluated exactly once while snapshotting. If it throws, the
- * input is rejected as malformed. No attempt is made to defend against
- * arbitrary adversarial JavaScript executing inside our own process - a Proxy
- * with hostile traps is outside the threat model, because anything able to
- * install one can already do worse.
+ * Accessor properties are rejected, and crucially their getters are **never
+ * executed**. The snapshot reads property *descriptors*, so a getter supplied
+ * by a caller does not get to run arbitrary code inside our process, throw
+ * from inside our validator, or return a different value on a second read.
+ *
+ * No attempt is made to defend against arbitrary adversarial JavaScript
+ * running in this process - a Proxy with hostile traps is outside the threat
+ * model, because anything able to install one can already do worse.
  */
 const MAX_CONFIG_KEYS = 32;
 
-/** Own enumerable string-keyed properties, or null if out of contract. */
+/**
+ * Own enumerable string-keyed DATA properties, or null if out of contract.
+ *
+ * `Object.keys` lists keys without reading any value, and the descriptor check
+ * distinguishes a data property from an accessor without invoking one. That is
+ * why no `try`/`catch` is needed here: nothing user-supplied is executed.
+ */
 function snapshotPlainObject(raw: unknown, maxKeys: number): Record<string, unknown> | null {
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return null;
   const proto: unknown = Object.getPrototypeOf(raw);
   if (proto !== Object.prototype && proto !== null) return null;
+
+  // One string array, not an array of key/value pairs - and no values read.
+  const keys = Object.keys(raw);
+  if (keys.length > maxKeys) return null;
+
   // Null prototype, so a key literally named "__proto__" becomes an ordinary
   // own property here rather than reassigning the prototype.
   const out = Object.create(null) as Record<string, unknown>;
-  try {
-    const entries = Object.entries(raw as object);
-    if (entries.length > maxKeys) return null;
-    for (const [k, v] of entries) out[k] = v;
-  } catch {
-    return null;   // a getter threw
+  for (const key of keys) {
+    const d = Object.getOwnPropertyDescriptor(raw, key);
+    if (d === undefined) return null;
+    if (!("value" in d)) return null;   // accessor: rejected, getter not run
+    out[key] = d.value;
   }
   return out;
 }

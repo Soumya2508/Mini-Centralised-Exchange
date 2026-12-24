@@ -154,7 +154,14 @@ function describeValue(value: unknown): string {
   if (value === null) return "null";
   if (t === "bigint") return clip(`${String(value)}n`);
   if (t === "symbol") return clip(String(value));
-  if (t === "string") return clip(JSON.stringify(value));
+  if (t === "string") {
+    // Clip FIRST. Serialising a 100,000-character value and then trimming the
+    // result would still have allocated the whole thing.
+    const s = value as string;
+    return s.length <= MAX_MESSAGE_VALUE_CHARS
+      ? JSON.stringify(s)
+      : `${JSON.stringify(s.slice(0, MAX_MESSAGE_VALUE_CHARS))}... (${s.length} chars)`;
+  }
   if (t === "object" || t === "function") return t;
   return clip(String(value));
 }
