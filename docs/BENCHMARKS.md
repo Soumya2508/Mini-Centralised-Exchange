@@ -502,3 +502,144 @@ pre-populated variants, not explained by warm-up. Per review 11 it has **not**
 been investigated further and the scenario is no longer run — the pre-populated
 variants are the meaningful comparison. The observation is preserved in Part 2
 above as an unresolved measurement, not as a finding.
+
+---
+
+# Part 4 — PostgreSQL baseline (Stage B)
+
+Run E, commit `c850c71`. PostgreSQL 16.15, `fsync=on` throughout,
+`wal_level=replica`, `full_page_writes=on`, `wal_sync_method=fdatasync`,
+`shared_buffers=128MB`, data directory on the container filesystem. Same
+2 vCPU Xeon as every earlier run. 28 scenarios, 2 runs each, 33,280 preserved
+samples, raw at `bench/results/pg-c850c71-*.json`.
+
+## A measurement bug the benchmark found
+
+The first run reported round trips per command rising from 7.4 at one
+connection to **80.7 at sixteen** — for work that is identical per command.
+The counter was instance-level: each command snapshotted it before and
+subtracted after, so with concurrent commands interleaving every one absorbed
+the others' queries. The sequential figures were right and the concurrent ones
+were noise. Fixed to a per-command counter; it now reads a flat **7.4 at every
+concurrency level**, which is what it should always have said.
+
+This is the hazard the review named — claiming a round-trip count the driver
+does not demonstrate. The claim was wrong, the benchmark caught it, and the
+corrected figure is reported.
+
+## What durability costs — sequential
+
+| scenario | sync=on | sync=off | ratio | txn p50 on / off |
+|---|---:|---:|---:|---:|
+| non-crossing placement, 1,000 resting | 397 cmd/s | 639 | 1.61x | 2.57 / 1.57 ms |
+| non-crossing placement, 10,000 resting | 479 | 516 | 1.08x | 1.96 / 1.83 ms |
+| single-maker execution | 388 | 466 | 1.20x | 2.39 / 2.15 ms |
+| sweep consuming 25 makers | 437 | 529 | 1.21x | 2.19 / 1.90 ms |
+| cancellation | 497 | 618 | 1.24x | 1.96 / 1.63 ms |
+| administrative credit | 738 | 1,153 | 1.56x | 1.27 / 0.93 ms |
+| business rejection | 2,538 | 2,481 | **0.98x** | — |
+| mixed workload, 1,000 resting | 439 | 495 | 1.13x | 2.44 / 2.08 ms |
+| placement, 20,000 historical orders | 460 | 517 | 1.13x | 2.30 / 1.81 ms |
+
+Waiting for the WAL flush costs 8% to 61%, clustering around 15–25% on trading
+commands. The rejection row is the control: a refused command rolls back and
+commits nothing, so durability costs it nothing (0.98x is noise), and that it
+came out at ~1.0 is evidence the two configurations differ in the way claimed
+and not in some other way.
+
+**`synchronous_commit = off` is not an in-memory engine.** WAL is still
+written and persistent state is still managed; the flush is simply not waited
+for. Recent acknowledged commits can be lost after a crash. And
+`synchronous_commit = on` is not "one physical fsync per transaction" — but see
+below for why that matters less here than it normally would.
+
+## What the global gate costs — concurrency
+
+Mixed workload, 1,000 resting orders, identical seed:
+
+| connections | sync=on cmd/s | sync=off cmd/s | trips/accepted | gate wait p50 | gate p99 | txn p50 |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 433 | 471 | 7.4 | 0.17 ms | 0.52 ms | 2.40 ms |
+| 2 | 400 | 456 | 7.4 | 2.72 ms | 6.45 ms | 5.85 ms |
+| 4 | 437 | 408 | 7.4 | 6.63 ms | 19.73 ms | 9.42 ms |
+| 8 | 393 | 416 | 7.4 | 16.38 ms | 50.61 ms | 19.62 ms |
+| 16 | 355 | 433 | 7.3 | 38.35 ms | 137.44 ms | 42.48 ms |
+
+**Concurrency buys nothing, and this was predicted.** Throughput is flat to
+mildly declining from 1 to 16 connections — 433 down to 355 at `sync=on` —
+while latency grows almost exactly linearly with connection count: the gate
+wait roughly doubles per doubling of clients (0.17, 2.72, 6.63, 16.38, 38.35
+ms). At sixteen connections the gate wait is 38 ms of a 42 ms transaction:
+**about 90% of each command's life is spent queueing behind the other fifteen**,
+for roughly 2 ms of actual work.
+
+That is textbook serialisation, and it is the cost the design proposal named in
+advance: keeping gapless identifiers means every transaction takes a
+row-exclusive lock on one row, so the concurrent configuration is concurrent
+only in its validate phase. The proposal said this should be predicted rather
+than discovered and explained away. It was predicted; here it is measured.
+
+**The gate also defeats group commit.** PostgreSQL amortises WAL flushes across
+transactions that commit at the same moment — but with the gate held, no two
+exchange transactions ever commit concurrently, so there is nothing to
+amortise. The usual expectation that `synchronous_commit = on` gets cheaper
+per transaction as concurrency rises does not hold for this architecture. The
+on/off gap at 16 connections (433 vs 355) does not resolve cleanly in two runs
+and is not claimed as a finding.
+
+## Latency by operation category, sequential, `sync=on`
+
+| category | p50 | p99 |
+|---|---:|---:|
+| business rejection | 339 us | 1.26 ms |
+| administrative credit | 1.13 ms | 2.76 ms |
+| cancellation | 1.60 ms | 3.16 ms |
+| non-crossing placement | 1.88 ms | 4.50 ms |
+| single-maker execution | 2.56 ms | 5.44 ms |
+| multi-maker execution (25 makers) | 4.21 ms | 8.59 ms |
+
+The ordering is sensible and matches Stage A's shape: refusal cheapest, then
+credit, cancellation, resting placement, one fill, a sweep. A refusal is about
+**7x** cheaper than a resting placement, because it stops before the write
+phase entirely.
+
+## Against Stage A — what can and cannot be compared
+
+| | Stage A in-memory | PostgreSQL `sync=off` | PostgreSQL `sync=on` |
+|---|---:|---:|---:|
+| non-crossing placement p50 | 8.17 us | ~1.8 ms | ~1.9 ms |
+| mixed workload | ~56,000 cmd/s | 495 cmd/s | 439 cmd/s |
+| durability | none | WAL written, flush not awaited | WAL flushed before ack |
+
+Roughly **230x** on latency and **110x** on throughput. Two cautions on reading
+that:
+
+1. **These are not equivalent architectures.** Stage A loses everything on
+   process exit. Even `sync=off` PostgreSQL survives a process exit, and
+   `sync=on` survives a crash. The comparison measures what a
+   database-authoritative design costs, not what durability costs; the
+   `sync=on` versus `sync=off` column is the durability question, and it is a
+   15–25% effect, not a 100x one.
+2. **The gap is dominated by round trips, not by PostgreSQL.** Each command
+   makes 7.4 driver round trips over a Unix socket. At roughly 0.2–0.3 ms each
+   that is most of the 2 ms. A design that pushed matching into PL/pgSQL would
+   trade those round trips for a third implementation of the matching rules to
+   verify — a trade the design proposal declined deliberately, and this is its
+   price.
+
+The historical implementation's 181 ord/s figure is **not** compared with any
+of this.
+
+## Limitations
+
+- Two runs per scenario. Throughput on this container varied 10–90% between
+  identical runs in the Stage A suites, and nothing here suggests it is
+  steadier; treat single figures as order-of-magnitude.
+- Figures are specific to this schema, this gate design, this hardware and
+  this PostgreSQL configuration. They **do not generalize to all PostgreSQL
+  architectures** — a design without a global gate would behave completely
+  differently under concurrency.
+- The data directory is on the container filesystem, not a dedicated or
+  characterised disk. Absolute flush costs reflect that.
+- Round trips are counted per accepted command. A rejected command is cheaper
+  and is excluded from that average; its latency appears in its own bucket.
