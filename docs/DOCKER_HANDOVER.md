@@ -52,9 +52,13 @@ verified, and fix only genuine deployment defects.
 
 ### Step 0 — check out the exact commit
 
+The commit to verify is **`9efd14b`** on `main` of
+`github.com/Soumya2508/Mini-Centralised-Exchange`.
+
 ```bash
 git fetch --all
-git log --oneline -1          # expect the commit named in the owner's message
+git checkout 9efd14b        # or: git switch main && git pull
+git log --oneline -1          # expect 9efd14b (or later on main)
 git status --short            # expect a clean tree
 ```
 
