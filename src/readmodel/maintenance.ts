@@ -49,8 +49,23 @@ export class MaintenanceLockError extends Error {
 export class ProjectorLease {
   #client: pg.PoolClient | null;
   #released = false;
+  #failed: Error | null = null;
+  readonly #onError: (error: Error) => void;
 
-  public constructor(client: pg.PoolClient) { this.#client = client; }
+  public constructor(client: pg.PoolClient) {
+    this.#client = client;
+    // A CHECKED-OUT client emits 'error' on its own, and an unhandled 'error'
+    // event terminates the process. The pool's handler covers idle clients
+    // only, so without this the projector crashed outright when PostgreSQL
+    // shut down - "terminating connection due to administrator command" came
+    // through as an unhandled event. Closing a pool never reproduces that,
+    // which is why it took an actual server stop to find.
+    this.#onError = (error: Error): void => { this.#failed = error; };
+    client.on("error", this.#onError);
+  }
+
+  /** The error that killed this lease's connection, if any. */
+  public get failure(): Error | null { return this.#failed; }
 
   public get held(): boolean { return !this.#released && this.#client !== null; }
 
@@ -61,6 +76,7 @@ export class ProjectorLease {
     const client = this.#client;
     this.#client = null;
     if (client === null) return;
+    client.removeListener("error", this.#onError);
     try {
       await client.query("SET statement_timeout = 0");
       await client.query("SELECT pg_advisory_unlock_shared($1)", [MAINTENANCE_LOCK]);
@@ -110,6 +126,9 @@ export async function acquireProjectorLease(
  */
 export async function acquireRebuildLock(db: Database): Promise<() => Promise<void>> {
   const client = await db.pool.connect();
+  // As above: a checked-out client's 'error' event is fatal if unhandled.
+  const onError = (): void => { /* recorded by the caller's next query failing */ };
+  client.on("error", onError);
   let locked = false;
   try {
     const got = await client.query("SELECT pg_try_advisory_lock($1) AS locked", [MAINTENANCE_LOCK]);
@@ -122,6 +141,7 @@ export async function acquireRebuildLock(db: Database): Promise<() => Promise<vo
       );
     }
     return async (): Promise<void> => {
+      client.removeListener("error", onError);
       try {
         await client.query("SELECT pg_advisory_unlock($1)", [MAINTENANCE_LOCK]);
       } catch {
@@ -134,6 +154,7 @@ export async function acquireRebuildLock(db: Database): Promise<() => Promise<vo
     if (locked) {
       try { await client.query("SELECT pg_advisory_unlock($1)", [MAINTENANCE_LOCK]); } catch { /* gone */ }
     }
+    client.removeListener("error", onError);
     client.release();
     throw error;
   }

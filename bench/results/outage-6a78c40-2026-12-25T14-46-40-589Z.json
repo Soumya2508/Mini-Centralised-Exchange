@@ -1,0 +1,28 @@
+{
+  "experiment": "actual PostgreSQL server stop",
+  "commit": "6a78c40",
+  "acceptedBeforeOutage": 500,
+  "acceptedDuringOutage": 1000,
+  "acceptedAfterOutage": 500,
+  "durationDuringOutageMs": 94,
+  "projectorFailuresDuringOutage": 0,
+  "projectorExitedDuringOutage": true,
+  "writerBoundaryAtEnd": 2003,
+  "projectionFinalDecisionSeq": 2003,
+  "tradesProjected": 2000,
+  "tradesExpected": 2000,
+  "catchUpMs": 316,
+  "exactCatchUp": true,
+  "sampleErrors": [
+    "node:events:497",
+    "throw er; // Unhandled 'error' event",
+    "^",
+    "error: terminating connection due to administrator command",
+    "at parseErrorMessage (/home/claude/mini-centralised-exchange/node_modules/pg-protocol/dist/parser.js:306:11)",
+    "at Parser.handlePacket (/home/claude/mini-centralised-exchange/node_modules/pg-protocol/dist/parser.js:143:27)",
+    "at Parser.parse (/home/claude/mini-centralised-exchange/node_modules/pg-protocol/dist/parser.js:37:38)",
+    "at Socket.<anonymous> (/home/claude/mini-centralised-exchange/node_modules/pg-protocol/dist/index.js:12:42)"
+  ],
+  "projectorStderrBytes": 2117,
+  "projectorStderrHead": "node:events:497\n      throw er; // Unhandled 'error' event\n      ^\n\nerror: terminating connection due to administrator command\n    at parseErrorMessage (/home/claude/mini-centralised-exchange/node_modules/pg-protocol/dist/parser.js:306:11)\n    at Parser.handlePacket (/home/claude/mini-centralised-exchange/node_modules/pg-protocol/dist/parser.js:143:27)\n    at Parser.parse (/home/claude/mini-centralised-exchange/node_modules/pg-protocol/dist/parser.js:37:38)\n    at Socket.<anonymous> (/home/claude/mini-centralised-exchange/node_modules/pg-protocol/dist/index.js:12:42)\n    at Socket.emit (node:events:519:28)\n    at addChunk (node:internal/streams/readable:561:12)\n    at readableAddChunkPushByteMode (node:internal/streams/readable:512:3)\n    at Readable.push (node:internal/streams/readable:392:5)\n    at Pipe.onStreamRead (node:internal/stream_base_commons:189:23)\nEmitted 'error' event on Client instance at:\n    at Client._handleErrorEvent (/home/claude/mini-centralised-exchange/node_modules/pg/lib/client.js:422:10)\n    at Client._handleErrorMessage (/home/claude/mini-centralised-exchange/node_modules/pg/lib/client.js:433:12)\n    at Connection.emit (node:events:519:28)\n    at /home/claude/mini-centralised-exchange/node_modules/pg/lib/connection.js:143:12\n    at Parser.parse (/home/claude/mini-centralised-exchange/node_modules/pg-protocol/dist/parser.js:38:17)\n    at Socket.<anonymous> (/home/claude/mini-centralised-exchange/node_modules/pg-protocol/dist/index.js:12:42)\n    at Socket.emit (node:events:519:28)\n    at addChunk (node:internal/streams/readable:561:12)\n    at readableAddChunkPushByteMode (node:internal/streams/readable:512:3)\n    at Readable.push (node:internal/streams/readable:392:5) {\n  length: 116,\n  severity: 'FATAL',\n  code: '57P01',\n  detail: undefined,\n  hint: undefined,\n  position: undefined,\n  internalPosition: undefined,\n  internalQuery: undefined,\n  where: undefined,\n  schema: undefined,\n  table: undefined,\n  column: undefined,\n  dataType: undefine"
+}

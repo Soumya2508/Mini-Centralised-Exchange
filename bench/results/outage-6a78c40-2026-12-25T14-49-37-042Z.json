@@ -1,0 +1,30 @@
+{
+  "experiment": "actual PostgreSQL server stop",
+  "commit": "6a78c40",
+  "acceptedBeforeOutage": 500,
+  "acceptedDuringShortOutage": 300,
+  "shortOutageSurvivedWithoutRestart": true,
+  "acceptedDuringOutage": 1000,
+  "acceptedAfterOutage": 500,
+  "durationDuringOutageMs": 98,
+  "projectorFailuresDuringOutage": 29,
+  "projectorExitedDuringOutage": true,
+  "writerBoundaryAtEnd": 2303,
+  "projectionFinalDecisionSeq": 2303,
+  "tradesProjected": 2300,
+  "tradesExpected": 2300,
+  "catchUpMs": 314,
+  "exactCatchUp": true,
+  "sampleErrors": [
+    "{\"error\":\"connect ENOENT /tmp/pgrun/.s.PGSQL.5433\",\"consecutive\":1}",
+    "{\"error\":\"query failed: connect ENOENT /tmp/pgrun/.s.PGSQL.5433\",\"consecutive\":2}",
+    "{\"error\":\"query failed: connect ENOENT /tmp/pgrun/.s.PGSQL.5433\",\"consecutive\":3}",
+    "{\"error\":\"query failed: connect ENOENT /tmp/pgrun/.s.PGSQL.5433\",\"consecutive\":4}",
+    "{\"error\":\"query failed: connect ENOENT /tmp/pgrun/.s.PGSQL.5433\",\"consecutive\":5}",
+    "{\"error\":\"query failed: connect ENOENT /tmp/pgrun/.s.PGSQL.5433\",\"consecutive\":6}",
+    "{\"error\":\"query failed: connect ENOENT /tmp/pgrun/.s.PGSQL.5433\",\"consecutive\":7}",
+    "{\"error\":\"connect ENOENT /tmp/pgrun/.s.PGSQL.5433\",\"consecutive\":1}"
+  ],
+  "projectorStderrBytes": 2346,
+  "projectorStderrHead": "{\"error\":\"connect ENOENT /tmp/pgrun/.s.PGSQL.5433\",\"consecutive\":1}\n{\"error\":\"query failed: connect ENOENT /tmp/pgrun/.s.PGSQL.5433\",\"consecutive\":2}\n{\"error\":\"query failed: connect ENOENT /tmp/pgrun/.s.PGSQL.5433\",\"consecutive\":3}\n{\"error\":\"query failed: connect ENOENT /tmp/pgrun/.s.PGSQL.5433\",\"consecutive\":4}\n{\"error\":\"query failed: connect ENOENT /tmp/pgrun/.s.PGSQL.5433\",\"consecutive\":5}\n{\"error\":\"query failed: connect ENOENT /tmp/pgrun/.s.PGSQL.5433\",\"consecutive\":6}\n{\"error\":\"query failed: connect ENOENT /tmp/pgrun/.s.PGSQL.5433\",\"consecutive\":7}\n{\"error\":\"connect ENOENT /tmp/pgrun/.s.PGSQL.5433\",\"consecutive\":1}\n{\"error\":\"query failed: connect ENOENT /tmp/pgrun/.s.PGSQL.5433\",\"consecutive\":2}\n{\"error\":\"query failed: connect ENOENT /tmp/pgrun/.s.PGSQL.5433\",\"consecutive\":3}\n{\"error\":\"query failed: connect ENOENT /tmp/pgrun/.s.PGSQL.5433\",\"consecutive\":4}\n{\"error\":\"query failed: connect ENOENT /tmp/pgrun/.s.PGSQL.5433\",\"consecutive\":5}\n{\"error\":\"query failed: connect ENOENT /tmp/pgrun/.s.PGSQL.5433\",\"consecutive\":6}\n{\"error\":\"query failed: connect ENOENT /tmp/pgrun/.s.PGSQL.5433\",\"consecutive\":7}\n{\"error\":\"query failed: connect ENOENT /tmp/pgrun/.s.PGSQL.5433\",\"consecutive\":8}\n{\"error\":\"query failed: connect ENOENT /tmp/pgrun/.s.PGSQL.5433\",\"consecutive\":9}\n{\"error\":\"query failed: connect ENOENT /tmp/pgrun/.s.PGSQL.5433\",\"consecutive\":10}\n{\"error\":\"query failed: connect ENOENT /tmp/pgrun/.s.PGSQL.5433\",\"consecutive\":11}\n{\"error\":\"query failed: connect ENOENT /tmp/pgrun/.s.PGSQL.5433\",\"consecutive\":12}\n{\"error\":\"query failed: connect ENOENT /tmp/pgrun/.s.PGSQL.5433\",\"consecutive\":13}\n{\"error\":\"query failed: connect ENOENT /tmp/pgrun/.s.PGSQL.5433\",\"consecutive\":14}\n{\"error\":\"query failed: connect ENOENT /tmp/pgrun/.s.PGSQL.5433\",\"consecutive\":15}\n{\"error\":\"query failed: connect ENOENT /tmp/pgrun/.s.PGSQL.5433\",\"consecutive\":16}\n{\"error\":\"query failed: connect ENOENT /tmp/pgrun/.s.PGSQL.5433\",\"consecutive\":17}\n{\"error\":\"query failed: connect ENOENT /tmp/pgrun/.s"
+}

@@ -18,7 +18,8 @@
     "bench:gc": "npm run build && node build/bench/gcrun.js",
     "bench:snap": "npm run build && node build/bench/snaprun.js",
     "bench:proj": "npm run build && node build/bench/projrun.js",
-    "bench:iso": "npm run build && node build/bench/isorun.js"
+    "bench:iso": "npm run build && node build/bench/isorun.js",
+    "experiment:outage": "npm run build && node build/experiments/pg-outage.js"
   },
   "keywords": [],
   "author": "",

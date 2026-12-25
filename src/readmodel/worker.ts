@@ -72,6 +72,29 @@ export interface WorkerStats {
   readonly lagDecisions: number;
 }
 
+/**
+ * Whether an error is a connection-level failure rather than a decision about
+ * the data.
+ *
+ * Matched on the driver's own codes and messages, because these arrive as
+ * plain Errors from the socket layer rather than as the typed faults the
+ * transaction helper produces.
+ */
+function isConnectionFailure(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  const code = (error as { code?: unknown }).code;
+  if (typeof code === "string") {
+    if (["ECONNREFUSED", "ENOTFOUND", "ENOENT", "EPIPE", "ECONNRESET", "ETIMEDOUT", "EHOSTUNREACH"]
+      .includes(code)) {
+      return true;
+    }
+    // PostgreSQL class 57 covers operator intervention, including shutdown.
+    if (/^57P0[123]$/.test(code) || code === "08006" || code === "08003" || code === "08001") return true;
+  }
+  return /connection terminated|connection refused|server closed the connection|terminating connection|Client has encountered a connection error|timeout exceeded when trying to connect/i
+    .test(error.message);
+}
+
 const DEFAULT_POLL_MS = 25;
 const DEFAULT_MAX_BACKOFF_MS = 2_000;
 const DEFAULT_MAX_ERRORS = 20;
@@ -149,6 +172,11 @@ export class ProjectionWorker {
     // same batch will fail the same way.
     if (error instanceof ConfirmedRollback) return "fatal";
     if (error instanceof DatabaseFault) return "transient";
+    // A failure to CONNECT is transient and does not arrive wrapped: it
+    // happens while acquiring a client, before any transaction exists. An
+    // actual server stop produced "connect ENOENT .../.s.PGSQL.5433", which
+    // was classified fatal and fail-stopped the worker after one attempt.
+    if (isConnectionFailure(error)) return "transient";
     return "fatal";
   }
 

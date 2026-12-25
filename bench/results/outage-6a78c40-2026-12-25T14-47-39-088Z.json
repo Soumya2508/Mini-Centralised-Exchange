@@ -1,0 +1,22 @@
+{
+  "experiment": "actual PostgreSQL server stop",
+  "commit": "6a78c40",
+  "acceptedBeforeOutage": 500,
+  "acceptedDuringOutage": 1000,
+  "acceptedAfterOutage": 500,
+  "durationDuringOutageMs": 88,
+  "projectorFailuresDuringOutage": 2,
+  "projectorExitedDuringOutage": true,
+  "writerBoundaryAtEnd": 2003,
+  "projectionFinalDecisionSeq": 2003,
+  "tradesProjected": 2000,
+  "tradesExpected": 2000,
+  "catchUpMs": 311,
+  "exactCatchUp": true,
+  "sampleErrors": [
+    "{\"error\":\"connect ENOENT /tmp/pgrun/.s.PGSQL.5433\",\"consecutive\":1}",
+    "{\"fatal\":\"connect ENOENT /tmp/pgrun/.s.PGSQL.5433\"}"
+  ],
+  "projectorStderrBytes": 120,
+  "projectorStderrHead": "{\"error\":\"connect ENOENT /tmp/pgrun/.s.PGSQL.5433\",\"consecutive\":1}\n{\"fatal\":\"connect ENOENT /tmp/pgrun/.s.PGSQL.5433\"}\n"
+}
