@@ -24,6 +24,7 @@ import type { OrderRecord } from "../state/OrderStore.js";
 
 import { Journal, WalRecoveryError } from "./journal.js";
 import { logExists } from "./scanner.js";
+import { reachCrash } from "./crashpoints.js";
 import { checkRecordSemantics, checkRejectionSemantics } from "./semantics.js";
 import {
   decodeSnapshot, listSnapshots, publishSnapshot, pruneSnapshots, walPrefixDigest,
@@ -332,6 +333,7 @@ export class DurableExchange {
       this.#snapshotFailures.push(error instanceof Error ? error.message : String(error));
       return null;
     }
+    reachCrash("snapshotCaptured");
     const pauseMs = Date.now() - startedAt;
 
     try {

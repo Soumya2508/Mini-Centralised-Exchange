@@ -33,7 +33,15 @@ export type CrashPoint =
   /** Group commit: the barrier returned but nothing has been acknowledged yet. */
   | "afterSyncBeforePublish"
   /** Group commit: one batch published, the next not yet begun. */
-  | "betweenBatches";
+  | "betweenBatches"
+  /** Snapshot: state captured and serialized, nothing written yet. */
+  | "snapshotCaptured"
+  /** Snapshot: the temporary file is fsynced but not renamed. */
+  | "snapshotSyncedBeforeRename"
+  /** Snapshot: renamed, the directory not yet fsynced. */
+  | "snapshotRenamedBeforeDirSync"
+  /** Snapshot: fully published. */
+  | "snapshotPublished";
 
 /**
  * One armed point for the whole process, rather than one per object.

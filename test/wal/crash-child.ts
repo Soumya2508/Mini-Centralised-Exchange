@@ -45,6 +45,25 @@ async function main(): Promise<void> {
     return;
   }
 
+  if (phase === "snapshot") {
+    await x.submitAdmin({ command: { kind: "credit", userId: 3, asset: "USDT", amount: "50000000000" } });
+    await x.submit({ command: { kind: "place", userId: 3, side: "buy", price: "70000000", quantity: "5000000" } });
+    const acknowledged = x.watermarks().publishedSeq;
+    if (point !== "none") {
+      armCrash(point as CrashPoint, () => {
+        say({ reached: point, acknowledged });
+        process.kill(process.pid, "SIGKILL");
+        const until = Date.now() + 5_000;
+        while (Date.now() < until) { /* spin until the kernel stops us */ }
+      });
+    }
+    const snap = await x.snapshot();
+    // Reached only when the crash point was never hit.
+    say({ phase: "snapshot", snapshot: snap, acknowledged, published: x.watermarks().publishedSeq });
+    await x.shutdown();
+    return;
+  }
+
   if (phase === "batch") {
     // Several decisions in one batch, so a crash can land mid-construction,
     // after several complete appends, or around the barrier.

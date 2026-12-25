@@ -30,6 +30,7 @@ import type { AuthorityDomain } from "../queue/identity.js";
 
 import { checksum, encodeFrame, decodeFrame } from "./format.js";
 import { scanIncrementally } from "./incremental.js";
+import { reachCrash } from "./crashpoints.js";
 import { syncDirectory } from "./lock.js";
 import { LOG_FILENAME } from "./writer.js";
 
@@ -285,8 +286,11 @@ export function publishSnapshot(walDirectory: string, contents: SnapshotContents
     fs.fsyncSync(fd);
     fs.closeSync(fd);
     fd = null;
+    reachCrash("snapshotSyncedBeforeRename");
     fs.renameSync(tempPath, finalPath);
+    reachCrash("snapshotRenamedBeforeDirSync");
     syncDirectory(dir);                     // the new name must survive
+    reachCrash("snapshotPublished");
     return { path: finalPath, bytes: frame.length };
   } catch (error) {
     if (fd !== null) { try { fs.closeSync(fd); } catch { /* already gone */ } }
