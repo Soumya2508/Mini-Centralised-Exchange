@@ -50,7 +50,7 @@ import type { ResolvedTransaction, Counters } from "../engine/Planner.js";
 import type { BalanceView, UserId } from "../state/Accounts.js";
 import type { OrderRecord } from "../state/OrderStore.js";
 import type { LevelView } from "../state/OrderBook.js";
-import type { Market, Side } from "../domain/units.js";
+import { snapshotPlainObject, type Market, type Side } from "../domain/units.js";
 import { RingQueue } from "./RingQueue.js";
 import {
   canonicalIdentity, rebuildRaw, scopeKey, IdempotencyKeyError,
@@ -73,6 +73,8 @@ export interface SubmissionInvalid {
   readonly status: "invalid";
   readonly code: string;
   readonly message: string;
+  /** Always false: a pre-admission refusal is not a retry of anything. */
+  readonly duplicate: boolean;
 }
 
 /** Refused BEFORE admission: no room. Nothing was executed or allocated. */
@@ -80,6 +82,8 @@ export interface SubmissionQueueFull {
   readonly status: "queue-full";
   readonly code: "QUEUE_FULL";
   readonly message: string;
+  /** Always false: a pre-admission refusal is not a retry of anything. */
+  readonly duplicate: boolean;
 }
 
 /** Refused BEFORE admission: the registry cannot take a new key. */
@@ -87,6 +91,8 @@ export interface SubmissionRegistryFull {
   readonly status: "registry-full";
   readonly code: "IDEMPOTENCY_REGISTRY_FULL";
   readonly message: string;
+  /** Always false: a pre-admission refusal is not a retry of anything. */
+  readonly duplicate: boolean;
 }
 
 /** The key exists but names a different command. */
@@ -94,6 +100,8 @@ export interface SubmissionConflict {
   readonly status: "idempotency-conflict";
   readonly code: "IDEMPOTENCY_CONFLICT";
   readonly message: string;
+  /** Always false: a pre-admission refusal is not a retry of anything. */
+  readonly duplicate: boolean;
 }
 
 /** Admitted, executed, and legitimately refused by the exchange. */
@@ -112,10 +120,17 @@ export interface SubmissionInternal {
   readonly duplicate: boolean;
 }
 
-/** The engine is poisoned, or became so. */
+/**
+ * The engine is poisoned, or became so.
+ *
+ * `ENGINE_POISONED` is the engine's own declared poisoning. `ENGINE_THREW` is
+ * the bus fail-stopping because the engine threw instead of returning an
+ * outcome: the throw may have come from anywhere in the mutation path, so
+ * whether state changed is unknown and NO rollback is claimed.
+ */
 export interface SubmissionPoisoned {
   readonly status: "poisoned";
-  readonly code: "ENGINE_POISONED";
+  readonly code: "ENGINE_POISONED" | "ENGINE_THREW";
   readonly message: string;
   readonly duplicate: boolean;
 }
@@ -125,6 +140,8 @@ export interface SubmissionShuttingDown {
   readonly status: "shutting-down";
   readonly code: "BUS_SHUTTING_DOWN";
   readonly message: string;
+  /** Always false: a pre-admission refusal is not a retry of anything. */
+  readonly duplicate: boolean;
 }
 
 export type SubmissionOutcome =
@@ -158,7 +175,18 @@ export interface ExecutionSample {
   readonly trades: number;
 }
 
+export interface ExecutionLogEntry {
+  readonly kind: string;
+  readonly status: SubmissionOutcome["status"];
+}
+
 export interface BusOptions {
+  /**
+   * Keep the most recent N executions for diagnostic comparison. 0 (the
+   * default) keeps none. Bounded and opt-in because an unbounded log grows by
+   * one entry per command for the life of the process.
+   */
+  readonly executionLogCapacity?: number;
   /**
    * Opt-in timing. Three `hrtime.bigint()` reads per command are not free, so
    * they are taken ONLY when an observer is present - without one the hot path
@@ -188,6 +216,11 @@ export interface BusStats {
   readonly refusedBeforeAdmission: number;
   readonly shuttingDown: boolean;
   readonly poisoned: boolean;
+  /** The bus stopped because the engine threw; consistency is unproven. */
+  readonly failStopped: boolean;
+  /** Observer calls that threw. Telemetry failures never affect execution. */
+  readonly observerFailures: number;
+  readonly executionLogSize: number;
 }
 
 // ---------------------------------------------------------------------------
@@ -203,8 +236,10 @@ interface QueueEntry {
 }
 
 /**
- * A registry entry. In-flight entries carry the waiters that attached to them;
- * completed entries carry the immutable outcome.
+ * A registry entry. An in-flight entry carries ONE shared completion promise
+ * that every duplicate awaits; a completed entry carries the immutable
+ * outcome. Previously each duplicate pushed its own resolver onto a per-entry
+ * array, so storage grew with the number of retries.
  *
  * These are RUNTIME structures and are deliberately separate from
  * ResolvedTransaction, which is the persistent record. Stage D will write the
@@ -213,9 +248,62 @@ interface QueueEntry {
 interface RegistryEntry {
   readonly identity: string;
   outcome: CachedOutcome | null;
-  waiters: Array<(outcome: SubmissionOutcome) => void> | null;
+  /** Resolved once, by the consumer, with the shared outcome. */
+  completion: Promise<CachedOutcome> | null;
+  settleCompletion: ((outcome: CachedOutcome) => void) | null;
 }
 
+/**
+ * Engines already owned by a bus.
+ *
+ * An engine may be adopted at most once. Two buses sharing one engine would
+ * each believe itself the single writer while interleaving with the other, and
+ * from Stage D onward a bypassing writer would produce financial mutations
+ * that never reached the log.
+ */
+/** `command` and `idempotencyKey`; a couple spare for forward compatibility. */
+const MAX_ENVELOPE_KEYS = 4;
+
+const OWNED = new WeakSet<ExchangeEngine>();
+
+/**
+ * Engine awaiting adoption by the next construction.
+ *
+ * Set only by `unsafeWithEngineForTests` and cleared by the constructor it
+ * calls, synchronously, with no await between, so no other construction can
+ * observe it. This keeps the public constructor's signature honest - it takes a
+ * market, not an engine - rather than widening the production API to admit an
+ * engine that only tests ever pass.
+ */
+let ADOPTING: ExchangeEngine | null = null;
+
+/**
+ * What is bounded, and what is not.
+ *
+ * Bounded: the number of commands awaiting execution (`queueCapacity`), the
+ * number of distinct idempotency keys retained (`idempotencyCapacity`), the
+ * length of any one key, the number of envelope and command properties read,
+ * and the diagnostic execution log (`executionLogCapacity`, off by default).
+ *
+ * NOT bounded, and deliberately so:
+ *
+ * - **Total process memory.** Bounded admission and a bounded key count do not
+ *   imply a bounded heap. Each retained key holds its completed outcome, and
+ *   an accepted outcome holds a ResolvedTransaction whose size grows with the
+ *   number of fills - a sweep across many makers carries a trade and an order
+ *   update for each. A full registry of multi-maker sweeps is therefore far
+ *   larger than a full registry of rejections, and no configuration here caps
+ *   that product.
+ * - **Exchange state.** Accounts, orders and the book grow with use. Nothing
+ *   in this class limits them; the engine's own bounds do.
+ * - **Concurrent duplicate submissions.** Each pending caller holds a promise
+ *   continuation. These are per *caller*, not per key, so a client that
+ *   retries without limit still costs memory per outstanding retry - though no
+ *   longer per retry retained, since duplicates now share one completion.
+ *
+ * Sizing the queue and the registry is therefore necessary but not sufficient;
+ * a deployment still needs a heap limit and a client that stops retrying.
+ */
 export class CommandBus {
   readonly #engine: ExchangeEngine;
   readonly #queue: RingQueue<QueueEntry>;
@@ -224,16 +312,53 @@ export class CommandBus {
   readonly #yieldEvery: number;
   readonly #observer: ((sample: ExecutionSample) => void) | null;
 
+  /**
+   * Set when the engine threw instead of returning an outcome.
+   *
+   * A tier-2 internal failure is a value the engine RETURNS, having proved
+   * that nothing was applied. An escaped exception proves nothing: the throw
+   * may have come from anywhere in the mutation path, so whether state changed
+   * is unknown. The bus therefore fail-stops rather than continuing, and makes
+   * no claim that anything was rolled back.
+   */
+  #failStop: { readonly code: string; readonly message: string } | null = null;
   #draining = false;
   #shuttingDown = false;
   #shutdownComplete: Promise<void> | null = null;
-  #counters = { submitted: 0, admitted: 0, executed: 0, duplicates: 0, refused: 0, highWater: 0 };
-  /** Execution order, for differential comparison. */
-  readonly #executionLog: Array<{ identity: string; status: SubmissionOutcome["status"] }> = [];
+  #counters = { submitted: 0, admitted: 0, executed: 0, duplicates: 0, refused: 0, highWater: 0, observerFailures: 0 };
+  /**
+   * Execution order, for differential comparison. Opt-in and bounded: it grew
+   * without limit before, so a long-running process accumulated one entry per
+   * command for the life of the bus. Entries are frozen, because diagnostic
+   * inspection previously handed out mutable records.
+   */
+  #executionLog: RingQueue<ExecutionLogEntry> | null = null;
 
   readonly #market: Market;
 
-  public constructor(engine: ExchangeEngine, options: BusOptions = {}) {
+  /**
+   * Build a bus and the engine it owns.
+   *
+   * The engine is constructed here and never handed out, so the ordinary API
+   * offers no way to reach it. Previously the bus accepted an existing engine:
+   * the caller kept its reference and could execute straight against it,
+   * bypassing the queue entirely - reproduced as an unqueued order allocated
+   * while `stats.executed` disagreed with the engine's own transaction count.
+   * A second bus could be constructed over the same engine as well.
+   *
+   * Tests that must inject a fault-armed engine use
+   * `CommandBus.unsafeWithEngineForTests`, which is deliberately verbose so it
+   * cannot pass unnoticed in review.
+   */
+  public constructor(market: unknown, options: BusOptions = {}) {
+    // `market` is unused on the adoption path, where ADOPTING already holds the
+    // engine; it is read only to construct one.
+    const engine = ADOPTING ?? new ExchangeEngine(market);
+    ADOPTING = null;
+    if (OWNED.has(engine)) {
+      throw new Error("this engine is already owned by another CommandBus; an engine may have only one writer");
+    }
+    OWNED.add(engine);
     this.#engine = engine;
     // Read once, while the engine is certainly usable. The market is immutable
     // for the engine's lifetime, and a poisoned engine refuses ordinary reads -
@@ -248,6 +373,41 @@ export class CommandBus {
     if (!Number.isSafeInteger(y) || y < 1) throw new RangeError("yieldEvery must be a positive safe integer");
     this.#yieldEvery = y;
     this.#observer = options.observer ?? null;
+    const logCap = options.executionLogCapacity ?? 0;
+    if (!Number.isSafeInteger(logCap) || logCap < 0) throw new RangeError("executionLogCapacity must be a non-negative safe integer");
+    this.#executionLog = logCap > 0 ? new RingQueue<ExecutionLogEntry>(logCap) : null;
+  }
+
+  /**
+   * Adopt an externally built engine. **Test facility only.**
+   *
+   * Required because fault injection arms the engine before any command runs,
+   * and the production path gives out no engine reference. The ownership guard
+   * still applies, so this cannot be used to point two buses at one engine.
+   */
+  public static unsafeWithEngineForTests(engine: ExchangeEngine, options: BusOptions = {}): CommandBus {
+    ADOPTING = engine;
+    try {
+      return new CommandBus(undefined, options);
+    } finally {
+      ADOPTING = null;      // never left set, even if construction throws
+    }
+  }
+
+  /**
+   * Stamp a submission's own `duplicate` flag onto a shared outcome.
+   *
+   * `duplicate` was previously hardcoded false at every construction site, and
+   * retries received the original frozen outcome unchanged - so the field was
+   * false for every submission ever made and told a caller nothing.
+   *
+   * The financial result is NOT copied: `transaction` is the same frozen
+   * object the original received, so the recorded outcome cannot drift between
+   * a submission and its retries. Only the envelope around it differs.
+   */
+  static #envelope(outcome: CachedOutcome, duplicate: boolean): SubmissionOutcome {
+    if (outcome.duplicate === duplicate) return outcome;
+    return Object.freeze({ ...outcome, duplicate });
   }
 
   // ── Submission ──
@@ -263,13 +423,33 @@ export class CommandBus {
   async #submit(request: SubmitRequest, domain: AuthorityDomain): Promise<SubmissionOutcome> {
     this.#counters.submitted++;
 
-    if (typeof request !== "object" || request === null) {
-      return this.#refuse({ status: "invalid", code: "MALFORMED_REQUEST", message: "a submission must be an object" });
+    // ── The ENVELOPE, by descriptor ──
+    //
+    // Accessors are rejected without being executed, and every value is read
+    // exactly once into a snapshot. Previously the envelope's properties were
+    // read directly: a getter on `command` ran, and a getter on
+    // `idempotencyKey` ran TWICE - so a getter returning different values on
+    // successive reads could have had one key validated and another
+    // registered. The same descriptor rule already guards the command itself.
+    const envelope = snapshotPlainObject(request, MAX_ENVELOPE_KEYS);
+    if (envelope === null) {
+      return this.#refuse({
+        status: "invalid", code: "MALFORMED_REQUEST",
+        message: "a submission must be a plain object with data properties only", duplicate: false,
+      });
     }
+    const submittedCommand = envelope["command"];
+    const submittedKey = envelope["idempotencyKey"];
 
     // A poisoned engine accepts nothing, so there is no reason to validate.
     // Checked before the registry too: a poisoned engine's state is unknown,
     // and serving a cached outcome would imply knowledge of it.
+    if (this.#failStop !== null) {
+      return this.#refuse({
+        status: "poisoned", code: "ENGINE_THREW",
+        message: this.#failStop.message, duplicate: false,
+      });
+    }
     if (this.#engine.poisoned) {
       return this.#refuse({
         status: "poisoned", code: "ENGINE_POISONED",
@@ -282,10 +462,10 @@ export class CommandBus {
     // The validated command is the snapshot: everything queued is rebuilt from
     // it, so mutating the caller's object afterwards changes nothing.
     const validated = domain === "trading"
-      ? validateTradingCommand(this.#market, request.command)
-      : validateAdminCommand(this.#market, request.command);
+      ? validateTradingCommand(this.#market, submittedCommand)
+      : validateAdminCommand(this.#market, submittedCommand);
     if (!validated.ok) {
-      return this.#refuse({ status: "invalid", code: validated.code, message: validated.message });
+      return this.#refuse({ status: "invalid", code: validated.code, message: validated.message, duplicate: false });
     }
     const command = validated.value;
     const raw = rebuildRaw(command);
@@ -293,13 +473,19 @@ export class CommandBus {
 
     // ── Idempotency ──
     let scoped: string | null = null;
-    if (request.idempotencyKey !== undefined) {
+    if (submittedKey !== undefined) {
+      if (typeof submittedKey !== "string") {
+        return this.#refuse({
+          status: "invalid", code: "INVALID_IDEMPOTENCY_KEY",
+          message: "idempotencyKey must be a string", duplicate: false,
+        });
+      }
       try {
-        scoped = scopeKey(domain, command.userId, request.idempotencyKey);
+        scoped = scopeKey(domain, command.userId, submittedKey);
       } catch (error) {
         return this.#refuse({
           status: "invalid", code: "INVALID_IDEMPOTENCY_KEY",
-          message: error instanceof IdempotencyKeyError ? error.message : String(error),
+          message: error instanceof IdempotencyKeyError ? error.message : String(error), duplicate: false,
         });
       }
 
@@ -312,25 +498,26 @@ export class CommandBus {
           this.#counters.refused++;
           return Object.freeze({
             status: "idempotency-conflict" as const, code: "IDEMPOTENCY_CONFLICT" as const,
-            message: `the key has already been used for a different command`,
+            message: `the key has already been used for a different command`, duplicate: false,
           });
         }
         if (existing.outcome !== null) {
           this.#counters.duplicates++;
-          return existing.outcome;                       // already immutable
+          return CommandBus.#envelope(existing.outcome, true);
         }
-        // In flight, or queued: attach to the same completion.
+        // In flight, or queued: await the SAME completion. Previously each
+        // duplicate pushed its own resolver onto a per-entry array; one shared
+        // promise needs no per-duplicate storage.
         this.#counters.duplicates++;
-        return new Promise<SubmissionOutcome>((resolve) => {
-          (existing.waiters as Array<(o: SubmissionOutcome) => void>).push(resolve);
-        });
+        return (existing.completion as Promise<CachedOutcome>)
+          .then((o) => CommandBus.#envelope(o, true));
       }
     }
 
     if (this.#shuttingDown) {
       return this.#refuse({
         status: "shutting-down", code: "BUS_SHUTTING_DOWN",
-        message: "the bus is shutting down and is not accepting new commands",
+        message: "the bus is shutting down and is not accepting new commands", duplicate: false,
       });
     }
 
@@ -342,13 +529,16 @@ export class CommandBus {
       return this.#refuse({
         status: "registry-full", code: "IDEMPOTENCY_REGISTRY_FULL",
         message: `the idempotency registry holds its maximum of ${this.#registryCapacity} keys; existing keys remain resolvable`,
+        duplicate: false,
       });
     }
 
     return new Promise<SubmissionOutcome>((resolve) => {
       let entry: RegistryEntry | null = null;
       if (scoped !== null) {
-        entry = { identity, outcome: null, waiters: [] };
+        let settleCompletion!: (outcome: CachedOutcome) => void;
+        const completion = new Promise<CachedOutcome>((r) => { settleCompletion = r; });
+        entry = { identity, outcome: null, completion, settleCompletion };
         this.#registry.set(scoped, entry);
       }
 
@@ -362,9 +552,12 @@ export class CommandBus {
           } else if (scoped !== null) {
             this.#registry.delete(scoped);
           }
-          const waiting = entry.waiters ?? [];
-          entry.waiters = null;
-          for (const w of waiting) w(outcome);
+          // Resolve the shared completion exactly once, then drop it so a
+          // completed entry holds only the immutable outcome.
+          const settleShared = entry.settleCompletion;
+          entry.settleCompletion = null;
+          entry.completion = null;
+          if (settleShared !== null) settleShared(outcome as CachedOutcome);
         }
         resolve(outcome);
       };
@@ -378,7 +571,7 @@ export class CommandBus {
         // reusable - nothing was executed and no identifier was allocated.
         settle(Object.freeze({
           status: "queue-full" as const, code: "QUEUE_FULL" as const,
-          message: `the command queue holds its maximum of ${this.#queue.capacity} pending commands`,
+          message: `the command queue holds its maximum of ${this.#queue.capacity} pending commands`, duplicate: false,
         }));
         this.#counters.refused++;
         return;
@@ -424,19 +617,46 @@ export class CommandBus {
         const entry = this.#queue.shift();
         if (entry === undefined) break;
 
+        // After a fail-stop the queue is drained by REFUSING, not executing:
+        // every waiting caller is settled rather than left hanging, and
+        // nothing further touches authoritative state.
+        if (this.#failStop !== null) {
+          entry.settle(Object.freeze({
+            status: "poisoned" as const, code: "ENGINE_THREW" as const,
+            message: this.#failStop.message, duplicate: false,
+          }));
+          continue;
+        }
+
         // ── One synchronous engine call. Nothing is awaited inside it. ──
         const startedAt = this.#observer ? hrtime.bigint() : 0n;
         const outcome = this.#executeOne(entry);
-        if (this.#observer !== null) {
-          this.#observer({
-            admittedAt: entry.admittedAt, startedAt, finishedAt: hrtime.bigint(),
-            status: outcome.status,
-            trades: outcome.status === "accepted" ? outcome.transaction.trades.length : 0,
-          });
-        }
+        const finishedAt = this.#observer ? hrtime.bigint() : 0n;
         this.#counters.executed++;
-        this.#executionLog.push({ identity: String(entry.raw["kind"]), status: outcome.status });
+        this.#executionLog?.pushEvicting(Object.freeze({
+          kind: String(entry.raw["kind"]), status: outcome.status,
+        }));
+
+        // Settle FIRST. Telemetry must not sit between the authoritative
+        // mutation and the caller learning its outcome: a throwing observer
+        // previously stranded the promise and its in-flight registry entry
+        // while the state change stood, killed the consumer permanently, and
+        // surfaced as an unhandled rejection.
         entry.settle(outcome);
+
+        if (this.#observer !== null) {
+          try {
+            this.#observer({
+              admittedAt: entry.admittedAt, startedAt, finishedAt,
+              status: outcome.status,
+              trades: outcome.status === "accepted" ? outcome.transaction.trades.length : 0,
+            });
+          } catch {
+            // Telemetry is not permitted to affect the exchange. Counted so a
+            // silently broken observer is still visible.
+            this.#counters.observerFailures++;
+          }
+        }
 
         if (++sinceYield >= this.#yieldEvery) {
           sinceYield = 0;
@@ -460,12 +680,18 @@ export class CommandBus {
         ? this.#engine.executeAdmin(entry.raw)
         : this.#engine.execute(entry.raw);
     } catch (error) {
-      // The Engine does not normally throw; if it does, the state may have
-      // been mutated and this is not retried under the same key.
+      // Unknown consistency: fail-stop. The bus previously returned
+      // ENGINE_THREW and carried on executing further commands against state
+      // whose consistency it could not establish, with ordinary reads still
+      // permitted.
+      const message = error instanceof Error ? error.message : String(error);
+      this.#failStop = Object.freeze({
+        code: "ENGINE_THREW",
+        message: `the engine threw during execution and the consistency of its state is unknown: ${message}`,
+      });
       return Object.freeze({
-        status: "internal" as const, code: "ENGINE_THREW",
-        message: error instanceof Error ? error.message : String(error),
-        duplicate: false,
+        status: "poisoned" as const, code: "ENGINE_THREW" as const,
+        message: this.#failStop.message, duplicate: false,
       });
     }
     if (result.ok) {
@@ -510,15 +736,37 @@ export class CommandBus {
 
   /** Available even when poisoned: the market never changes. */
   public get market(): Market { return this.#market; }
-  public get poisoned(): boolean { return this.#engine.poisoned; }
-  public counters(): Counters { return this.#engine.counters; }
-  public balanceOf(userId: UserId, asset: string): BalanceView { return this.#engine.balanceOf(userId, asset); }
-  public supplyOf(asset: string): bigint { return this.#engine.supplyOf(asset); }
-  public orderOf(orderId: number): OrderRecord | undefined { return this.#engine.orderOf(orderId); }
-  public allOrders(): readonly OrderRecord[] { return this.#engine.allOrders(); }
-  public knownAccounts(): readonly UserId[] { return this.#engine.knownAccounts(); }
-  public bestBid(): bigint | null { return this.#engine.bestBid(); }
-  public bestAsk(): bigint | null { return this.#engine.bestAsk(); }
+  /** True when the engine declared itself poisoned OR the bus fail-stopped. */
+  public get poisoned(): boolean { return this.#engine.poisoned || this.#failStop !== null; }
+
+  /** Why the bus fail-stopped, if it did. Readable while poisoned. */
+  public get failStop(): { readonly code: string; readonly message: string } | null { return this.#failStop; }
+
+  /**
+   * Refuse an ordinary authoritative read after a fail-stop.
+   *
+   * The engine guards its own reads when IT declares poisoning, but an escaped
+   * exception leaves the engine believing it is healthy while the bus knows
+   * the consistency of its state is unproven. Handing back a balance here
+   * would present unverified state as authoritative.
+   */
+  #assertReadable(): void {
+    if (this.#failStop !== null) {
+      throw new Error(
+        `authoritative reads are unavailable: ${this.#failStop.message}. `
+        + "Use diagnosticSnapshot() or checkInvariants(). No rollback is claimed.",
+      );
+    }
+  }
+
+  public counters(): Counters { this.#assertReadable(); return this.#engine.counters; }
+  public balanceOf(userId: UserId, asset: string): BalanceView { this.#assertReadable(); return this.#engine.balanceOf(userId, asset); }
+  public supplyOf(asset: string): bigint { this.#assertReadable(); return this.#engine.supplyOf(asset); }
+  public orderOf(orderId: number): OrderRecord | undefined { this.#assertReadable(); return this.#engine.orderOf(orderId); }
+  public allOrders(): readonly OrderRecord[] { this.#assertReadable(); return this.#engine.allOrders(); }
+  public knownAccounts(): readonly UserId[] { this.#assertReadable(); return this.#engine.knownAccounts(); }
+  public bestBid(): bigint | null { this.#assertReadable(); return this.#engine.bestBid(); }
+  public bestAsk(): bigint | null { this.#assertReadable(); return this.#engine.bestAsk(); }
   public bookSnapshot(side: Side): readonly LevelView[] { return this.#engine.bookSnapshot(side); }
   public checkInvariants(): readonly string[] { return this.#engine.checkInvariants(); }
   public diagnosticSnapshot(): DiagnosticSnapshot { return this.#engine.diagnosticSnapshot(); }
@@ -536,12 +784,19 @@ export class CommandBus {
       duplicatesServed: this.#counters.duplicates,
       refusedBeforeAdmission: this.#counters.refused,
       shuttingDown: this.#shuttingDown,
-      poisoned: this.#engine.poisoned,
+      poisoned: this.poisoned,
+      failStopped: this.#failStop !== null,
+      observerFailures: this.#counters.observerFailures,
+      executionLogSize: this.#executionLog?.size ?? 0,
     });
   }
 
-  /** Execution order, for differential comparison. Read-only. */
-  public executionOrder(): ReadonlyArray<{ identity: string; status: SubmissionOutcome["status"] }> {
-    return Object.freeze([...this.#executionLog]);
+  /**
+   * The most recent executions, oldest first, for differential comparison.
+   * Empty unless `executionLogCapacity` was set. Entries are frozen, so this
+   * cannot hand out a mutable internal record.
+   */
+  public executionOrder(): readonly ExecutionLogEntry[] {
+    return Object.freeze(this.#executionLog?.snapshot() ?? []);
   }
 }

@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 
 import { ExchangeEngine } from "../src/engine/ExchangeEngine.js";
 import { armApplyFault } from "../src/engine/faults.js";
-import { CommandBus, type SubmissionOutcome } from "../src/queue/CommandBus.js";
+import { CommandBus, type SubmissionOutcome, type ExecutionLogEntry } from "../src/queue/CommandBus.js";
 import { RingQueue } from "../src/queue/RingQueue.js";
 import { canonicalIdentity, scopeKey, MAX_IDEMPOTENCY_KEY_LENGTH } from "../src/queue/identity.js";
 import { ReferenceExchange, type RefMarket } from "./reference/ReferenceExchange.js";
@@ -22,8 +22,10 @@ const at = (n: number): bigint => usdt(n);
 const j = (v: unknown): string => JSON.stringify(v, (_k, x) => (typeof x === "bigint" ? x.toString() : x));
 
 function bus(options?: ConstructorParameters<typeof CommandBus>[1]): { bus: CommandBus; engine: ExchangeEngine } {
+  // The test factory, because several of these arm engine faults before any
+  // command runs and the production constructor hands out no engine.
   const engine = new ExchangeEngine(MARKET_INPUT);
-  return { bus: new CommandBus(engine, options), engine };
+  return { bus: CommandBus.unsafeWithEngineForTests(engine, options), engine };
 }
 
 const place = (userId: number, side: string, price: bigint, quantity: bigint): Record<string, unknown> =>
@@ -221,8 +223,15 @@ describe("Stage C: idempotency", () => {
     const again = await b.submit({ command: place(1, "buy", at(100), btc(1)), idempotencyKey: "done" });
     assert.equal(first.status, "accepted");
     assert.equal(again.status, "accepted");
-    assert.equal(j(first), j(again));
-    assert.equal(first === again, true, "the very same frozen object is returned");
+    if (first.status !== "accepted" || again.status !== "accepted") return;
+    assert.equal(j(first.transaction), j(again.transaction), "identical financial result");
+    // The financial result is shared; only the envelope differs. Asserting
+    // object identity here would re-assert the defect review 14 found: the
+    // `duplicate` flag was false for every submission ever made.
+    assert.equal(first.transaction, again.transaction, "the same frozen transaction, not a copy");
+    assert.equal(first.duplicate, false);
+    assert.equal(again.duplicate, true, "a retry must say so");
+    assert.ok(Object.isFrozen(again));
     assert.equal(b.counters().nextOrderId, 2, "no second order id was consumed");
     assert.equal(b.allOrders().length, 1);
   });
@@ -262,7 +271,9 @@ describe("Stage C: idempotency", () => {
     assert.equal(first.status, "rejected");
     const again = await b.submit({ command: place(1, "buy", at(100), btc(1)), idempotencyKey: "poor" });
     assert.equal(again.status, "rejected");
-    assert.equal(first === again, true);
+    assert.equal(first.code, again.code);
+    assert.equal(first.message, again.message);
+    assert.equal(again.duplicate, true);
   });
 
   test("Q12. funding the account afterwards does not turn a cached rejection into a fill", async () => {
@@ -315,7 +326,9 @@ describe("Stage C: capacity", () => {
     const flood = Array.from({ length: 30 }, () => b.submit({ command: place(1, "buy", at(90), btc(0.05)) }));
     const duplicate = await b.submit({ command: place(1, "buy", at(100), btc(1)), idempotencyKey: "lookup" });
     assert.equal(duplicate.status, "accepted", "a lookup admits nothing, so a full queue is irrelevant to it");
-    assert.equal(duplicate === original, true);
+    assert.equal(duplicate.status === "accepted" && original.status === "accepted"
+      && duplicate.transaction === original.transaction, true, "the same transaction");
+    assert.equal(duplicate.duplicate, true);
     const outcomes = await Promise.all(flood);
     assert.ok(outcomes.some((r) => r.status === "queue-full"), "the queue really was full");
   });
@@ -337,7 +350,12 @@ describe("Stage C: capacity", () => {
     // Every existing key still resolves - nothing was evicted.
     for (let i = 0; i < 3; i++) {
       const again = await b.submit({ command: place(1, "buy", at(100), btc(0.05)), idempotencyKey: ["a", "b", "c"][i] as string });
-      assert.equal(again === kept[i], true, "an existing key must still return its original outcome");
+      const original = kept[i] as SubmissionOutcome;
+      assert.equal(again.status, original.status, "an existing key must still return its original outcome");
+      if (again.status === "accepted" && original.status === "accepted") {
+        assert.equal(again.transaction, original.transaction);
+      }
+      assert.equal(again.duplicate, true);
     }
     // And a submission WITHOUT a key is unaffected by registry capacity.
     const keyless = await b.submit({ command: place(1, "buy", at(100), btc(0.05)) });
@@ -429,7 +447,9 @@ describe("Stage C: lifecycle", () => {
     const first = await b2.submit({ command: place(1, "buy", at(100), btc(1)), idempotencyKey: "after" });
     await b2.shutdown();
     const again = await b2.submit({ command: place(1, "buy", at(100), btc(1)), idempotencyKey: "after" });
-    assert.equal(again === first, true);
+    assert.equal(again.status === "accepted" && first.status === "accepted"
+      && again.transaction === first.transaction, true);
+    assert.equal(again.duplicate, true);
   });
 
   test("Q20. an internal failure leaves no authoritative mutation", async () => {
@@ -570,5 +590,193 @@ describe("Stage C: differential in execution order", () => {
     const fills = executed.reduce((a, x) => a + x.o.transaction.trades.length, 0);
     assert.ok(fills > 50, `expected meaningful fills, got ${fills}`);
     console.log(`#       Q25: seed 0x${SEED.toString(16)}, ${commands.length} submitted, ${accepted} accepted, ${rejected} rejected, ${fills} fills, execution order = submission order (FIFO)`);
+  });
+});
+
+// ═══ Review 14 closure regressions ══════════════════════════════════
+
+describe("Stage C closure: review 14 findings", () => {
+  test("R14.1 a throwing observer cannot strand a promise, a key, or the consumer", async () => {
+    // Before: the observer ran between the engine call and settlement. A throw
+    // left the promise unsettled and its registry entry in flight while the
+    // authoritative state change stood, killed the consumer permanently, and
+    // escaped as an unhandled rejection.
+    let armed = false;
+    let observed = 0;
+    const engine = new ExchangeEngine(MARKET_INPUT);
+    const b = CommandBus.unsafeWithEngineForTests(engine, {
+      observer: () => { observed++; if (armed) throw new Error("telemetry exporter down"); },
+    });
+    await fund(b, 1, "USDT", usdt(10_000));
+    armed = true;
+
+    const results = await Promise.all([
+      b.submit({ command: place(1, "buy", at(100), btc(1)), idempotencyKey: "obs" }),
+      b.submit({ command: place(1, "buy", at(99), btc(1)) }),
+      b.submit({ command: place(1, "buy", at(1), btc(900_000)) }),      // rejected
+    ]);
+    assert.deepEqual(results.map((r) => r.status), ["accepted", "accepted", "rejected"],
+      "every submission settles with its real outcome");
+    assert.ok(b.stats.observerFailures >= 3, "observer failures are counted, not hidden");
+    assert.equal(b.poisoned, false, "telemetry failure is not an exchange failure");
+
+    // The consumer is still alive and the key still resolves.
+    const later = await b.submit({ command: place(1, "buy", at(98), btc(1)) });
+    assert.equal(later.status, "accepted");
+    const retry = await b.submit({ command: place(1, "buy", at(100), btc(1)), idempotencyKey: "obs" });
+    assert.equal(retry.status, "accepted");
+    assert.equal(retry.duplicate, true);
+    assertSound(b, "R14.1");
+  });
+
+  test("R14.2 an engine cannot be reached or shared through the ordinary API", () => {
+    const b = new CommandBus(MARKET_INPUT);
+    // Nothing enumerable or on the prototype hands back an engine.
+    const names = [...Object.getOwnPropertyNames(b), ...Object.getOwnPropertyNames(Object.getPrototypeOf(b))];
+    for (const n of names) {
+      let v: unknown;
+      try { v = (b as unknown as Record<string, unknown>)[n]; } catch { continue; }
+      assert.ok(!(v instanceof ExchangeEngine), `${n} exposes the engine`);
+    }
+    // An engine is not a market, so the old call shape is now a type and a
+    // runtime error rather than a silent bypass.
+    assert.throws(() => new CommandBus(new ExchangeEngine(MARKET_INPUT) as unknown as object));
+
+    // One engine, one writer - even through the test facility.
+    const engine = new ExchangeEngine(MARKET_INPUT);
+    CommandBus.unsafeWithEngineForTests(engine);
+    assert.throws(() => CommandBus.unsafeWithEngineForTests(engine), /only one writer/);
+  });
+
+  test("R14.3 an escaped engine exception fail-stops the bus", async () => {
+    const engine = new ExchangeEngine(MARKET_INPUT);
+    const b = CommandBus.unsafeWithEngineForTests(engine, { yieldEvery: 1 });
+    await fund(b, 1, "USDT", usdt(10_000));
+    const healthy = engine.execute.bind(engine);
+    let armed = true;
+    // An exception from inside the mutation path, not a returned tier-2 fault.
+    (engine as unknown as { execute: (raw: unknown) => unknown }).execute = (raw: unknown) => {
+      if (armed) { armed = false; throw new Error("unexpected engine fault mid-mutation"); }
+      return healthy(raw);
+    };
+
+    const outcomes = await Promise.all([
+      b.submit({ command: place(1, "buy", at(100), btc(1)) }),
+      ...Array.from({ length: 5 }, () => b.submit({ command: place(1, "buy", at(95), btc(0.05)) })),
+    ]);
+    for (const r of outcomes) {
+      assert.equal(r.status, "poisoned", "nothing is left hanging and nothing else executes");
+      if (r.status === "poisoned") assert.equal(r.code, "ENGINE_THREW");
+    }
+    assert.equal(b.poisoned, true);
+    assert.equal(b.stats.failStopped, true);
+    assert.equal(b.failStop?.code, "ENGINE_THREW");
+
+    // Ordinary authoritative reads are blocked; diagnostics are not.
+    for (const read of [
+      () => b.balanceOf(1, "USDT"), () => b.counters(), () => b.allOrders(),
+      () => b.bestBid(), () => b.supplyOf("USDT"), () => b.knownAccounts(),
+    ]) assert.throws(read, /authoritative reads are unavailable/);
+    assert.doesNotThrow(() => b.diagnosticSnapshot());
+    assert.doesNotThrow(() => b.checkInvariants());
+
+    // No rollback is claimed anywhere in what the caller is told.
+    const after = await b.submit({ command: place(1, "buy", at(90), btc(1)) });
+    assert.equal(after.status, "poisoned");
+    assert.match(after.message, /No rollback is claimed|consistency of its state is unknown/);
+    assert.doesNotMatch(after.message, /rolled back|was rolled back/);
+  });
+
+  test("R14.4 duplicate metadata is accurate while the financial result is shared", async () => {
+    const { bus: b } = bus({ yieldEvery: 1 });
+    await fund(b, 1, "USDT", usdt(100_000));
+
+    // Completed retry.
+    const first = await b.submit({ command: place(1, "buy", at(100), btc(1)), idempotencyKey: "done" });
+    const retry = await b.submit({ command: place(1, "buy", at(100), btc(1)), idempotencyKey: "done" });
+    assert.equal(first.status, "accepted");
+    assert.equal(retry.status, "accepted");
+    assert.equal(first.duplicate, false);
+    assert.equal(retry.duplicate, true);
+    if (first.status === "accepted" && retry.status === "accepted") {
+      assert.equal(first.transaction, retry.transaction, "the SAME frozen transaction, not a copy");
+    }
+    assert.ok(Object.isFrozen(first) && Object.isFrozen(retry));
+    assert.notEqual(first, retry, "distinct envelopes");
+
+    // Pending retry, attached while the original is queued behind a backlog.
+    const filler = Array.from({ length: 20 }, (_u, i) => b.submit({ command: place(1, "buy", at(60 + i), btc(0.05)) }));
+    const a = b.submit({ command: place(1, "buy", at(97), btc(1)), idempotencyKey: "pend" });
+    const c = b.submit({ command: place(1, "buy", at(97), btc(1)), idempotencyKey: "pend" });
+    const [ra, rc] = await Promise.all([a, c]);
+    await Promise.all(filler);
+    assert.equal(ra.duplicate, false);
+    assert.equal(rc.duplicate, true);
+    if (ra.status === "accepted" && rc.status === "accepted") {
+      assert.equal(ra.transaction, rc.transaction);
+    }
+    // A pre-admission refusal is not a retry of anything.
+    const refused = await b.submit({ command: { kind: "place", userId: 1, side: "sideways", price: "1", quantity: "1" } });
+    assert.equal(refused.status, "invalid");
+    assert.equal(refused.duplicate, false);
+    assertSound(b, "R14.4");
+  });
+
+  test("R14.5 accessor properties on the submission envelope are rejected unrun", async () => {
+    const { bus: b } = bus();
+    await fund(b, 1, "USDT", usdt(10_000));
+    let commandReads = 0;
+    let keyReads = 0;
+    const r = await b.submit({
+      get command() { commandReads++; return place(1, "buy", at(100), btc(1)); },
+      get idempotencyKey() { keyReads++; return "accessor"; },
+    } as unknown as { command: unknown });
+    assert.equal(r.status, "invalid");
+    if (r.status === "invalid") assert.equal(r.code, "MALFORMED_REQUEST");
+    assert.equal(commandReads + keyReads, 0, "no getter may run");
+    assert.equal(b.allOrders().length, 0);
+
+    // The key was read twice before, so a getter could have had one value
+    // validated and another registered. A non-string key is refused outright.
+    const nonString = await b.submit({ command: place(1, "buy", at(100), btc(1)), idempotencyKey: 42 as unknown as string });
+    assert.equal(nonString.status, "invalid");
+    if (nonString.status === "invalid") assert.equal(nonString.code, "INVALID_IDEMPOTENCY_KEY");
+
+    // A prototype-bearing envelope is refused; a plain one still works.
+    class Envelope { public command = place(1, "buy", at(100), btc(1)); }
+    assert.equal((await b.submit(new Envelope())).status, "invalid");
+    assert.equal((await b.submit({ command: place(1, "buy", at(100), btc(1)) })).status, "accepted");
+  });
+
+  test("R14.6 diagnostics are bounded, opt-in and immutable", async () => {
+    const off = await (async () => { const { bus: x } = bus(); await fund(x, 1, "USDT", usdt(10_000)); return x; })();
+    await off.submit({ command: place(1, "buy", at(100), btc(1)) });
+    assert.deepEqual(off.executionOrder(), [], "no execution log unless asked for");
+    assert.equal(off.stats.executionLogSize, 0);
+
+    const { bus: b } = bus({ executionLogCapacity: 16, queueCapacity: 2048 });
+    await fund(b, 1, "USDT", usdt(10_000_000));
+    await Promise.all(Array.from({ length: 200 }, (_u, i) => b.submit({ command: place(1, "buy", at(10 + (i % 80)), btc(0.05)) })));
+    const log = b.executionOrder();
+    assert.equal(log.length, 16, "bounded: the oldest entries are evicted, not accumulated");
+    assert.equal(b.stats.executionLogSize, 16);
+    assert.ok(Object.isFrozen(log), "the array is frozen");
+    assert.ok(log.every((e) => Object.isFrozen(e)), "and so is every entry");
+    // Mutating what diagnostics returned must not be possible.
+    assert.throws(() => { (log as unknown as ExecutionLogEntry[]).push({ kind: "x", status: "accepted" }); });
+
+    // A duplicate storm must not grow storage per retry.
+    const before = process.memoryUsage().heapUsed;
+    const busy = Array.from({ length: 30 }, (_u, i) => b.submit({ command: place(1, "buy", at(60 + i), btc(0.05)) }));
+    const dups = await Promise.all([
+      b.submit({ command: place(1, "buy", at(93), btc(1)), idempotencyKey: "storm" }),
+      ...Array.from({ length: 2_000 }, () => b.submit({ command: place(1, "buy", at(93), btc(1)), idempotencyKey: "storm" })),
+    ]);
+    await Promise.all(busy);
+    assert.equal(dups.length, 2_001);
+    assert.equal(dups.filter((d) => d.duplicate).length, 2_000);
+    assert.equal(b.stats.registrySize <= 2_000, true, "one entry per key, not per retry");
+    console.log(`#       R14.6: 2,000 retries of one key, registry ${b.stats.registrySize} entries, heap delta ${((process.memoryUsage().heapUsed - before) / 1048576).toFixed(1)} MiB`);
+    assertSound(b, "R14.6");
   });
 });

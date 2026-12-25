@@ -117,6 +117,57 @@ attempt was decided. A genuinely new attempt needs a new key (test Q12).
 refused while existing keys stay resolvable. Evicting while still claiming
 deduplication would be a lie the caller cannot detect.
 
+## 4a. Closure corrections (review 14)
+
+Six findings, each reproduced before being changed. Three were worse than
+reported.
+
+**A throwing observer took the exchange down.** Telemetry ran between the
+engine call and settlement, so an exception left the promise unsettled and its
+registry entry in flight *while the authoritative state change stood* — and it
+killed the consumer permanently and escaped as an unhandled rejection. Settling
+now happens first and the observer is contained, with failures counted in
+`stats.observerFailures`. Telemetry cannot affect the exchange.
+
+**The engine could be reached and shared.** The bus accepted an existing engine
+and the caller kept its reference: reproduced as an order allocated straight
+against the engine, bypassing the queue, with `stats.executed` disagreeing with
+the engine's own transaction count — and a second bus constructed over the same
+engine wrote to it too. The bus now constructs its engine and never hands it
+out; an engine may be adopted at most once. Mandatory before Stage D, where a
+bypassing writer would mutate state that never reached the log.
+
+**An escaped exception was treated as a recoverable internal failure.** A
+returned tier-2 fault proves nothing was applied; an exception from inside the
+mutation path proves nothing at all. The bus returned `ENGINE_THREW` and
+carried on executing, with ordinary reads still permitted. It now fail-stops:
+ordinary authoritative reads throw, further commands are refused, queued
+commands are settled rather than left hanging, diagnostics stay available, and
+no rollback is claimed.
+
+**`duplicate` was false for every submission ever made**, because retries
+received the original frozen outcome unchanged. Each submission now gets its
+own frozen envelope with accurate metadata, sharing the *same*
+`ResolvedTransaction` object — so the financial result cannot drift between an
+original and its retries.
+
+**The submission envelope was read without descriptor checks.** A getter on
+`command` ran, and a getter on `idempotencyKey` ran **twice** — so a getter
+returning different values could have had one key validated and another
+registered. The envelope now goes through the same descriptor-based snapshot
+the command already used; accessors are rejected unrun.
+
+**Diagnostics were unbounded and mutable.** The execution log grew by one entry
+per command for the life of the bus, and its entries were not frozen. It is now
+opt-in (`executionLogCapacity`, default 0), bounded, and frozen. Per-duplicate
+waiter arrays were replaced by one shared completion per in-flight entry:
+2,000 retries of a single key now leave the registry holding one entry.
+
+What is bounded and what is not is documented at the top of `CommandBus.ts`.
+Briefly: bounded admission and a bounded key count **do not** imply a bounded
+heap, because each retained key holds its outcome and an accepted outcome holds
+a transaction whose size grows with the number of fills.
+
 ## 5. Two defects the tests found
 
 Neither was found by reasoning about the code.

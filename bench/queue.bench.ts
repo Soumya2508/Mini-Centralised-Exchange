@@ -169,7 +169,7 @@ function timings(samples: readonly ExecutionSample[]): Pick<QueueResult, "queueW
 
 /** A fresh engine funded for one user, with no resting book. */
 async function fresh(options: ConstructorParameters<typeof CommandBus>[1] = {}): Promise<CommandBus> {
-  const bus = new CommandBus(new ExchangeEngine(MARKET), options);
+  const bus = new CommandBus(MARKET, options);
   for (let u = 1; u <= 20; u++) {
     await bus.submitAdmin({ command: { kind: "credit", userId: u, asset: "USDT", amount: FUNDING.toString() } });
     await bus.submitAdmin({ command: { kind: "credit", userId: u, asset: "BTC", amount: BTC(1_000_000).toString() } });

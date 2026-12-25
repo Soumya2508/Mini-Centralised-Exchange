@@ -50,6 +50,28 @@ export class RingQueue<T> {
   }
 
   /** Remaining entries in FIFO order, emptying the queue. For shutdown. */
+  /**
+   * Push, discarding the oldest entry when full.
+   *
+   * For a bounded DIAGNOSTIC ring, where the newest entries are the
+   * interesting ones and losing the oldest is acceptable. Never used for
+   * commands: `push` refuses instead, because silently dropping an admitted
+   * command would lose a caller's order.
+   */
+  public pushEvicting(value: T): void {
+    if (this.#size === this.#capacity) this.shift();
+    this.push(value);
+  }
+
+  /** A copy of the contents, oldest first, without removing anything. */
+  public snapshot(): T[] {
+    const out: T[] = [];
+    for (let i = 0; i < this.#size; i++) {
+      out.push(this.#slots[(this.#head + i) % this.#capacity] as T);
+    }
+    return out;
+  }
+
   public drain(): T[] {
     const out: T[] = [];
     for (;;) {
