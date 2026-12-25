@@ -186,7 +186,41 @@ export class Journal {
    * `#decisionSeq` moves only afterwards. A refused oversized frame now costs
    * nothing at all: no sequence, no bytes, no financial mutation.
    */
-  async #record(encode: (decisionSeq: number) => Buffer): Promise<number> {
+  /**
+   * Append an accepted transaction WITHOUT synchronising.
+   *
+   * For group commit, where one barrier covers several appends. The decision
+   * sequence is still committed only after a COMPLETE append, so a failed or
+   * oversized frame spends nothing - the record either exists in the file or
+   * it does not, and recovery reads whichever is true.
+   *
+   * Appended is not durable. The caller must not acknowledge anything until
+   * `sync()` has returned.
+   */
+  public async appendAccepted(id: DecisionIdentity, transaction: ResolvedTransaction): Promise<number> {
+    return this.#record((decisionSeq) => encodeRecord({
+      type: "accepted", decisionSeq,
+      domain: id.domain, identity: id.identity, idempotencyKey: id.idempotencyKey,
+      userId: id.userId, transaction,
+    }), false);
+  }
+
+  public async appendRejected(id: DecisionIdentity, code: string, message: string): Promise<number> {
+    return this.#record((decisionSeq) => encodeRecord({
+      type: "rejected", decisionSeq,
+      domain: id.domain, identity: id.identity, idempotencyKey: id.idempotencyKey,
+      userId: id.userId,
+      rejection: { code, message: boundMessage(message) },
+    }), false);
+  }
+
+  /** One barrier covering every append so far. */
+  public async sync(): Promise<void> {
+    if (this.#closed) throw new WalRecoveryError("the journal is closed");
+    await this.#writer.syncAsync();
+  }
+
+  async #record(encode: (decisionSeq: number) => Buffer, durable = true): Promise<number> {
     if (this.#closed) throw new WalRecoveryError("the journal is closed");
 
     // Headroom first: past the safe-integer range an increment can silently
@@ -214,8 +248,11 @@ export class Journal {
     reachCrash("beforeAppend");
     this.#writer.append(frame);
     reachCrash("afterAppendBeforeFsync");
-    await this.#writer.syncAsync();
-    this.#decisionSeq = candidate + 1;      // durable, so the number is spent
+    if (durable) await this.#writer.syncAsync();
+    // Committed on a complete APPEND. Under group commit the covering barrier
+    // comes later; the frame is in the file either way, so the sequence it
+    // carries is spent either way.
+    this.#decisionSeq = candidate + 1;
     return candidate;
   }
 

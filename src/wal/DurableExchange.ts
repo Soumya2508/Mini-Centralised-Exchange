@@ -12,7 +12,8 @@ import { ExchangeEngine } from "../engine/ExchangeEngine.js";
 import type { Counters, ResolvedTransaction } from "../engine/Planner.js";
 import {
   CommandBus, DEFAULT_IDEMPOTENCY_CAPACITY,
-  type BusOptions, type BusStats, type CachedOutcome, type SubmissionOutcome, type SubmitRequest,
+  type BatchStats, type BusOptions, type BusStats, type CachedOutcome, type DurabilityMode,
+  type SubmissionOutcome, type SubmitRequest, type Watermarks,
 } from "../queue/CommandBus.js";
 import { scopeKey } from "../queue/identity.js";
 import type { BalanceView, UserId } from "../state/Accounts.js";
@@ -157,6 +158,10 @@ export class DurableExchange {
   public get stats(): BusStats { return this.#bus.stats; }
   public get poisoned(): boolean { return this.#bus.poisoned; }
   public get nextDecisionSeq(): number { return this.#journal.nextDecisionSeq; }
+  public get durability(): DurabilityMode { return this.#bus.durability; }
+  /** Diagnostic, and readable while speculative state exists. */
+  public watermarks(): Watermarks { return this.#bus.watermarks(); }
+  public batchStats(): BatchStats { return this.#bus.batchStats(); }
   public get walBytes(): number { return this.#journal.appendOffset; }
   public counters(): Counters { return this.#bus.counters(); }
   public balanceOf(userId: UserId, asset: string): BalanceView { return this.#bus.balanceOf(userId, asset); }

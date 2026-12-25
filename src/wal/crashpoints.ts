@@ -29,7 +29,11 @@ export type CrashPoint =
   | "applyStore"
   | "applyBook"
   | "afterApplyBeforeResponse"
-  | "afterResponse";
+  | "afterResponse"
+  /** Group commit: the barrier returned but nothing has been acknowledged yet. */
+  | "afterSyncBeforePublish"
+  /** Group commit: one batch published, the next not yet begun. */
+  | "betweenBatches";
 
 /**
  * One armed point for the whole process, rather than one per object.

@@ -20,9 +20,9 @@ const MARKET_INPUT = {
   tickSize: 10_000n, lotSize: 10_000n,
 };
 
-const [directory, point, phase] = process.argv.slice(2);
+const [directory, point, phase, mode] = process.argv.slice(2);
 if (directory === undefined || point === undefined || phase === undefined) {
-  process.stderr.write("usage: crash-child <dir> <point|none> <setup|decide|observe>\n");
+  process.stderr.write("usage: crash-child <dir> <point|none> <setup|decide|observe|batch> [mode]\n");
   process.exit(2);
 }
 
@@ -31,13 +31,43 @@ const say = (o: unknown): void => {
 };
 
 async function main(): Promise<void> {
-  const x = DurableExchange.open(directory as string, MARKET_INPUT);
+  const grouped = mode === "group-commit";
+  const x = DurableExchange.open(directory as string, MARKET_INPUT, grouped
+    ? { durability: "group-commit", maxBatchSize: 32, maxBatchAgeMs: 10_000, queueCapacity: 256 }
+    : {});
 
   if (phase === "setup") {
     await x.submitAdmin({ command: { kind: "credit", userId: 1, asset: "USDT", amount: "100000000000" } });
     await x.submitAdmin({ command: { kind: "credit", userId: 2, asset: "BTC", amount: "10000000000" } });
     await x.submit({ command: { kind: "place", userId: 2, side: "sell", price: "100000000", quantity: "100000000" } });
     say({ phase: "setup", decisions: x.nextDecisionSeq - 1, orders: x.allOrders().length });
+    await x.shutdown();
+    return;
+  }
+
+  if (phase === "batch") {
+    // Several decisions in one batch, so a crash can land mid-construction,
+    // after several complete appends, or around the barrier.
+    if (point !== "none") {
+      armCrash(point as CrashPoint, () => {
+        say({ reached: point });
+        process.kill(process.pid, "SIGKILL");
+        const until = Date.now() + 5_000;
+        while (Date.now() < until) { /* spin until the kernel stops us */ }
+      });
+    }
+    const outcomes = await Promise.all(
+      Array.from({ length: 6 }, (_u, i) => x.submit({
+        command: { kind: "place", userId: 1, side: "buy", price: String((50 + i) * 1_000_000), quantity: "5000000" },
+        idempotencyKey: `batch-${i}`,
+      })),
+    );
+    say({
+      phase: "batch",
+      statuses: outcomes.map((o) => o.status),
+      accepted: outcomes.filter((o) => o.status === "accepted").length,
+      watermarks: x.watermarks(),
+    });
     await x.shutdown();
     return;
   }
