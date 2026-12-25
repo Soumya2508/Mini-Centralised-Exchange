@@ -61,6 +61,7 @@ import {
   type PreparedTransaction,
 } from "./Planner.js";
 import { checkApplyFault } from "./faults.js";
+import { reachCrash } from "../wal/crashpoints.js";
 
 // ---------------------------------------------------------------------------
 // Outcomes
@@ -499,16 +500,19 @@ export class ExchangeEngine {
       completed.push("accounts");
       failedAt = "store";
       checkApplyFault(this, "afterAccounts");
+      reachCrash("applyAccounts");
 
       if (prepared.stagedOrders !== null) this.#store.commit(prepared.stagedOrders);
       completed.push("store");
       failedAt = "book";
       checkApplyFault(this, "afterStore");
+      reachCrash("applyStore");
 
       if (prepared.stagedBook !== null) this.#book.commit(prepared.stagedBook);
       completed.push("book");
       failedAt = "counters";
       checkApplyFault(this, "afterBook");
+      reachCrash("applyBook");
 
       // Counters advance ONLY here, once every component has accepted.
       this.#counters = prepared.transaction.countersAfter;

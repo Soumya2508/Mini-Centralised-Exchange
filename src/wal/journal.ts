@@ -17,6 +17,7 @@ import type { AuthorityDomain } from "../queue/identity.js";
 import { decodeRecord, encodeRecord, type WalRecord } from "./codec.js";
 import { WalLock } from "./lock.js";
 import { scanLog, logExists, type ScanOutcome } from "./scanner.js";
+import { reachCrash } from "./crashpoints.js";
 import { WalWriter } from "./writer.js";
 
 export interface DecisionIdentity {
@@ -126,11 +127,14 @@ export class Journal {
    */
   public async recordAccepted(id: DecisionIdentity, transaction: ResolvedTransaction): Promise<number> {
     const decisionSeq = this.#take();
-    this.#writer.append(encodeRecord({
+    const frame = encodeRecord({
       type: "accepted", decisionSeq,
       domain: id.domain, identity: id.identity, idempotencyKey: id.idempotencyKey,
       userId: id.userId, transaction,
-    }));
+    });
+    reachCrash("beforeAppend");
+    this.#writer.append(frame);
+    reachCrash("afterAppendBeforeFsync");
     await this.#writer.syncAsync();
     return decisionSeq;
   }
@@ -146,12 +150,15 @@ export class Journal {
    */
   public async recordRejected(id: DecisionIdentity, code: string, message: string): Promise<number> {
     const decisionSeq = this.#take();
-    this.#writer.append(encodeRecord({
+    const frame = encodeRecord({
       type: "rejected", decisionSeq,
       domain: id.domain, identity: id.identity, idempotencyKey: id.idempotencyKey,
       userId: id.userId,
       rejection: { code, message: message.slice(0, 1024) },
-    }));
+    });
+    reachCrash("beforeAppend");
+    this.#writer.append(frame);
+    reachCrash("afterAppendBeforeFsync");
     await this.#writer.syncAsync();
     return decisionSeq;
   }

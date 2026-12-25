@@ -1,0 +1,368 @@
+{
+  "stage": "D",
+  "environment": {
+    "commit": "9a0bb1b",
+    "nodeVersion": "v22.23.5",
+    "v8Version": "12.4.254.21-node.57",
+    "platform": "linux",
+    "arch": "x64",
+    "cpuModel": "Intel(R) Xeon(R) Processor @ 2.60GHz",
+    "cpuCount": 2,
+    "totalMemoryGiB": "7.8",
+    "osRelease": "6.18.44-fc-v5705",
+    "capturedAt": "2026-12-25T06:24:36.035Z"
+  },
+  "wallClockSeconds": 4.256,
+  "recordSizes": [
+    {
+      "shape": "rejected decision",
+      "trades": 0,
+      "payloadBytes": 277,
+      "frameBytes": 297
+    },
+    {
+      "shape": "administrative credit",
+      "trades": 0,
+      "payloadBytes": 654,
+      "frameBytes": 674
+    },
+    {
+      "shape": "resting placement",
+      "trades": 0,
+      "payloadBytes": 857,
+      "frameBytes": 877
+    },
+    {
+      "shape": "single-maker execution",
+      "trades": 1,
+      "payloadBytes": 1292,
+      "frameBytes": 1312
+    },
+    {
+      "shape": "4-maker sweep",
+      "trades": 4,
+      "payloadBytes": 2181,
+      "frameBytes": 2201
+    },
+    {
+      "shape": "16-maker sweep",
+      "trades": 16,
+      "payloadBytes": 5851,
+      "frameBytes": 5871
+    },
+    {
+      "shape": "64-maker sweep",
+      "trades": 64,
+      "payloadBytes": 20460,
+      "frameBytes": 20480
+    },
+    {
+      "shape": "cancellation",
+      "trades": 0,
+      "payloadBytes": 731,
+      "frameBytes": 751
+    }
+  ],
+  "components": {
+    "encodePayload": {
+      "samples": 300,
+      "percentileBasis": "individual operations",
+      "meanNs": 9773.726666666667,
+      "minNs": 7780,
+      "p50Ns": 9266,
+      "p95Ns": 11898,
+      "p99Ns": 16840,
+      "maxNs": 50756,
+      "stdDevNs": 3863.0589138603054,
+      "relativeStdDev": 0.3952493297193672,
+      "reciprocalOfMedianLatencyPerSecond": 107921.43319663285
+    },
+    "checksumPayload": {
+      "samples": 300,
+      "percentileBasis": "individual operations",
+      "meanNs": 708,
+      "minNs": 547,
+      "p50Ns": 668,
+      "p95Ns": 781,
+      "p99Ns": 1153,
+      "maxNs": 5137,
+      "stdDevNs": 385.7877914086966,
+      "relativeStdDev": 0.5448980104642607,
+      "reciprocalOfMedianLatencyPerSecond": 1497005.988023952
+    },
+    "encodeFrame": {
+      "samples": 300,
+      "percentileBasis": "individual operations",
+      "meanNs": 1753.9266666666667,
+      "minNs": 1170,
+      "p50Ns": 1512,
+      "p95Ns": 1963,
+      "p99Ns": 3281,
+      "maxNs": 51436,
+      "stdDevNs": 2933.97261540655,
+      "relativeStdDev": 1.6728023304318407,
+      "reciprocalOfMedianLatencyPerSecond": 661375.6613756614
+    },
+    "append": {
+      "samples": 300,
+      "percentileBasis": "individual operations",
+      "meanNs": 15541.13,
+      "minNs": 5125,
+      "p50Ns": 11804,
+      "p95Ns": 36479,
+      "p99Ns": 54577,
+      "maxNs": 63379,
+      "stdDevNs": 10355.171582021227,
+      "relativeStdDev": 0.6663075067270673,
+      "reciprocalOfMedianLatencyPerSecond": 84717.04506946797
+    },
+    "fsync": {
+      "samples": 300,
+      "percentileBasis": "individual operations",
+      "meanNs": 262694.5466666667,
+      "minNs": 109302,
+      "p50Ns": 234373,
+      "p95Ns": 517299,
+      "p99Ns": 735983,
+      "maxNs": 766893,
+      "stdDevNs": 125425.46525625416,
+      "relativeStdDev": 0.4774574381074101,
+      "reciprocalOfMedianLatencyPerSecond": 4266.703075866248
+    },
+    "enginePlanAndPrepare": {
+      "samples": 300,
+      "percentileBasis": "individual operations",
+      "meanNs": 30727.4,
+      "minNs": 17478,
+      "p50Ns": 25570,
+      "p95Ns": 62312,
+      "p99Ns": 89387,
+      "maxNs": 132374,
+      "stdDevNs": 15672.434300601399,
+      "relativeStdDev": 0.5100475243789386,
+      "reciprocalOfMedianLatencyPerSecond": 39108.33007430583
+    },
+    "engineApply": {
+      "samples": 300,
+      "percentileBasis": "individual operations",
+      "meanNs": 9712.496666666666,
+      "minNs": 1168,
+      "p50Ns": 1790,
+      "p95Ns": 3506,
+      "p99Ns": 12690,
+      "maxNs": 2074741,
+      "stdDevNs": 119939.91948581308,
+      "relativeStdDev": 12.349030697477348,
+      "reciprocalOfMedianLatencyPerSecond": 558659.217877095
+    },
+    "recordBytes": 1312
+  },
+  "architectures": [
+    {
+      "architecture": "direct-stage-a",
+      "commands": 2000,
+      "wallClockMs": 130.632683,
+      "attemptedSubmissionsPerSecond": 15310.104286842216,
+      "uniqueExecutionsPerSecond": 15310.104286842216,
+      "acceptedTransactionsPerSecond": 13932.194901026416,
+      "durableDecisionsPerSecond": 0,
+      "rejectedDecisionsPerSecond": 1377.9093858157994,
+      "tradesPerSecond": 9484.609605698752,
+      "walBytesPerSecond": 0,
+      "walBytesTotal": 0,
+      "queueWaitP50Ns": null,
+      "engineServiceP50Ns": 41796,
+      "counts": {
+        "accepted": 1820,
+        "rejected": 180,
+        "trades": 1239
+      }
+    },
+    {
+      "architecture": "stage-c-queued",
+      "commands": 2000,
+      "wallClockMs": 173.906352,
+      "attemptedSubmissionsPerSecond": 11500.442491025286,
+      "uniqueExecutionsPerSecond": 11500.442491025286,
+      "acceptedTransactionsPerSecond": 10465.40266683301,
+      "durableDecisionsPerSecond": 0,
+      "rejectedDecisionsPerSecond": 1035.0398241922755,
+      "tradesPerSecond": 7124.524123190164,
+      "walBytesPerSecond": 0,
+      "walBytesTotal": 0,
+      "queueWaitP50Ns": 5570.5,
+      "engineServiceP50Ns": 28339.5,
+      "counts": {
+        "accepted": 1820,
+        "rejected": 180,
+        "trades": 1239,
+        "other": 0
+      }
+    },
+    {
+      "architecture": "stage-d-durable",
+      "commands": 2000,
+      "wallClockMs": 1203.72237,
+      "attemptedSubmissionsPerSecond": 1661.5126958220442,
+      "uniqueExecutionsPerSecond": 1661.5126958220442,
+      "acceptedTransactionsPerSecond": 1511.9765531980602,
+      "durableDecisionsPerSecond": 1661.5126958220442,
+      "rejectedDecisionsPerSecond": 149.53614262398398,
+      "tradesPerSecond": 1029.3071150617563,
+      "walBytesPerSecond": 1864724.0060845593,
+      "walBytesTotal": 2244610,
+      "queueWaitP50Ns": 8597.5,
+      "engineServiceP50Ns": 470530.5,
+      "counts": {
+        "accepted": 1820,
+        "rejected": 180,
+        "trades": 1239,
+        "other": 0
+      }
+    },
+    {
+      "architecture": "direct-stage-a",
+      "commands": 2000,
+      "wallClockMs": 60.687444,
+      "attemptedSubmissionsPerSecond": 32955.746167197285,
+      "uniqueExecutionsPerSecond": 32955.746167197285,
+      "acceptedTransactionsPerSecond": 29989.72901214953,
+      "durableDecisionsPerSecond": 0,
+      "rejectedDecisionsPerSecond": 2966.0171550477558,
+      "tradesPerSecond": 20416.08475057872,
+      "walBytesPerSecond": 0,
+      "walBytesTotal": 0,
+      "queueWaitP50Ns": null,
+      "engineServiceP50Ns": 19955,
+      "counts": {
+        "accepted": 1820,
+        "rejected": 180,
+        "trades": 1239
+      }
+    },
+    {
+      "architecture": "stage-c-queued",
+      "commands": 2000,
+      "wallClockMs": 57.895671,
+      "attemptedSubmissionsPerSecond": 34544.89714783684,
+      "uniqueExecutionsPerSecond": 34544.89714783684,
+      "acceptedTransactionsPerSecond": 31435.856404531525,
+      "durableDecisionsPerSecond": 0,
+      "rejectedDecisionsPerSecond": 3109.0407433053156,
+      "tradesPerSecond": 21400.563783084923,
+      "walBytesPerSecond": 0,
+      "walBytesTotal": 0,
+      "queueWaitP50Ns": 1588,
+      "engineServiceP50Ns": 13772,
+      "counts": {
+        "accepted": 1820,
+        "rejected": 180,
+        "trades": 1239,
+        "other": 0
+      }
+    },
+    {
+      "architecture": "stage-d-durable",
+      "commands": 2000,
+      "wallClockMs": 1117.632834,
+      "attemptedSubmissionsPerSecond": 1789.4964599796288,
+      "uniqueExecutionsPerSecond": 1789.4964599796288,
+      "acceptedTransactionsPerSecond": 1628.4417785814621,
+      "durableDecisionsPerSecond": 1789.4964599796288,
+      "rejectedDecisionsPerSecond": 161.0546813981666,
+      "tradesPerSecond": 1108.59305695738,
+      "walBytesPerSecond": 2008360.8245174373,
+      "walBytesTotal": 2244610,
+      "queueWaitP50Ns": 5083,
+      "engineServiceP50Ns": 411750.5,
+      "counts": {
+        "accepted": 1820,
+        "rejected": 180,
+        "trades": 1239,
+        "other": 0
+      }
+    },
+    {
+      "architecture": "direct-stage-a",
+      "commands": 2000,
+      "wallClockMs": 38.143063,
+      "attemptedSubmissionsPerSecond": 52434.17394140581,
+      "uniqueExecutionsPerSecond": 52434.17394140581,
+      "acceptedTransactionsPerSecond": 47715.098286679284,
+      "durableDecisionsPerSecond": 0,
+      "rejectedDecisionsPerSecond": 4719.075654726523,
+      "tradesPerSecond": 32482.9707567009,
+      "walBytesPerSecond": 0,
+      "walBytesTotal": 0,
+      "queueWaitP50Ns": null,
+      "engineServiceP50Ns": 12362,
+      "counts": {
+        "accepted": 1820,
+        "rejected": 180,
+        "trades": 1239
+      }
+    },
+    {
+      "architecture": "stage-c-queued",
+      "commands": 2000,
+      "wallClockMs": 47.719172,
+      "attemptedSubmissionsPerSecond": 41911.87558744733,
+      "uniqueExecutionsPerSecond": 41911.87558744733,
+      "acceptedTransactionsPerSecond": 38139.806784577064,
+      "durableDecisionsPerSecond": 0,
+      "rejectedDecisionsPerSecond": 3772.0688028702593,
+      "tradesPerSecond": 25964.406926423617,
+      "walBytesPerSecond": 0,
+      "walBytesTotal": 0,
+      "queueWaitP50Ns": 1257,
+      "engineServiceP50Ns": 10918,
+      "counts": {
+        "accepted": 1820,
+        "rejected": 180,
+        "trades": 1239,
+        "other": 0
+      }
+    },
+    {
+      "architecture": "stage-d-durable",
+      "commands": 2000,
+      "wallClockMs": 1046.933076,
+      "attemptedSubmissionsPerSecond": 1910.3417838715795,
+      "uniqueExecutionsPerSecond": 1910.3417838715795,
+      "acceptedTransactionsPerSecond": 1738.4110233231374,
+      "durableDecisionsPerSecond": 1910.3417838715795,
+      "rejectedDecisionsPerSecond": 171.93076054844215,
+      "tradesPerSecond": 1183.4567351084436,
+      "walBytesPerSecond": 2143986.135747993,
+      "walBytesTotal": 2244610,
+      "queueWaitP50Ns": 5475,
+      "engineServiceP50Ns": 413702.5,
+      "counts": {
+        "accepted": 1820,
+        "rejected": 180,
+        "trades": 1239,
+        "other": 0
+      }
+    }
+  ],
+  "repeats": 3,
+  "seed": 211,
+  "commands": 2000,
+  "storage": {
+    "directory": "/tmp/walbench-arch-9956",
+    "tmpdir": "/tmp",
+    "filesystem": "/dev/vda       ext4   264212084 13006144  62647976      18% /",
+    "mount": "ext4   rw,relatime,discard,nobarrier,no_prefetch_block_bitmaps,resv_strict,resuid=65534,resgid=65534"
+  },
+  "limitations": [
+    "A process-kill recovery test is not a power-loss durability test. SIGKILL leaves the kernel's page cache intact, so bytes written but not yet fsynced still reach the file; a power cut does not behave that way, and whether fsync's barrier is honoured depends on the device and the filesystem. The storage block above records what was actually measured on.",
+    "The fsync figures here are for THIS container's filesystem, which may not issue a true device barrier. On hardware with a real barrier fsync is commonly 0.5-10 ms, which would dominate every other component by an order of magnitude.",
+    "Component timings (encode, checksum, frame, append, fsync, plan, apply) are measured DIRECTLY and individually. They are not derived from the end-to-end total, and the difference between their sum and the total is explicitly not attributed to any one of them.",
+    "Record sizes are measured from real transactions produced by the engine, with a representative identity and idempotency key. A record's size grows with its fill count, so the sweep shapes bound what a single decision can cost.",
+    "durableDecisionsPerSecond counts accepted transactions AND business rejections, because both are recorded and fsynced. It is zero for the non-durable architectures by definition, not because nothing happened.",
+    "A cached duplicate lookup is never counted as a newly processed transaction; this workload issues no duplicates, so attempted and unique rates coincide here by construction.",
+    "Group commit is deliberately absent. Stage D establishes a correct per-decision durable baseline; group commit is a separate architectural change to be measured against this baseline in Stage E.",
+    "All three architectures run the identical command sequence against identical funded starting state in the same process and container. Absolute figures are not reproducible elsewhere; the comparison between them is the useful part.",
+    "Invariants are checked after every run, outside the timed section, and a run that broke them would abort the benchmark rather than report a figure."
+  ]
+}

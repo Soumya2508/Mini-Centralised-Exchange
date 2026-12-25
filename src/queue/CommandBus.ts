@@ -52,6 +52,7 @@ import type { OrderRecord } from "../state/OrderStore.js";
 import type { LevelView } from "../state/OrderBook.js";
 import { snapshotPlainObject, type Market, type Side } from "../domain/units.js";
 import type { Journal, DecisionIdentity } from "../wal/journal.js";
+import { reachCrash } from "../wal/crashpoints.js";
 import { RingQueue } from "./RingQueue.js";
 import {
   canonicalIdentity, rebuildRaw, scopeKey, IdempotencyKeyError,
@@ -698,6 +699,7 @@ export class CommandBus {
         // while the state change stood, killed the consumer permanently, and
         // surfaced as an unhandled rejection.
         entry.settle(outcome);
+        reachCrash("afterResponse");
 
         if (this.#observer !== null) {
           try {
@@ -791,6 +793,7 @@ export class CommandBus {
     }
 
     // ── 3. Apply. A durable record now exists. ──
+    reachCrash("afterFsyncBeforeApply");
     let applied;
     try {
       applied = this.#engine.applyPrepared(decision.decision);
@@ -812,6 +815,7 @@ export class CommandBus {
         message: this.#failStop.message, duplicate: false,
       });
     }
+    reachCrash("afterApplyBeforeResponse");
     return Object.freeze({ status: "accepted" as const, transaction: applied.transaction, duplicate: false });
   }
 

@@ -1,0 +1,76 @@
+/**
+ * A child process that performs one durable decision and is SIGKILLed at a
+ * named boundary.
+ *
+ * SIGKILL rather than an exception on purpose: a throw runs `finally` blocks,
+ * settles promises and lets the runtime flush, none of which a real crash
+ * does. The parent compares what the log holds afterwards against what the
+ * child reported before dying.
+ *
+ * Usage: node crash-child.js <directory> <crashPoint|none> <phase>
+ *   phase "setup"  - fund accounts and rest an order, then exit cleanly
+ *   phase "decide" - submit the command that crosses, crashing at the point
+ */
+
+import { DurableExchange } from "../../src/wal/DurableExchange.js";
+import { armCrash, type CrashPoint } from "../../src/wal/crashpoints.js";
+
+const MARKET_INPUT = {
+  base: "BTC", quote: "USDT", baseDecimals: 8, quoteDecimals: 6,
+  tickSize: 10_000n, lotSize: 10_000n,
+};
+
+const [directory, point, phase] = process.argv.slice(2);
+if (directory === undefined || point === undefined || phase === undefined) {
+  process.stderr.write("usage: crash-child <dir> <point|none> <setup|decide>\n");
+  process.exit(2);
+}
+
+const say = (o: unknown): void => {
+  process.stdout.write(`${JSON.stringify(o, (_k, v) => (typeof v === "bigint" ? v.toString() : v))}\n`);
+};
+
+async function main(): Promise<void> {
+  const x = DurableExchange.open(directory as string, MARKET_INPUT);
+
+  if (phase === "setup") {
+    await x.submitAdmin({ command: { kind: "credit", userId: 1, asset: "USDT", amount: "100000000000" } });
+    await x.submitAdmin({ command: { kind: "credit", userId: 2, asset: "BTC", amount: "10000000000" } });
+    await x.submit({ command: { kind: "place", userId: 2, side: "sell", price: "100000000", quantity: "100000000" } });
+    say({ phase: "setup", decisions: x.nextDecisionSeq - 1, orders: x.allOrders().length });
+    await x.shutdown();
+    return;
+  }
+
+  // The decision under test: a buy that crosses the resting sell, so it moves
+  // balances, creates a trade and changes two orders - the richest record the
+  // engine can produce for a single command.
+  if (point !== "none") {
+    armCrash(point as CrashPoint, () => {
+      say({ reached: point });
+      // Kill without unwinding. No flush, no finally, no promise settlement.
+      process.kill(process.pid, "SIGKILL");
+      // If the signal has not landed yet, block so nothing further runs.
+      const until = Date.now() + 5_000;
+      while (Date.now() < until) { /* spin until the kernel stops us */ }
+    });
+  }
+
+  const outcome = await x.submit({
+    command: { kind: "place", userId: 1, side: "buy", price: "100000000", quantity: "100000000" },
+    idempotencyKey: "crash-key",
+  });
+  say({
+    phase: "decide", status: outcome.status,
+    transactionSeq: outcome.status === "accepted" ? outcome.transaction.transactionSeq : null,
+    trades: outcome.status === "accepted" ? outcome.transaction.trades.length : 0,
+    decisions: x.nextDecisionSeq - 1,
+    balance1: x.balanceOf(1, "BTC"), balance2: x.balanceOf(2, "USDT"),
+  });
+  await x.shutdown();
+}
+
+void main().catch((error: unknown) => {
+  say({ error: error instanceof Error ? error.message : String(error) });
+  process.exit(3);
+});
