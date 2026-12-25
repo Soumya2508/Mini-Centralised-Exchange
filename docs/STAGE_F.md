@@ -65,13 +65,31 @@ necessarily trusted rather than checked.
 - eight market fields against the configured market
 - that the filename's decision sequence matches the contents
 - that `walOffset` lands exactly on a frame boundary in the current log
-- that the digest of the current log's prefix up to `walOffset` matches the
-  digest recorded in the checkpoint — this is the history binding
+- that `walOffset` is a real frame boundary, that the covered prefix begins
+  with a genesis record, and that the offset sits exactly `decisionSeq`
+  decisions into the log — the digest cannot establish this, because a valid
+  digest at the wrong point is still a valid digest
+- that the SHA-256 digest of the current log's prefix up to `walOffset` matches
+  the digest recorded in the checkpoint — this is the history binding. SHA-256
+  rather than CRC-32 because a 32-bit check value collides by chance roughly
+  once in four billion, which is not a sound basis for trusting a file in place
+  of reading history; CRC-32 remains in use for WAL frame integrity, where
+  detecting accidental corruption is the job. The cost is measured in Part 8.3
+  of the benchmarks: roughly 5× the CRC-32 digest, and the largest single
+  component of snapshot-assisted startup
 - every structural and arithmetic property of the restored state: canonical
   integers, price and quantity alignment, quantity identity, status agreement,
   duplicate ids, balance ceilings, supply range, and **conservation at the
   door** (balances must sum to supply)
 - all ten engine invariants after restore, before any admission
+
+**Checkpointed, and restored exactly:** the complete resolved transaction of
+every accepted idempotency decision, so a retry of the same scoped key and
+canonical command returns the ORIGINAL outcome rather than a note that the key
+was spent. The guarantee is not merely that a key cannot execute twice. These
+entries are re-validated on load by the WAL's own transaction decoder, and a
+checkpoint listing a key twice, or listing an accepted decision with no
+transaction, is refused.
 
 **Verified during tail replay:** every decision after the checkpoint is decoded,
 semantically validated against the live state, and applied — exactly as in a
@@ -102,6 +120,9 @@ prefix, bounded by a cryptographic-strength-independent byte digest.
 
 No WAL retirement, compaction, segmentation, background copy-on-write capture,
 replication, or distributed coordination. The log still holds all history; a
-checkpoint only lets recovery skip reading most of it. Snapshot capture pauses
-mutation, which is acceptable at the state sizes measured and would not be at
-much larger ones — see the benchmarks.
+checkpoint only lets recovery skip reading most of it. Snapshot capture pauses mutation for the whole of its work — capture, digest,
+serialization, writes, both fsyncs, rename and prune all run synchronously on
+the consumer's thread — which measures 53.8 ms at 20,000 resting orders. That
+is acceptable at the state sizes measured and would not be at much larger ones;
+see Part 8.1 of the benchmarks, which also corrects two earlier claims of mine
+about where that time goes.
