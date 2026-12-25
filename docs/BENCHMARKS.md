@@ -837,3 +837,104 @@ burst a caller can produce.
   rejected are counted separately; neither is an error.
 - Every run asserts the Stage A invariants afterwards and throws if any fail, so
   no figure above was produced by an engine in a broken state.
+
+# Part 6 — per-decision durable WAL (Stage D)
+
+Run with `npm run bench:wal` (`REPEATS` / `COMMANDS` to change the shape).
+
+Three architectures on the **identical** command sequence against identical
+funded starting state, in one process and container: direct Stage A, Stage C
+queued and non-durable, Stage D queued and per-decision durable.
+
+## Record sizes, from real transactions
+
+The Stage D proposal probed with a 102-byte synthetic record. Review 14 asked
+for actual sizes, and they are an order of magnitude larger:
+
+| shape | trades | payload | frame |
+|---|---|---|---|
+| rejected decision | 0 | 277 B | 297 B |
+| administrative credit | 0 | 654 B | 674 B |
+| cancellation | 0 | 731 B | 751 B |
+| resting placement | 0 | 857 B | 877 B |
+| single-maker execution | 1 | 1,292 B | 1,312 B |
+| 4-maker sweep | 4 | 2,181 B | 2,201 B |
+| 16-maker sweep | 16 | 5,851 B | 5,871 B |
+| 64-maker sweep | 64 | 20,460 B | 20,480 B |
+
+The common crossing case is **13× the probe**. A record grows with its fill
+count, so the sweep rows bound what one decision can cost. Frame overhead is a
+flat 20 bytes.
+
+## Component latencies, measured directly
+
+Each timed individually against real work, **not** derived from the end-to-end
+total:
+
+| component | p50 | p99 | share of the sum |
+|---|---|---|---|
+| **fsync** | **234.37 µs** | 735.98 µs | **82.2%** |
+| engine plan + prepare | 25.57 µs | 89.39 µs | 9.0% |
+| append | 11.80 µs | 54.58 µs | 4.1% |
+| encode payload | 9.27 µs | 16.84 µs | 3.3% |
+| encode frame | 1.51 µs | 3.28 µs | 0.5% |
+| engine apply | 1.79 µs | 12.69 µs | 0.6% |
+| checksum payload | 668 ns | 1.15 µs | 0.2% |
+| sum | 284.98 µs | — | |
+
+The sum is reported as a sum, and the difference between it and the end-to-end
+figure is **not** attributed to any one component.
+
+## Architecture comparison
+
+| architecture | wall ms | attempted/s | accepted txn/s | durable decisions/s | trades/s | WAL B/s | service p50 | queue wait p50 |
+|---|---|---|---|---|---|---|---|---|
+| direct Stage A | 61 | 32,956 | 29,990 | 0 | 20,416 | 0 | 19.95 µs | — |
+| Stage C queued | 58 | 34,545 | 31,436 | 0 | 21,401 | 0 | 13.77 µs | 1.59 µs |
+| **Stage D durable** | 1,118 | 1,789 | **1,628** | **1,789** | 1,109 | 2,008,361 | 413.70 µs | 5.47 µs |
+
+**Durability costs 19.3×** on accepted transactions per second, at 2.0 MB/s of
+log. `durableDecisionsPerSecond` exceeds `acceptedTransactionsPerSecond`
+because it counts business rejections too: both are recorded and fsynced, and
+roughly 10% of this workload is deliberately unaffordable.
+
+Four fifths of the cost is one barrier per decision, and everything else is
+already cheap — which is the entire argument of
+`docs/STAGE_E_GROUP_COMMIT_PROPOSAL.md`.
+
+## The limitation these figures cannot escape
+
+The benchmark records the mount options of the directory it writes to. On this
+container:
+
+```
+ext4  rw,relatime,discard,nobarrier,...
+```
+
+**`nobarrier`.** fsync does not issue a device cache flush here, so 234 µs is a
+floor and **no figure in this part demonstrates power-loss durability.** This
+was a suspicion in the Stage D proposal; it is now a measurement.
+
+The crash tests do not close the gap either. SIGKILL destroys the process but
+leaves the kernel's page cache intact, so bytes appended and not yet fsynced
+still reach the file — demonstrated directly in test X10, where an
+appended-but-unsynced frame survives the kill. What the crash tests establish is
+correct behaviour under *process* failure; device-level durability is not
+established by anything here.
+
+## Limitations
+
+- Group commit is deliberately absent. Stage D is a correct per-decision
+  baseline; group commit is a separate architectural change to be measured
+  against it in Stage E.
+- fsync figures are for this container's filesystem with barriers disabled. On
+  hardware honouring a real barrier, fsync is commonly 0.5–10 ms and would
+  dominate every other component by an order of magnitude.
+- A cached duplicate lookup is never counted as a newly processed transaction.
+  This workload issues no duplicates, so attempted and unique rates coincide
+  here by construction rather than by measurement.
+- Invariants are checked after every run, outside the timed section. A run that
+  broke them aborts the benchmark rather than reporting a figure.
+- Absolute figures are not reproducible elsewhere; the comparison between the
+  three architectures, which share a workload, a process and a container, is the
+  useful part.
