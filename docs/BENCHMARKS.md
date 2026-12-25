@@ -938,3 +938,114 @@ established by anything here.
 - Absolute figures are not reproducible elsewhere; the comparison between the
   three architectures, which share a workload, a process and a container, is the
   useful part.
+
+# Part 7 — group commit (Stage E)
+
+Run with `npm run bench:gc` (`REPEATS` / `COMMANDS` to change the shape).
+Measured against the corrected Stage D baseline at `7737fc0`, on identical
+workloads, starting state, runtime and storage, in the same process.
+
+## Batch size sweep — mixed workload, pipelined
+
+| configuration | accepted txn/s | durable decisions/s | syncs/s | mean per sync | largest achieved | latency p50 | p95 |
+|---|---|---|---|---|---|---|---|
+| per-decision (baseline) | 1,815 | 2,069 | — | — | — | 199.3 ms | 361.4 ms |
+| group, max 1 | 1,963 (1.1×) | 2,237 | 2,282 | 1.0 | 1 | 157.8 ms | 333.6 ms |
+| group, max 4 | 3,724 (2.1×) | 4,244 | 1,146 | 3.8 | 4 | 105.9 ms | 178.2 ms |
+| group, max 8 | 4,132 (2.3×) | 4,709 | 695 | 6.9 | 8 | 70.0 ms | 156.7 ms |
+| group, max 16 | 8,842 (4.9×) | 10,076 | 869 | 11.8 | 16 | 45.7 ms | 74.4 ms |
+| group, max 32 | 13,122 (7.2×) | 14,954 | 804 | 19.0 | 32 | 25.0 ms | 51.1 ms |
+| group, max 64 | **16,052 (8.8×)** | 18,293 | 869 | 21.5 | 45 | 26.6 ms | 40.6 ms |
+
+A cap of 1 reaching parity with per-decision is the sanity check the design has
+to pass: with one decision per barrier, group commit *is* per-decision plus the
+batching machinery, and the 1.1× says that machinery costs nothing measurable.
+
+**Latency falls as the cap rises** — 199 ms to 26.6 ms at p50 — because the
+pipelined backlog clears roughly nine times faster. This is a property of a
+backlog, not of a lone request; see the submission shapes below.
+
+## Submission shape decides whether batching helps
+
+Crossing workload, batch cap 32:
+
+| shape | per-decision | group commit | change |
+|---|---|---|---|
+| sequential | 2,950 | 2,732 | **0.93× — slower** |
+| concurrent, 8 submitters | 3,427 | 7,575 | 2.2× |
+| pipelined | 3,422 | 14,513 | 4.2× |
+
+**Sequential submission is slower under group commit.** A lone command finds an
+empty queue, flushes at a batch of one, and pays the batching machinery for a
+barrier it would have paid for anyway. Nothing is deliberately delayed to fill a
+batch, so this is the honest cost of the mode when there is no concurrency to
+exploit — and it is the reason the per-decision mode is retained rather than
+replaced.
+
+## Workload shapes, pipelined, batch cap 32
+
+| workload | mode | accepted txn/s | durable decisions/s | trades/s | WAL B/s |
+|---|---|---|---|---|---|
+| non-crossing | per-decision | 3,745 | 3,745 | 0 | 3,328,454 |
+| non-crossing | group 32 | 18,015 | 18,015 | 0 | 16,011,656 |
+| crossing | per-decision | 3,422 | 3,422 | 1,630 | 3,763,634 |
+| crossing | group 32 | 14,513 | 14,513 | 6,912 | 15,962,006 |
+| multi-maker sweep | per-decision | 2,691 | 2,691 | 2,368 | 3,342,235 |
+| multi-maker sweep | group 32 | 11,601 | 11,601 | 10,209 | 14,410,214 |
+| rejections | per-decision | 0 | 4,118 | 0 | 1,358,462 |
+| rejections | group 32 | 0 | **23,453** | 0 | 7,737,146 |
+| duplicates | per-decision | 3,075 | 3,075 | 0 | 2,738,567 |
+| duplicates | group 32 | 12,455 | 12,455 | 0 | 11,092,586 |
+
+The rejection row shows `accepted` at zero and `durable decisions` at 23,453,
+which is the point of keeping them as separate rates: every rejection is
+recorded and fsynced, none allocates a financial identifier, and a single rate
+would have hidden one or the other. Rejections are also the fastest workload
+because their record is the smallest (297 bytes).
+
+## Achieved batch size is not the configured maximum
+
+At a cap of 64 the mean achieved batch is 21.5 and the largest observed is 45.
+The suggested 1 ms age threshold binds first, at roughly 70 µs of construction
+per decision — so a batch cannot reach 64 within its age allowance on this
+hardware. Observed distribution at that setting:
+
+```
+{"1":16, "20":1, "30":1, "31":1, "32":3, "33":1, "34":1, "35":1,
+ "36":2, "38":2, "39":3, "42":4, "43":1, "45":1}
+```
+
+The sixteen batches of one are the tail of the run, where the queue empties.
+
+A related measurement error is worth recording: batch age was first measured
+with `Date.now()`, whose resolution **is** the 1 ms threshold, so a batch
+beginning late in a tick flushed microseconds later. That reported means of 3–5
+decisions with 38 of 41 flushes attributed to age — entirely an artefact of the
+clock. With a monotonic clock the same workload reaches 10.6 at 1 ms and 26.8 at
+5 ms, where the size cap is actually reached.
+
+## Limitations
+
+- **Achieved sizes are reported, never the configured maximum alone.** A batch
+  is bounded by whichever of size, queue-empty or age arrives first.
+- `submissionToResult` is timed caller-side and is what a client would see.
+  Queue wait and engine service are measured separately inside the consumer.
+  **The sum of component medians is not end-to-end latency** and is not
+  presented as such.
+- `durableDecisionsPerSecond` counts accepted transactions and business
+  rejections and **excludes cached duplicates**, which append no record and
+  consume no financial identifier.
+- In the multi-maker-sweep workload most commands are maker placements and one
+  in nine sweeps them, so **sweep latency is not isolated**: the distribution
+  mixes both and the placements dominate the count.
+- The `nobarrier` mount is a limitation of **this storage configuration** — fsync
+  issues no device cache flush here — and not a complete characterisation of
+  every device-cache operation. The measured fsync latency is **not** a
+  universal hardware lower bound; storage honouring a real barrier is commonly
+  far slower, which would make batching more valuable rather than less.
+- Timer firings fall as throughput rises (31 → 16 across the sweep) because the
+  run finishes sooner, not because the loop is less responsive. A run with zero
+  firings would indicate starvation; none had zero.
+- The proposal's predicted 8,000–20,000 transactions/s was a hypothesis stated
+  before measuring, not an acceptance condition. The measured 13,122 at a cap of
+  32 falls inside it; had it not, the figure would stand as measured.

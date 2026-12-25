@@ -14,7 +14,8 @@
     "bench:pg": "npm run build && node build/bench/pgrun.js",
     "test:pg:strict": "npm run build && node build/test/postgres/require-server.js && node --test 'build/test/postgres/*.test.js'",
     "bench:queue": "npm run build && node build/bench/queuerun.js",
-    "bench:wal": "npm run build && node build/bench/walrun.js"
+    "bench:wal": "npm run build && node build/bench/walrun.js",
+    "bench:gc": "npm run build && node build/bench/gcrun.js"
   },
   "keywords": [],
   "author": "",
