@@ -1,0 +1,147 @@
+# Local demonstration deployment.
+#
+# Four services: PostgreSQL, the exchange (writer + REST), an INDEPENDENT
+# projector process, and the terminal behind a reverse proxy.
+#
+# Two properties are deliberate and load-bearing:
+#
+#  1. PostgreSQL publishes NO host port. It is reachable only on the internal
+#     Compose network, by the exchange and the projector. A database that
+#     carries the read model has no reason to be exposed to the host.
+#  2. Everything that is published is bound to 127.0.0.1. These services have
+#     no authentication of any kind - demo identities are a header - so
+#     binding to all interfaces would expose an unauthenticated exchange to
+#     the local network.
+#
+# The projector runs as its own service rather than inside the exchange, so a
+# database outage or a projector crash cannot touch trading. That isolation is
+# the architectural claim this deployment exists to make good on.
+
+name: mcx
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: mcx
+      POSTGRES_PASSWORD: mcx_local_only
+      POSTGRES_DB: mcx
+      # Durability on. The read model is derived and could be rebuilt, but a
+      # demonstration that silently ran with fsync off would be measuring
+      # something other than what it claims.
+      POSTGRES_INITDB_ARGS: "--data-checksums"
+    command:
+      - postgres
+      - -c
+      - fsync=on
+      - -c
+      - synchronous_commit=on
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    # No `ports:`. Private to this network, by design.
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U mcx -d mcx"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+      start_period: 10s
+    restart: unless-stopped
+
+  exchange:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      PGHOST: postgres
+      PGPORT: "5432"
+      PGDATABASE: mcx
+      PGUSER: mcx
+      PGPASSWORD: mcx_local_only
+    command:
+      - node
+      - build/src/http/main.js
+      - --wal
+      - /data/wal
+      - --port
+      - "8080"
+      # --demo provisions the four demo accounts once, under fixed idempotency
+      # keys, so restarting does not re-credit them. The database is on by
+      # default; --no-db would turn the projected endpoints off.
+      - --demo
+      # Administrative funding endpoints are NOT enabled: --admin is absent.
+      # Adding it opens POST /api/admin/credit to every caller that can reach
+      # this server, which means anyone who can reach it can mint balances.
+      # Add it deliberately, for a controlled demonstration, and remove it
+      # afterwards.
+    volumes:
+      - waldata:/data
+    ports:
+      # Loopback only.
+      - "127.0.0.1:8080:8080"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/health || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 15s
+    restart: unless-stopped
+
+  projector:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    depends_on:
+      postgres:
+        condition: service_healthy
+      exchange:
+        # Started, not healthy: the projector waits for the log itself, which
+        # is the condition that actually matters. Waiting on the exchange's
+        # health check as well would deadlock if the exchange were slow.
+        condition: service_started
+    environment:
+      PGHOST: postgres
+      PGPORT: "5432"
+      PGDATABASE: mcx
+      PGUSER: mcx
+      PGPASSWORD: mcx_local_only
+      # How long to wait for the exchange to create its log on a cold start.
+      WAL_WAIT_MS: "120000"
+    command:
+      - node
+      - build/src/readmodel/main.js
+      - --wal
+      - /data/wal
+      # No --market. The market is read from the log's genesis record, so a
+      # first start against empty volumes needs no metadata prepared by hand.
+    volumes:
+      # The SAME volume as the exchange, read for replay. The exchange is the
+      # only writer; the WAL lock enforces that.
+      - waldata:/data
+    # No published ports: it serves nothing.
+    restart: unless-stopped
+
+  terminal:
+    build:
+      context: .
+      dockerfile: frontend/Dockerfile
+    depends_on:
+      exchange:
+        condition: service_started
+    ports:
+      # Loopback only. Open http://127.0.0.1:8081
+      - "127.0.0.1:8081:80"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:80/ >/dev/null || exit 1"]
+      interval: 10s
+      timeout: 3s
+      retries: 6
+    restart: unless-stopped
+
+volumes:
+  # Both persist across `docker compose down`. `down -v` discards them, which
+  # is how a genuine first-time start from empty volumes is tested.
+  pgdata:
+  waldata:

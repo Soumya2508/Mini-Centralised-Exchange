@@ -1,0 +1,101 @@
+{
+  "at": "2026-12-25T18:39:51.435Z",
+  "results": [
+    {
+      "n": 1,
+      "name": "the market loads from the API",
+      "pass": true,
+      "detail": "got \"BTC/USDT\""
+    },
+    {
+      "n": 2,
+      "name": "tick, lot and decimals are shown",
+      "pass": true,
+      "detail": "tick 0.010000 · lot 0.00010000 · 8/6 decimals"
+    },
+    {
+      "n": 3,
+      "name": "authoritative and projected data are visibly distinguished",
+      "pass": true,
+      "detail": "authoritative badges 2, projected badges 4"
+    },
+    {
+      "n": 4,
+      "name": "projected panels state the decision they reflect",
+      "pass": true,
+      "detail": "projected · decision 19"
+    },
+    {
+      "n": 5,
+      "name": "balances render as exact decimal strings",
+      "pass": true,
+      "detail": "no exponent or NaN in any rendered figure"
+    },
+    {
+      "n": 6,
+      "name": "account selection is independent per tab",
+      "pass": true,
+      "detail": "tab one \"bob\", tab two \"alice\""
+    },
+    {
+      "n": 7,
+      "name": "a misaligned price is refused before submission",
+      "pass": true,
+      "detail": "Price must be an exact multiple of the 0.010000 tick size."
+    },
+    {
+      "n": 8,
+      "name": "and submission is blocked while it is invalid",
+      "pass": true,
+      "detail": "submit disabled: true"
+    },
+    {
+      "n": 9,
+      "name": "an unaffordable order is explained in terms of reserved funds",
+      "pass": true,
+      "detail": "This needs 98999901.000000 USDT but only 989878.000000 is available. The exchange reserves funds before matching, so it would refuse this."
+    },
+    {
+      "n": 10,
+      "name": "an accepted order is acknowledged as durably recorded",
+      "pass": true,
+      "detail": "Accepted and durably recordedThe exchange has committed this decision to its log.Projected"
+    },
+    {
+      "n": 11,
+      "name": "the acknowledgement names the decision to refresh past",
+      "pass": true,
+      "detail": "decision 20"
+    },
+    {
+      "n": 12,
+      "name": "projected panels are marked stale until refreshed",
+      "pass": true,
+      "detail": "a stale badge or note is shown"
+    },
+    {
+      "n": 13,
+      "name": "refreshing clears the staleness",
+      "pass": true,
+      "detail": "no stale badge remains after Refresh"
+    },
+    {
+      "n": 14,
+      "name": "an open order can be cancelled from the terminal",
+      "pass": true,
+      "detail": "order 11 was open [11,5]; now open [5]"
+    },
+    {
+      "n": 15,
+      "name": "the layout fits a narrow viewport without horizontal overflow",
+      "pass": true,
+      "detail": "page overflows by 0px at 420px wide"
+    },
+    {
+      "n": 16,
+      "name": "an uncertain outcome is shown as neither success nor failure, with a keyed retry",
+      "pass": true,
+      "detail": "a same-key retry is offered"
+    }
+  ]
+}

@@ -1,0 +1,9 @@
+node_modules
+build
+build-test
+frontend/node_modules
+frontend/dist
+frontend/build-test
+bench/results
+.git
+*.log
