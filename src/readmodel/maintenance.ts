@@ -239,9 +239,16 @@ export async function rebuildLockStillHeld(client: pg.PoolClient): Promise<boole
 export async function maintenanceLockHolders(db: Database): Promise<{
   shared: number; exclusive: number;
 }> {
+  // Scoped to THIS database. Advisory locks are per-database - two databases
+  // in one cluster each hold their own - but pg_locks lists every database's,
+  // so without this filter the count included holders that have nothing to do
+  // with this read model. A second deployment sharing the cluster would have
+  // appeared to be holding this one's lease, and a diagnostic that reports
+  // exclusion belonging to someone else is worse than none.
   const result = await db.query(
     `SELECT mode, count(*)::bigint AS n FROM pg_locks
       WHERE locktype = 'advisory' AND objid = $1 AND granted
+        AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
       GROUP BY mode`,
     [String(MAINTENANCE_LOCK)]);
   let shared = 0;

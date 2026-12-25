@@ -244,10 +244,33 @@ export class ExchangeServer {
   #routes(app: Express): void {
     const { exchange, market } = this.#options;
 
+    /**
+     * Health and readiness.
+     *
+     * A poisoned writer reported `{"status":"ok","acceptingCommands":true}`,
+     * because neither flag it consulted covers fail-stop: the process is alive
+     * and has not been asked to shut down, but it will refuse every command
+     * that arrives. An orchestrator reading that would keep routing traffic to
+     * a writer that cannot serve it.
+     *
+     * Three states now, and the status code distinguishes them so a check that
+     * reads only the code is still right: 200 healthy, 503 otherwise.
+     */
     app.get("/health", (_req, res) => {
-      res.json({
-        status: exchange.closed ? "closed" : "ok",
-        acceptingCommands: this.#accepting && !exchange.closed,
+      const poisoned = exchange.poisoned;
+      const closed = exchange.closed;
+      const accepting = this.#accepting && !closed && !poisoned;
+      const status = closed ? "closed" : poisoned ? "poisoned" : "ok";
+      res.status(accepting ? 200 : 503).json({
+        status,
+        acceptingCommands: accepting,
+        ...(poisoned
+          ? {
+            detail: "the writer has fail-stopped and refuses every command. Its log is "
+              + "intact; recovery replays it. This process must be restarted.",
+          }
+          : {}),
+        ...(closed && !poisoned ? { detail: "the exchange is shutting down" } : {}),
       });
     });
 

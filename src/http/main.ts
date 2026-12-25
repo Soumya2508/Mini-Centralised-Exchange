@@ -28,9 +28,18 @@ async function main(): Promise<void> {
       port: Number(process.env["PGPORT"] ?? 5433),
       database: process.env["PGDATABASE"] ?? "postgres",
       user: process.env["PGUSER"] ?? "postgres",
+      ...(process.env["PGPASSWORD"] === undefined
+        ? {} : { password: process.env["PGPASSWORD"] }),
     },
     provisionDemoBalances: flag("demo"),
-    enableAdmin: flag("demo"),
+    // Administrative funding is a SEPARATE flag from demo provisioning.
+    //
+    // These were one flag, which meant that asking for demo accounts also
+    // opened POST /api/admin/credit to every caller that could reach the
+    // server - letting anyone mint balances. Provisioning fixed starting
+    // balances once and exposing an endpoint that mints more are different
+    // decisions, and only the first is wanted in an ordinary deployment.
+    enableAdmin: flag("admin"),
   });
 
   process.stdout.write(`${JSON.stringify({
@@ -38,7 +47,11 @@ async function main(): Promise<void> {
     walDirectory: arg("wal"),
     recovery: app.recovery,
     projectedEndpoints: app.database !== null,
-    warning: "Demo identities are NOT authenticated. Local use only.",
+    adminEndpointsEnabled: flag("admin"),
+    warning: flag("admin")
+      ? "Demo identities are NOT authenticated AND administrative funding is ENABLED: any "
+        + "caller that can reach this server can mint balances. Local use only."
+      : "Demo identities are NOT authenticated. Local use only.",
   })}\n`);
 
   let closing = false;

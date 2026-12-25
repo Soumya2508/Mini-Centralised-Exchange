@@ -11,6 +11,7 @@
  */
 
 import * as fs from "node:fs";
+import * as path from "node:path";
 
 import { createMarket } from "../domain/units.js";
 import { Database } from "../postgres/db.js";
@@ -19,6 +20,7 @@ import {
   ensureReadModelMarket, migrateReadModel, setReadModelMarket, readReadModelMarket,
 } from "./migrate.js";
 import { readCursor } from "./cursor.js";
+import { genesisMarket } from "./reader.js";
 import { ProjectionWorker, projectionStatus } from "./worker.js";
 import { rebuildReadModel } from "./rebuild.js";
 
@@ -59,6 +61,36 @@ function parseArgs(argv: readonly string[]): Args {
   return { wal, rebuild, once, market };
 }
 
+/**
+ * Wait until the WAL directory holds a readable genesis record.
+ *
+ * A log file that exists but is empty is not ready: the exchange creates the
+ * file and then appends genesis, so a projector that accepted mere existence
+ * would read a zero-length log and conclude the history was empty.
+ */
+async function waitForGenesis(directory: string, timeoutMs: number): Promise<void> {
+  const deadline = Date.now() + Math.max(0, timeoutMs);
+  const file = path.join(directory, "wal.log");
+  for (;;) {
+    try {
+      if (fs.existsSync(file) && fs.statSync(file).size > 0) {
+        genesisMarket(directory);   // throws until genesis is readable
+        return;
+      }
+    } catch {
+      // Not ready yet; fall through to the wait below.
+    }
+    if (Date.now() >= deadline) {
+      throw new Error(
+        `no readable write-ahead log appeared at ${directory} within ${timeoutMs} ms. `
+        + "The exchange creates it on first start; check that it is running and that both "
+        + "processes point at the same directory.",
+      );
+    }
+    await new Promise<void>((resolve) => { setTimeout(resolve, 250); });
+  }
+}
+
 async function main(): Promise<void> {
   installExactTypeParsers();
   const args = parseArgs(process.argv.slice(2));
@@ -71,6 +103,11 @@ async function main(): Promise<void> {
   });
 
   try {
+    // In a composed deployment the projector may start before the exchange has
+    // created its log. Waiting for genesis is bounded and explicit, so an
+    // ordering accident becomes a short wait rather than a crash loop - and a
+    // log that never appears still fails with a clear reason.
+    await waitForGenesis(args.wal, Number(process.env["WAL_WAIT_MS"] ?? 60_000));
     await migrateReadModel(db);
 
     // The market: from the command line, or from what the read model already
@@ -81,13 +118,24 @@ async function main(): Promise<void> {
     } else {
       const stored = await readReadModelMarket(db);
       if (stored === null) {
-        throw new Error("no market recorded in the read model; pass --market on the first run");
+        // First run against an empty read model. The WAL's genesis record
+        // already states the market authoritatively, so it is read from there
+        // rather than demanded on the command line: a deployment starting from
+        // empty volumes must not need a human to supply metadata that the log
+        // itself carries.
+        const genesis = genesisMarket(args.wal);
+        marketInput = {
+          base: genesis.base, quote: genesis.quote,
+          baseDecimals: genesis.baseDecimals, quoteDecimals: genesis.quoteDecimals,
+          tickSize: genesis.tickSize, lotSize: genesis.lotSize,
+        };
+      } else {
+        marketInput = {
+          base: stored.base, quote: stored.quote,
+          baseDecimals: stored.baseDecimals, quoteDecimals: stored.quoteDecimals,
+          tickSize: stored.tickSize, lotSize: stored.lotSize,
+        };
       }
-      marketInput = {
-        base: stored.base, quote: stored.quote,
-        baseDecimals: stored.baseDecimals, quoteDecimals: stored.quoteDecimals,
-        tickSize: stored.tickSize, lotSize: stored.lotSize,
-      };
     }
     const market = createMarket(marketInput);
     // The WAL's genesis record is authoritative for what market a history
