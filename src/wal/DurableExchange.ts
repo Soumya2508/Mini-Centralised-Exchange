@@ -7,7 +7,6 @@
  * review 14 required before WAL integration.
  */
 
-import * as fs from "node:fs";
 import { hrtime } from "node:process";
 import * as path from "node:path";
 
@@ -28,7 +27,7 @@ import { logExists } from "./scanner.js";
 import { reachCrash } from "./crashpoints.js";
 import { checkRecordSemantics, checkRejectionSemantics } from "./semantics.js";
 import {
-  decodeSnapshot, listSnapshots, publishSnapshot, pruneSnapshots, walPrefixDigest,
+  listSnapshots, publishSnapshot, pruneSnapshots, readSnapshotFile, walPrefixDigest,
   SnapshotError, type SnapshotContents,
 } from "./snapshot.js";
 import type { WalRecord } from "./codec.js";
@@ -201,7 +200,7 @@ export class DurableExchange {
       for (const candidate of listSnapshots(directory)) {
         const loadStarted = hrtime.bigint();
         try {
-          const contents = decodeSnapshot(fs.readFileSync(candidate.path));
+          const contents = readSnapshotFile(candidate.path);
           // Verifying the covered prefix reads history back, so it is timed
           // apart from loading and validating the checkpoint itself.
           const digestStarted = hrtime.bigint();
@@ -221,9 +220,12 @@ export class DurableExchange {
           rejectedSnapshots.push(`${path.basename(candidate.path)}: ${error instanceof Error ? error.message : String(error)}`);
         }
       }
-      if (engine === null) {
-        engine = new ExchangeEngine(marketInput, GENESIS_COUNTERS);
-      }
+      // On the full-replay path the engine is NOT constructed here: the log's
+      // own genesis record is authoritative for where the counters started,
+      // and it has not been read yet. Constructing from defaults here is what
+      // discarded operator-chosen initial identifiers and reissued ones
+      // already reserved. It is built when genesis arrives, below.
+      //
       // The offset was read when the checkpoint was validated; re-reading and
       // re-decoding the file to recover one field would do the work twice.
       const from = usedSnapshot === null ? { fromOffset: 0, fromDecisionSeq: 1 } : {
@@ -234,7 +236,18 @@ export class DurableExchange {
       return {
         ...from,
         visit: (record): void => {
-          if (record.type === "genesis") return;      // the market is already established
+          if (record.type === "genesis") {
+            // The market is already established; the COUNTERS are not.
+            if (engine === null) {
+              engine = new ExchangeEngine(marketInput, record.counters);
+            }
+            return;
+          }
+          if (engine === null) {
+            throw new WalRecoveryError(
+              `decision ${record.decisionSeq} was reached before any genesis record established the counters`,
+            );
+          }
           const target = engine as ExchangeEngine;
           if (record.type === "accepted") {
             const problem = checkRecordSemantics(market, record, target);
@@ -269,6 +282,15 @@ export class DurableExchange {
     // Streaming happened inside openStreaming; replayStartedAt was taken just
     // before the visitor was handed over.
     replayNs = replayStartedAt === 0n ? 0n : hrtime.bigint() - replayStartedAt;
+
+    // streamLog refuses a log with no genesis when reading from offset zero,
+    // so this cannot normally happen; it is asserted rather than assumed,
+    // because the alternative is silently inventing counters.
+    if (engine === null) {
+      throw new WalRecoveryError(
+        `the log at ${directory} produced no engine: no checkpoint was usable and no genesis record was replayed`,
+      );
+    }
 
     const journal = opened.journal;
     try {
@@ -536,18 +558,19 @@ function seedFromSnapshot(contents: SnapshotContents): Map<string, SeededDecisio
         }),
       });
     } else {
-      // An accepted decision's full transaction is not retained in the
-      // snapshot - the WAL has it, and a second authoritative copy of trade
-      // history is exactly what the review forbids. What a retry needs is that
-      // the key is SPENT, so it is restored as a decided outcome carrying the
-      // transaction sequence it produced.
+      // The complete original outcome, so a retry returns exactly what the
+      // first submission returned. The contract is that the same scoped key
+      // and canonical command return the ORIGINAL result, not merely that the
+      // key cannot execute twice.
+      if (d.transaction === undefined) {
+        throw new WalRecoveryError(
+          `checkpointed decision ${JSON.stringify(d.scoped)} is accepted but carries no transaction`,
+        );
+      }
       out.set(d.scoped, {
         identity: d.identity,
         outcome: Object.freeze({
-          status: "rejected" as const, code: "ALREADY_DECIDED",
-          message: `this key was decided by transaction ${String(d.transactionSeq)} before the last checkpoint; `
-            + "the original result is in the write-ahead log",
-          duplicate: false,
+          status: "accepted" as const, transaction: d.transaction, duplicate: false,
         }),
       });
     }

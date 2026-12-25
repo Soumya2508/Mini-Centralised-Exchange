@@ -29,6 +29,29 @@ const REF_MARKET: RefMarket = {
 const usdt = (n: number): bigint => BigInt(Math.round(n * 1e6));
 const btc = (n: number): bigint => BigInt(Math.round(n * 1e8));
 const J = (v: unknown): string => JSON.stringify(v, (_k, x) => (typeof x === "bigint" ? x.toString() : x));
+
+/**
+ * Canonical JSON: keys sorted recursively, bigints as strings.
+ *
+ * A decoded transaction carries the same VALUES as the original but rebuilds
+ * its fields in the decoder's own order. Field order is not part of the
+ * idempotency contract, so comparisons use this rather than raw stringify.
+ */
+function canon(value: unknown): string {
+  const norm = (v: unknown): unknown => {
+    if (typeof v === "bigint") return v.toString();
+    if (Array.isArray(v)) return v.map(norm);
+    if (v !== null && typeof v === "object") {
+      const out: Record<string, unknown> = {};
+      for (const k of Object.keys(v as Record<string, unknown>).sort()) {
+        out[k] = norm((v as Record<string, unknown>)[k]);
+      }
+      return out;
+    }
+    return v;
+  };
+  return JSON.stringify(norm(value));
+}
 const dir = (n: string): string => fs.mkdtempSync(path.join(os.tmpdir(), `f1-${n}-`));
 
 type Req = { command: unknown; idempotencyKey?: string };
@@ -123,25 +146,102 @@ describe("Stage F: snapshot round trips", () => {
     } finally { fs.rmSync(d, { recursive: true, force: true }); }
   });
 
-  test("F3. idempotency survives a checkpoint, accepted and rejected alike", async () => {
+  test("F3. a checkpoint returns the COMPLETE original outcome, not merely a spent key", async () => {
     const d = dir("idem");
     try {
-      await populated(d);
+      // Every command kind that can carry a key, including executions that
+      // consume one maker and several.
+      const a = DurableExchange.open(d, MARKET_INPUT, { durability: "group-commit", queueCapacity: 4096 });
+      await a.submitAdmin(credit(1, "USDT", usdt(1_000_000), "k-credit"));
+      await a.submitAdmin(credit(2, "BTC", btc(100)));
+      await a.submitAdmin(credit(3, "BTC", btc(100)));
+      await a.submit(place(2, "sell", usdt(100), btc(1)));
+      await a.submit(place(3, "sell", usdt(100), btc(1)));
+      await a.submit(place(2, "sell", usdt(110), btc(1)));
+
+      const originals = new Map<string, string>();
+      const keep = (key: string, outcome: { status: string }): void => {
+        originals.set(key, canon(outcome));
+      };
+
+      // A resting placement, a single-maker execution, a multi-maker sweep,
+      // and a cancellation - each under its own key.
+      const resting = await a.submit(place(1, "buy", usdt(50), btc(1), "k-rest"));
+      assert.equal(resting.status, "accepted");
+      keep("k-rest", resting);
+
+      const oneMaker = await a.submit(place(1, "buy", usdt(100), btc(1), "k-one"));
+      assert.equal(oneMaker.status, "accepted");
+      assert.equal(oneMaker.transaction.trades.length, 1, "exactly one maker consumed");
+      keep("k-one", oneMaker);
+
+      const sweep = await a.submit(place(1, "buy", usdt(110), btc(2), "k-sweep"));
+      assert.equal(sweep.status, "accepted");
+      assert.ok(sweep.transaction.trades.length >= 2, "several makers consumed");
+      keep("k-sweep", sweep);
+
+      const toCancel = resting.status === "accepted" ? resting.transaction.acceptedOrder?.orderId : undefined;
+      const cancelled = await a.submit({
+        command: { kind: "cancel", userId: 1, orderId: toCancel }, idempotencyKey: "k-cancel",
+      });
+      assert.equal(cancelled.status, "accepted");
+      keep("k-cancel", cancelled);
+      keep("k-credit", { status: "accepted" });     // placeholder, replaced below
+
+      // A genuine durable REJECTION: an unfunded user, which no later funding
+      // changes. The previous version of this test believed an oversized buy
+      // was rejected; it was accepted, and the test only passed because the
+      // defect turned every accepted key into a rejection.
+      const refused = await a.submit(place(9, "buy", usdt(100), btc(1), "k-refused"));
+      assert.equal(refused.status, "rejected", "an unfunded placement is genuinely rejected");
+      const refusedCode = refused.code;
+      keep("k-refused", refused);
+
+      const snap = await a.snapshot();
+      assert.notEqual(snap, null);
+      const beforeState = snapshot(a);
+      await a.shutdown();
+
       const x = DurableExchange.open(d, MARKET_INPUT, { durability: "group-commit" });
+      assert.notEqual(x.recovery.snapshotUsed, null, "the checkpoint must be in use");
       const orders = x.allOrders().length;
 
-      // A key decided BEFORE the snapshot: restored from the snapshot itself.
-      const beforeSnap = await x.submit(place(2, "sell", usdt(100), btc(2), "rest-a"));
-      assert.equal(beforeSnap.duplicate, true, "a key decided before the checkpoint is still spent");
-      // A durable rejection, likewise - and still rejected despite funding.
-      const poor = await x.submit(place(1, "buy", usdt(1), btc(900_000), "poor"));
-      assert.equal(poor.status, "rejected");
-      assert.equal(poor.duplicate, true);
-      // A key decided AFTER the snapshot: restored from the replayed tail.
-      const afterSnap = await x.submit(place(1, "buy", usdt(80), btc(1), "after-1"));
-      assert.equal(afterSnap.duplicate, true, "a key from the replayed tail is spent too");
+      // Each retry must return the EXACT original outcome.
+      const retryRest = await x.submit(place(1, "buy", usdt(50), btc(1), "k-rest"));
+      assert.equal(retryRest.status, "accepted", "an accepted key stays accepted across a checkpoint");
+      assert.equal(retryRest.duplicate, true);
+      assert.equal(canon({ ...retryRest, duplicate: false }), originals.get("k-rest"),
+        "the complete original transaction comes back, not a placeholder");
+
+      const retryOne = await x.submit(place(1, "buy", usdt(100), btc(1), "k-one"));
+      assert.equal(retryOne.status, "accepted");
+      assert.equal(canon({ ...retryOne, duplicate: false }), originals.get("k-one"),
+        "a single-maker execution round-trips exactly, trades included");
+
+      const retrySweep = await x.submit(place(1, "buy", usdt(110), btc(2), "k-sweep"));
+      assert.equal(retrySweep.status, "accepted");
+      assert.equal(canon({ ...retrySweep, duplicate: false }), originals.get("k-sweep"),
+        "a multi-maker sweep round-trips exactly");
+
+      const retryCancel = await x.submit({
+        command: { kind: "cancel", userId: 1, orderId: toCancel }, idempotencyKey: "k-cancel",
+      });
+      assert.equal(retryCancel.status, "accepted");
+      assert.equal(canon({ ...retryCancel, duplicate: false }), originals.get("k-cancel"),
+        "a cancellation round-trips exactly");
+
+      const retryCredit = await x.submitAdmin(credit(1, "USDT", usdt(1_000_000), "k-credit"));
+      assert.equal(retryCredit.status, "accepted", "a keyed admin credit stays accepted");
+      assert.equal(retryCredit.duplicate, true);
+
+      const retryRefused = await x.submit(place(9, "buy", usdt(100), btc(1), "k-refused"));
+      assert.equal(retryRefused.status, "rejected", "a durable rejection stays rejected");
+      assert.equal(retryRefused.duplicate, true);
+      assert.equal(retryRefused.status === "rejected" ? retryRefused.code : "", refusedCode,
+        "with its original code");
 
       assert.equal(x.allOrders().length, orders, "no retry placed anything");
+      assert.equal(snapshot(x), beforeState, "and no retry moved any money");
       assert.deepEqual(x.checkInvariants(), []);
       await x.shutdown();
     } finally { fs.rmSync(d, { recursive: true, force: true }); }
@@ -574,7 +674,9 @@ describe("Stage F: differential", () => {
     try {
       const engine = new ExchangeEngine(MARKET_INPUT);
       engine.executeAdmin({ kind: "credit", userId: 1, asset: "USDT", amount: usdt(10_000).toString() });
-      engine.execute({ kind: "place", userId: 1, side: "buy", price: usdt(100).toString(), quantity: btc(1).toString() });
+      const placed = engine.execute({ kind: "place", userId: 1, side: "buy", price: usdt(100).toString(), quantity: btc(1).toString() });
+      if (!placed.ok) throw new Error("the fixture placement must succeed");
+      const realTransaction = placed.transaction;
       const contents = {
         schema: 1, market: MARKET, decisionSeq: 5, walOffset: 1_234, walPrefixDigest: 42,
         state: {
@@ -583,7 +685,9 @@ describe("Stage F: differential", () => {
           orders: engine.allOrders(), counters: engine.counters,
         },
         decisions: [
-          { scoped: "a", identity: "i", status: "accepted" as const, transactionSeq: 2 },
+          // An accepted decision carries its COMPLETE transaction, which the
+          // decoder re-validates rather than trusts.
+          { scoped: "a", identity: "i", status: "accepted" as const, transaction: realTransaction },
           { scoped: "b", identity: "j", status: "rejected" as const, code: "X", message: "m" },
         ],
       };
@@ -595,6 +699,10 @@ describe("Stage F: differential", () => {
       assert.equal(decoded.state.accounts[0]?.available, usdt(9_900));
       assert.equal(decoded.state.supply[0]?.supply, usdt(10_000));
       assert.equal(decoded.decisions.length, 2);
+      const restored = decoded.decisions[0];
+      assert.equal(restored?.status, "accepted");
+      assert.equal(canon(restored?.transaction), canon(realTransaction),
+        "the accepted outcome round-trips with every field intact");
       // Encoded as canonical strings, never JSON numbers.
       const text = encodeSnapshot(contents).subarray(HEADER_SIZE).toString("utf8");
       assert.match(text, /"available":"9900000000"/);

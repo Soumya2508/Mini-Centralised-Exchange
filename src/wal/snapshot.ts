@@ -22,13 +22,14 @@ import * as path from "node:path";
 import { crc32 } from "node:zlib";
 
 import { createMarket, type Market } from "../domain/units.js";
-import type { Counters } from "../engine/Planner.js";
+import type { Counters, ResolvedTransaction } from "../engine/Planner.js";
 import type { RestoredState } from "../engine/ExchangeEngine.js";
 import type { OrderRecord } from "../state/OrderStore.js";
 import type { UserId } from "../state/Accounts.js";
 import type { AuthorityDomain } from "../queue/identity.js";
 
-import { checksum, encodeFrame, decodeFrame } from "./format.js";
+import { decodeResolvedTransaction } from "./codec.js";
+import { checksum, encodeFrame, decodeFrame, FRAME_OVERHEAD } from "./format.js";
 import { scanIncrementally } from "./incremental.js";
 import { reachCrash } from "./crashpoints.js";
 import { syncDirectory } from "./lock.js";
@@ -52,12 +53,25 @@ export const SNAPSHOT_TEMP_SUFFIX = ".tmp";
 export const MAX_SNAPSHOT_BYTES = 256 * 1024 * 1024;
 
 /** One retained idempotency decision. */
+/**
+ * One checkpointed idempotency decision.
+ *
+ * An accepted decision carries its COMPLETE resolved transaction, not merely
+ * the sequence it produced. The idempotency contract is that the same scoped
+ * key and canonical command return the original outcome - not merely that the
+ * key cannot execute twice - so a checkpoint that kept only the sequence would
+ * silently downgrade accepted decisions to rejections after a restart.
+ *
+ * This is a checkpoint of the existing in-memory registry, not a second
+ * authoritative copy of trade history: the WAL remains authoritative, and a
+ * checkpoint holding fewer decisions than the registry is simply refused.
+ */
 export interface SnapshotDecision {
   readonly scoped: string;
   readonly identity: string;
   readonly status: "accepted" | "rejected";
-  /** Present for an accepted decision: the transaction sequence it produced. */
-  readonly transactionSeq?: number;
+  /** The complete original outcome of an accepted decision. */
+  readonly transaction?: ResolvedTransaction;
   readonly code?: string;
   readonly message?: string;
 }
@@ -134,14 +148,46 @@ export function encodeSnapshot(contents: SnapshotContents): Buffer {
       + "the checkpoint was not written and the exchange is unaffected",
     );
   }
-  // The same framing as the WAL, so its corruption handling already applies.
-  return encodeFrame(payload);
+  // The same framing as the WAL, so its corruption handling already applies -
+  // but with the SNAPSHOT size limit, not the WAL record limit. Sharing the
+  // record limit made every checkpoint above 8 MiB unencodable while the
+  // module advertised 256 MiB.
+  return encodeFrame(payload, MAX_SNAPSHOT_BYTES);
+}
+
+/**
+ * Read and decode a snapshot file, checking its SIZE before materialising it.
+ *
+ * Reading first and validating afterwards would let a corrupt or hostile
+ * length allocate arbitrary memory during recovery, which is the one moment
+ * the exchange cannot afford it.
+ */
+export function readSnapshotFile(filePath: string): SnapshotContents {
+  const stat = fs.statSync(filePath);
+  const limit = MAX_SNAPSHOT_BYTES + FRAME_OVERHEAD;
+  if (stat.size > limit) {
+    throw new SnapshotError(
+      `the snapshot file is ${stat.size} bytes, above the ${limit}-byte limit; it was not read`,
+    );
+  }
+  if (stat.size < FRAME_OVERHEAD + 1) {
+    throw new SnapshotError(`the snapshot file is ${stat.size} bytes, too small to be a frame`);
+  }
+  return decodeSnapshot(fs.readFileSync(filePath));
 }
 
 export function decodeSnapshot(frame: Buffer): SnapshotContents {
-  const result = decodeFrame(frame, 0);
+  const result = decodeFrame(frame, 0, MAX_SNAPSHOT_BYTES);
   if (!result.ok) {
     throw new SnapshotError(`the snapshot frame is unusable: ${result.failure.kind}`);
+  }
+  // Trailing bytes mean the file is not exactly one frame, which a reader must
+  // not silently ignore: it is either a partial overwrite or a different file.
+  if (result.totalBytes !== frame.length) {
+    throw new SnapshotError(
+      `the snapshot file is ${frame.length} bytes but its frame describes ${result.totalBytes}; `
+      + "trailing bytes are refused",
+    );
   }
   let parsed: unknown;
   try {
@@ -220,6 +266,10 @@ export function decodeSnapshot(frame: Buffer): SnapshotContents {
 
   const decisionsRaw = o["decisions"];
   if (!Array.isArray(decisionsRaw)) throw new SnapshotError("decisions must be an array");
+  // A duplicate scope would make the restored registry depend on insertion
+  // order, so it is refused outright - identical identities included, because
+  // a checkpoint that lists one key twice was not produced by a sound writer.
+  const seenScopes = new Set<string>();
   const decisions: SnapshotDecision[] = decisionsRaw.map((row, i) => {
     const r = row as Record<string, unknown>;
     const status = str(r["status"], `decisions[${i}].status`);
@@ -229,8 +279,15 @@ export function decodeSnapshot(frame: Buffer): SnapshotContents {
       identity: str(r["identity"], `decisions[${i}].identity`),
       status: status as "accepted" | "rejected",
     };
+    if (seenScopes.has(base.scoped)) {
+      throw new SnapshotError(`decisions[${i}]: idempotency scope ${JSON.stringify(base.scoped)} appears twice`);
+    }
+    seenScopes.add(base.scoped);
     return status === "accepted"
-      ? { ...base, transactionSeq: int(r["transactionSeq"], `decisions[${i}].transactionSeq`, 1) }
+      // The full outcome, validated by the WAL's own transaction decoder
+      // rather than trusted: canonical integers, alignment, quantity identity,
+      // status agreement and trade/order references are all re-checked.
+      ? { ...base, transaction: decodeResolvedTransaction(market, r["transaction"], `decisions[${i}].transaction`) }
       : { ...base, code: str(r["code"], `decisions[${i}].code`), message: str(r["message"], `decisions[${i}].message`) };
   });
 

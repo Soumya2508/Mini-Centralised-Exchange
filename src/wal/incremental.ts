@@ -77,12 +77,26 @@ export function scanIncrementally(
   const from = options.fromOffset ?? 0;
   const until = options.untilOffset;
 
+  if (!Number.isSafeInteger(from) || from < 0) {
+    throw new RangeError(`scan offset must be a non-negative safe integer, got ${String(from)}`);
+  }
+  if (until !== undefined && (!Number.isSafeInteger(until) || until < from)) {
+    throw new RangeError(`scan bound must be a safe integer at or after ${from}, got ${String(until)}`);
+  }
+
   const fd = fs.openSync(filePath, "r");
   try {
     const size = fs.fstatSync(fd).size;
     if (from > size) {
       throw new RangeError(`scan offset ${from} is beyond the log's ${size} bytes`);
     }
+    if (until !== undefined && until > size) {
+      throw new RangeError(`scan bound ${until} is beyond the log's ${size} bytes`);
+    }
+    // Never read past the authorised bound. Reading beyond it and discarding
+    // afterwards would still touch bytes the caller has no right to, which
+    // matters when the bound is a durability boundary rather than a hint.
+    const ceiling = until ?? size;
 
     // `carry` holds the bytes of a frame that spans a chunk boundary. It can
     // never exceed one maximum frame, which is what bounds the memory.
@@ -95,9 +109,6 @@ export function scanIncrementally(
     for (;;) {
       // Decode everything already buffered.
       for (;;) {
-        if (until !== undefined && lastEnd >= until) {
-          return { kind: "stopped", frames, offset: lastEnd };
-        }
         const result = decodeFrame(carry, lastEnd - carryOffset);
         if (!result.ok) {
           if (result.failure.kind !== "incomplete") {
@@ -108,20 +119,57 @@ export function scanIncrementally(
           }
           break;                   // need more bytes
         }
-        frames += 1;
         const endOffset = lastEnd + result.totalBytes;
+        // STRICT bound: a frame that STARTS inside the authorised range but
+        // ENDS past it is not inside the range, and must not be delivered.
+        // Checking only the start of the next frame let a record beyond a
+        // durable boundary reach the consumer.
+        if (until !== undefined && endOffset > until) {
+          if (lastEnd === until) return { kind: "stopped", frames, offset: lastEnd };
+          // The authorised range ends INSIDE a frame. For a durable prefix
+          // that is a contradiction - the writer does not publish a boundary
+          // mid-record - so it is an explicit failure, never a repairable
+          // trailing append.
+          return {
+            kind: "corrupt", frames, offset: lastEnd,
+            failure: { kind: "invalid-length", found: result.totalBytes },
+            reason: `the authorised range ends at ${until}, inside the frame at ${lastEnd} `
+              + `which ends at ${endOffset}; a durable boundary never falls inside a record`,
+          };
+        }
+        frames += 1;
         const stop = visit({
           payload: result.payload, offset: lastEnd,
           totalBytes: result.totalBytes, endOffset,
         });
         lastEnd = endOffset;
         if (stop === false) return { kind: "stopped", frames, offset: lastEnd };
+        if (until !== undefined && lastEnd === until) {
+          return { kind: "stopped", frames, offset: lastEnd };
+        }
       }
 
-      if (readAt >= size) {
-        // Nothing more to read. Whatever remains is an incomplete tail.
-        const remaining = size - lastEnd;
-        if (remaining === 0) return { kind: "clean", frames, appendOffset: lastEnd };
+      if (readAt >= ceiling) {
+        const remaining = ceiling - lastEnd;
+        if (remaining === 0) {
+          return until === undefined
+            ? { kind: "clean", frames, appendOffset: lastEnd }
+            : { kind: "stopped", frames, offset: lastEnd };
+        }
+        // An explicitly AUTHORISED range that ends part-way through a frame is
+        // a contradiction, not a torn tail: the writer never publishes a
+        // boundary mid-record. Reporting it as a repairable trailing append
+        // would invite a reader to treat a durable prefix as truncatable.
+        if (until !== undefined) {
+          return {
+            kind: "corrupt", frames, offset: lastEnd,
+            failure: { kind: "incomplete", needed: FRAME_OVERHEAD, available: remaining },
+            reason: `the authorised range ends at ${until}, ${remaining} byte(s) into the frame at `
+              + `${lastEnd}; a durable boundary never falls inside a record`,
+          };
+        }
+        // No bound given: this is the live tail of a log being appended to,
+        // where an incomplete final frame is the expected shape after a crash.
         return {
           kind: "torn-tail", frames, appendOffset: lastEnd, discardableBytes: remaining,
           failure: { kind: "incomplete", needed: FRAME_OVERHEAD, available: remaining },
@@ -138,7 +186,7 @@ export function scanIncrementally(
         // assumed: an unbounded carry would reintroduce the memory problem.
         throw new Error(`the carry buffer reached ${carry.length} bytes, beyond one maximum frame`);
       }
-      const want = Math.min(chunkBytes, size - readAt);
+      const want = Math.min(chunkBytes, ceiling - readAt);
       const chunk = Buffer.allocUnsafe(want);
       let got = 0;
       while (got < want) {

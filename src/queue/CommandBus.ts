@@ -1404,17 +1404,19 @@ export class CommandBus {
   public retainedDecisions(): ReadonlyArray<{
     readonly scoped: string; readonly identity: string;
     readonly status: "accepted" | "rejected";
-    readonly transactionSeq?: number; readonly code?: string; readonly message?: string;
+    readonly transaction?: ResolvedTransaction; readonly code?: string; readonly message?: string;
   }> {
     const out: Array<{
       scoped: string; identity: string; status: "accepted" | "rejected";
-      transactionSeq?: number; code?: string; message?: string;
+      transaction?: ResolvedTransaction; code?: string; message?: string;
     }> = [];
     for (const [scoped, entry] of this.#registry) {
       const outcome = entry.outcome;
       if (outcome === null) continue;                       // still in flight
       if (outcome.status === "accepted") {
-        out.push({ scoped, identity: entry.identity, status: "accepted", transactionSeq: outcome.transaction.transactionSeq });
+        // The COMPLETE original outcome. Keeping only the sequence here is
+        // what turned accepted decisions into rejections across a restart.
+        out.push({ scoped, identity: entry.identity, status: "accepted", transaction: outcome.transaction });
       } else if (outcome.status === "rejected") {
         out.push({ scoped, identity: entry.identity, status: "rejected", code: outcome.code, message: outcome.message });
       }

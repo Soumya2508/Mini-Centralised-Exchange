@@ -23,15 +23,29 @@ export const FRAME_OVERHEAD = HEADER_SIZE + TRAILER_SIZE;
  * length from driving a huge allocation.
  */
 export const MAX_PAYLOAD_BYTES = 8 * 1024 * 1024;
+/** The largest payload the uint32 length field can describe. */
+export const MAX_FRAME_PAYLOAD_BYTES = 0xffff_ffff;
 
 /** CRC-32/ISO-HDLC, as `zlib.crc32`. Detects accidental corruption; NOT authentication. */
 export function checksum(bytes: Buffer): number {
   return crc32(bytes) >>> 0;
 }
 
-export function encodeFrame(payload: Buffer): Buffer {
-  if (payload.length < 1 || payload.length > MAX_PAYLOAD_BYTES) {
-    throw new RangeError(`payload must be 1..${MAX_PAYLOAD_BYTES} bytes, got ${payload.length}`);
+/**
+ * Frame a payload.
+ *
+ * `maxPayloadBytes` exists because the same framing is used for two different
+ * things with legitimately different size limits: WAL records, which are
+ * bounded small on purpose, and snapshots, which are bounded by how much state
+ * the exchange holds. The length field is a uint32, so any limit up to 4 GiB
+ * is representable; the caller's limit is what is enforced.
+ */
+export function encodeFrame(payload: Buffer, maxPayloadBytes: number = MAX_PAYLOAD_BYTES): Buffer {
+  if (maxPayloadBytes < 1 || maxPayloadBytes > MAX_FRAME_PAYLOAD_BYTES) {
+    throw new RangeError(`the payload limit must be 1..${MAX_FRAME_PAYLOAD_BYTES}, got ${maxPayloadBytes}`);
+  }
+  if (payload.length < 1 || payload.length > maxPayloadBytes) {
+    throw new RangeError(`payload must be 1..${maxPayloadBytes} bytes, got ${payload.length}`);
   }
   const frame = Buffer.allocUnsafe(FRAME_OVERHEAD + payload.length);
   MAGIC.copy(frame, 0);
@@ -74,7 +88,9 @@ export type FrameResult =
  * that has not finished being written. Inflated, it looks like a frame still
  * in flight; shrunk, it makes the following frame's bytes look like payload.
  */
-export function decodeFrame(buffer: Buffer, offset: number): FrameResult {
+export function decodeFrame(
+  buffer: Buffer, offset: number, maxPayloadBytes: number = MAX_PAYLOAD_BYTES,
+): FrameResult {
   const available = buffer.length - offset;
   if (available < HEADER_SIZE) {
     return { ok: false, failure: { kind: "incomplete", needed: HEADER_SIZE, available } };
@@ -100,7 +116,7 @@ export function decodeFrame(buffer: Buffer, offset: number): FrameResult {
     return { ok: false, failure: { kind: "reserved-flags-set", found: flags } };
   }
   const length = header.readUInt32BE(8);
-  if (length < 1 || length > MAX_PAYLOAD_BYTES) {
+  if (length < 1 || length > maxPayloadBytes) {
     // The header checksum passed, so this length is what the writer wrote -
     // which means the writer was wrong, not that the bytes decayed.
     return { ok: false, failure: { kind: "invalid-length", found: length } };
