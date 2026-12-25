@@ -6,7 +6,7 @@
     "clean": "node -e \"require('fs').rmSync('build',{recursive:true,force:true})\"",
     "typecheck": "tsc --noEmit",
     "build": "npm run clean && tsc && npm run copy-assets",
-    "test": "npm run build && node --test 'build/test/*.test.js' 'build/test/postgres/*.test.js' 'build/test/wal/*.test.js'",
+    "test": "npm run build && node --test 'build/test/*.test.js' 'build/test/http/*.test.js' 'build/test/postgres/*.test.js' 'build/test/wal/*.test.js'",
     "bench": "npm run build && node build/bench/run.js",
     "test:unit": "npm run build && node --test 'build/test/*.test.js' 'build/test/wal/*.test.js'",
     "test:pg": "npm run build && node --test 'build/test/postgres/*.test.js'",
