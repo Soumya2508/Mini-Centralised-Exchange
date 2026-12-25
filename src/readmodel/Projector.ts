@@ -31,6 +31,7 @@ import {
   type ProjectionCursor,
 } from "./cursor.js";
 import { genesisDigest, readDecisions, verifyChain } from "./reader.js";
+import { reachProjectionCrash } from "./crashpoints.js";
 
 export interface DurableBoundary {
   /** The last PUBLISHED decision and the byte offset just past it. */
@@ -128,6 +129,8 @@ export class Projector {
       maxBytes: this.#maxBytes,
       chain: cursor.historyChain,
     });
+    reachProjectionCrash("afterRead");
+
     if (read.decisions.length === 0) {
       // Only genesis was consumed: no decisions, but the offset and chain
       // still advance, otherwise every subsequent batch would re-read it.
@@ -176,13 +179,17 @@ export class Projector {
             balanceRows: 0, supplyRows: 0, orderRows: 0, trades: 0,
           })
           : await applyBatch(client, decisions);
+        reachProjectionCrash("afterApplyBeforeCursor");
         await advanceCursor(
           client,
           { decisionSeq: expected.decisionSeq, walOffset: expected.walOffset, historyChain: expected.historyChain },
           { decisionSeq: endDecisionSeq, walOffset: endOffset, historyChain: chain },
         );
+        reachProjectionCrash("beforeCommit");
         return applied;
       });
+      // The transaction has committed; this process has not yet recorded it.
+      reachProjectionCrash("afterCommit");
       this.#cursor = Object.freeze({
         decisionSeq: endDecisionSeq, walOffset: endOffset,
         historyChain: chain, genesisDigest: expected.genesisDigest,

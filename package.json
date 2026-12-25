@@ -16,7 +16,8 @@
     "bench:queue": "npm run build && node build/bench/queuerun.js",
     "bench:wal": "npm run build && node build/bench/walrun.js",
     "bench:gc": "npm run build && node build/bench/gcrun.js",
-    "bench:snap": "npm run build && node build/bench/snaprun.js"
+    "bench:snap": "npm run build && node build/bench/snaprun.js",
+    "bench:proj": "npm run build && node build/bench/projrun.js"
   },
   "keywords": [],
   "author": "",
