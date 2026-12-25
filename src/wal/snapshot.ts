@@ -19,7 +19,8 @@
 
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { crc32 } from "node:zlib";
+import { createHash } from "node:crypto";
+import { hrtime } from "node:process";
 
 import { createMarket, type Market } from "../domain/units.js";
 import type { Counters, ResolvedTransaction } from "../engine/Planner.js";
@@ -82,8 +83,8 @@ export interface SnapshotContents {
   /** The decision this snapshot is as of, and the WAL offset just past it. */
   readonly decisionSeq: number;
   readonly walOffset: number;
-  /** CRC-32 of WAL bytes [0, walOffset) - the history this checkpoints. */
-  readonly walPrefixDigest: number;
+  /** SHA-256 (hex) of WAL bytes [0, walOffset) - the history this checkpoints. */
+  readonly walPrefixDigest: string;
   readonly state: RestoredState;
   readonly decisions: readonly SnapshotDecision[];
 }
@@ -96,6 +97,14 @@ export class SnapshotError extends Error {
 }
 
 const CANONICAL = /^(0|-?[1-9][0-9]{0,39})$/;
+const SHA256_HEX = /^[0-9a-f]{64}$/;
+
+function hex64(value: unknown, path: string): string {
+  if (typeof value !== "string" || !SHA256_HEX.test(value)) {
+    throw new SnapshotError(`${path} must be a 64-character lowercase hex digest`);
+  }
+  return value;
+}
 
 function bigintReplacer(_k: string, v: unknown): unknown {
   return typeof v === "bigint" ? v.toString() : v;
@@ -295,7 +304,7 @@ export function decodeSnapshot(frame: Buffer): SnapshotContents {
     schema: SNAPSHOT_SCHEMA, market,
     decisionSeq: int(o["decisionSeq"], "decisionSeq", 0),
     walOffset: int(o["walOffset"], "walOffset", 0),
-    walPrefixDigest: int(o["walPrefixDigest"], "walPrefixDigest", 0),
+    walPrefixDigest: hex64(o["walPrefixDigest"], "walPrefixDigest"),
     state: { accounts, supply, orders, counters },
     decisions,
   });
@@ -319,12 +328,33 @@ export function snapshotDirectory(walDirectory: string): string {
  * otherwise healthy exchange, so the temporary file is cleaned up and the
  * error is reported as non-fatal.
  */
-export function publishSnapshot(walDirectory: string, contents: SnapshotContents): { path: string; bytes: number } {
+export interface PublishTimings {
+  /** Turning state into bytes. Scales with how much state there is. */
+  readonly serializeNs: number;
+  /** Writing, fsyncing, renaming and fsyncing the directory. */
+  readonly fileNs: number;
+}
+
+export function publishSnapshot(
+  walDirectory: string, contents: SnapshotContents,
+): { path: string; bytes: number; timings: PublishTimings } {
   const dir = snapshotDirectory(walDirectory);
+  const created = !fs.existsSync(dir);
   fs.mkdirSync(dir, { recursive: true });
+  if (created) {
+    // A new directory entry must itself survive, which means syncing the
+    // PARENT. Syncing only the new directory leaves its name unflushed.
+    syncDirectory(walDirectory);
+  }
   syncDirectory(dir);                       // the directory entry itself
 
+  // Serialization is timed apart from the file work: bundling them and then
+  // attributing the total to fsync would be a decomposition the measurement
+  // does not support.
+  const serializeStarted = hrtime.bigint();
   const frame = encodeSnapshot(contents);
+  const serializeNs = Number(hrtime.bigint() - serializeStarted);
+  const fileStarted = hrtime.bigint();
   const name = `${String(contents.decisionSeq).padStart(20, "0")}${SNAPSHOT_SUFFIX}`;
   const finalPath = path.join(dir, name);
   // Unique, so two attempts cannot collide on a half-written file.
@@ -348,7 +378,10 @@ export function publishSnapshot(walDirectory: string, contents: SnapshotContents
     reachCrash("snapshotRenamedBeforeDirSync");
     syncDirectory(dir);                     // the new name must survive
     reachCrash("snapshotPublished");
-    return { path: finalPath, bytes: frame.length };
+    return {
+      path: finalPath, bytes: frame.length,
+      timings: { serializeNs, fileNs: Number(hrtime.bigint() - fileStarted) },
+    };
   } catch (error) {
     if (fd !== null) { try { fs.closeSync(fd); } catch { /* already gone */ } }
     try { fs.unlinkSync(tempPath); } catch { /* never created, or already removed */ }
@@ -390,7 +423,7 @@ export function pruneSnapshots(walDirectory: string, keep = 2): string[] {
 // ───────────────────────── history binding ─────────────────────────
 
 /**
- * CRC-32 of the WAL's first `offset` bytes.
+ * SHA-256 of the WAL's first `offset` bytes.
  *
  * This is what binds a snapshot to a history. Recovery recomputes it by
  * streaming the prefix, which costs a read of those bytes - but NOT their
@@ -399,7 +432,23 @@ export function pruneSnapshots(walDirectory: string, keep = 2): string[] {
  * that its bytes are unchanged; what it TRUSTS, as part of the checkpoint, is
  * that those bytes were validated and applied when the snapshot was taken.
  */
-export function walPrefixDigest(walDirectory: string, offset: number, chunkBytes = 1 << 20): number {
+/**
+ * Digest the WAL bytes [0, offset) that a checkpoint covers.
+ *
+ * SHA-256, computed in bounded chunks, NOT CRC-32. The two serve different
+ * purposes and the distinction is deliberate:
+ *
+ *   - CRC-32 detects accidental corruption in a WAL frame. It is fast, it is
+ *     what frame integrity needs, and it stays in use there.
+ *   - This digest binds a checkpoint to the exact history it was taken from.
+ *     A 32-bit check value collides by chance roughly once in four billion,
+ *     which is not a sound basis for deciding that a file describes this
+ *     exchange's history and may be trusted in place of reading it.
+ *
+ * The cost of the stronger digest is measured, not assumed - see the Stage F
+ * benchmarks.
+ */
+export function walPrefixDigest(walDirectory: string, offset: number, chunkBytes = 1 << 20): string {
   const file = path.join(walDirectory, LOG_FILENAME);
   const fd = fs.openSync(file, "r");
   try {
@@ -407,20 +456,70 @@ export function walPrefixDigest(walDirectory: string, offset: number, chunkBytes
     if (offset > size) {
       throw new SnapshotError(`cannot digest ${offset} bytes of a ${size}-byte log`);
     }
-    let digest = 0;
+    const hash = createHash("sha256");
     const buffer = Buffer.allocUnsafe(Math.min(chunkBytes, Math.max(offset, 1)));
     let read = 0;
     while (read < offset) {
       const want = Math.min(buffer.length, offset - read);
       const n = fs.readSync(fd, buffer, 0, want, read);
       if (n <= 0) break;
-      digest = crc32(buffer.subarray(0, n), digest) >>> 0;
+      hash.update(buffer.subarray(0, n));
       read += n;
     }
     if (read !== offset) throw new SnapshotError(`read ${read} of ${offset} prefix bytes`);
-    return digest;
+    return hash.digest("hex");
   } finally {
     fs.closeSync(fd);
+  }
+}
+
+/**
+ * Confirm `offset` is exactly a frame boundary, and that the number of frames
+ * before it matches the decision sequence the checkpoint claims.
+ *
+ * The digest proves the bytes are the ones the checkpoint was taken from; it
+ * proves nothing about whether `walOffset` and `decisionSeq` agree with each
+ * other. Without this, a checkpoint naming a plausible sequence and a
+ * plausible offset would be accepted even if the two described different
+ * points in the log.
+ */
+export function assertOffsetMatchesSequence(
+  walDirectory: string, offset: number, decisionSeq: number,
+): void {
+  const file = path.join(walDirectory, LOG_FILENAME);
+  let frames = 0;
+  let sawGenesis = false;
+  let lastEnd = 0;
+  const outcome = scanIncrementally(file, (record) => {
+    // The first frame must be genesis; the rest are decisions.
+    if (frames === 0) {
+      try {
+        const parsed = JSON.parse(record.payload.toString("utf8")) as { type?: unknown };
+        sawGenesis = parsed.type === "genesis";
+      } catch { sawGenesis = false; }
+    }
+    frames += 1;
+    lastEnd = record.endOffset;
+  }, { untilOffset: offset });
+
+  if (outcome.kind === "corrupt") {
+    throw new SnapshotError(
+      `its WAL offset ${offset} is not a frame boundary: ${outcome.reason}`,
+    );
+  }
+  if (lastEnd !== offset) {
+    throw new SnapshotError(`its WAL offset ${offset} does not land on a frame boundary (nearest end ${lastEnd})`);
+  }
+  if (!sawGenesis) {
+    throw new SnapshotError("the covered WAL prefix does not begin with a genesis record");
+  }
+  // frames = 1 genesis + decisionSeq decisions.
+  const expectedFrames = decisionSeq + 1;
+  if (frames !== expectedFrames) {
+    throw new SnapshotError(
+      `it claims decision ${decisionSeq} at offset ${offset}, but that offset follows ${frames - 1} `
+      + `decision(s); the sequence and the offset describe different points in the log`,
+    );
   }
 }
 

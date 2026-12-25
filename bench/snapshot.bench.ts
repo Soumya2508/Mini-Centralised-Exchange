@@ -95,11 +95,13 @@ export interface SnapshotCostResult {
   readonly retainedDecisions: number;
   readonly captureUs: number;
   readonly digestUs: number;
-  readonly serializeAndWriteUs: number;
-  readonly mutationPauseUs: number;
-  readonly totalUs: number;
-  /** The share of total time spent on the file work, two fsyncs included. */
-  readonly writeShare: number;
+  readonly serializeUs: number;
+  readonly fileUs: number;
+  readonly pruneUs: number;
+  /** The COMPLETE interval during which no decision could execute. */
+  readonly blockingUs: number;
+  /** The share of the blocking interval spent on file work (two fsyncs). */
+  readonly fileShare: number;
 }
 
 /** Question 1: where the time goes, as state size grows. */
@@ -127,10 +129,11 @@ export async function measureSnapshotCost(
         retainedDecisions: taken.retainedDecisions,
         captureUs: t.captureNs / 1_000,
         digestUs: t.digestNs / 1_000,
-        serializeAndWriteUs: t.serializeAndWriteNs / 1_000,
-        mutationPauseUs: t.pauseNs / 1_000,
-        totalUs: t.totalNs / 1_000,
-        writeShare: t.serializeAndWriteNs / Math.max(1, t.totalNs),
+        serializeUs: t.serializeNs / 1_000,
+        fileUs: t.fileNs / 1_000,
+        pruneUs: t.pruneNs / 1_000,
+        blockingUs: t.blockingNs / 1_000,
+        fileShare: t.fileNs / Math.max(1, t.blockingNs),
       });
       await exchange.shutdown();
     } finally {

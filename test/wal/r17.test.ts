@@ -12,12 +12,13 @@ import * as path from "node:path";
 
 import { DurableExchange } from "../../src/wal/DurableExchange.js";
 import {
-  MAX_SNAPSHOT_BYTES, encodeSnapshot, decodeSnapshot, listSnapshots,
+  MAX_SNAPSHOT_BYTES, encodeSnapshot, decodeSnapshot, listSnapshots, walPrefixDigest,
 } from "../../src/wal/snapshot.js";
 import { MAX_PAYLOAD_BYTES, checksum, encodeFrame } from "../../src/wal/format.js";
 import { scanIncrementally } from "../../src/wal/incremental.js";
 import { logPath } from "../../src/wal/scanner.js";
 import { createMarket } from "../../src/domain/units.js";
+import { armWalFault } from "../../src/wal/faults.js";
 
 const MARKET_INPUT = {
   base: "BTC", quote: "USDT", baseDecimals: 8, quoteDecimals: 6,
@@ -187,7 +188,7 @@ describe("Review 17: snapshot size limits", () => {
     }
     const contents = {
       schema: 1, market: createMarket(MARKET_INPUT),
-      decisionSeq: 1, walOffset: 0, walPrefixDigest: 0,
+      decisionSeq: 1, walOffset: 0, walPrefixDigest: "0".repeat(64),
       state: {
         accounts: [{ userId: 1, asset: "USDT", available: 10n ** 20n, locked: 0n }],
         supply: [{ asset: "USDT", supply: 10n ** 20n }],
@@ -227,7 +228,7 @@ describe("Review 17: snapshot size limits", () => {
   test("R17.9 trailing bytes after the frame are refused", () => {
     const contents = {
       schema: 1, market: createMarket(MARKET_INPUT),
-      decisionSeq: 1, walOffset: 0, walPrefixDigest: 0,
+      decisionSeq: 1, walOffset: 0, walPrefixDigest: "0".repeat(64),
       state: {
         accounts: [], supply: [], orders: [],
         counters: { nextTransactionSeq: 1, nextOrderId: 1, nextTradeId: 1 },
@@ -372,5 +373,290 @@ describe("Review 17: strict bounded scanning", () => {
       assert.ok(fs.readFileSync(logPath(d)).equals(after), "the scanner left the log byte-identical");
       assert.ok(before.length > after.length);
     } finally { fs.rmSync(d, { recursive: true, force: true }); }
+  });
+});
+
+describe("Review 17: history binding", () => {
+  test("R17.18 the digest alone refuses an equal-length foreign history", async () => {
+    // Two histories with the SAME framing length at the same decision, so the
+    // sequence and frame-boundary checks both pass and only the digest can
+    // tell them apart. The prices differ in value but not in digit count, so
+    // every record serializes to the same number of bytes.
+    const build = async (d: string, priceDigit: string): Promise<number> => {
+      const a = DurableExchange.open(d, MARKET_INPUT, { durability: "group-commit" });
+      await a.submitAdmin({ command: { kind: "credit", userId: 1, asset: "USDT", amount: usdt(1_000_000) } });
+      for (let i = 0; i < 4; i++) {
+        await a.submit({
+          command: {
+            kind: "place", userId: 1, side: "buy",
+            price: `${priceDigit}${String(i)}0000000`, quantity: btc(0.01),
+          },
+        });
+      }
+      const snap = await a.snapshot();
+      assert.notEqual(snap, null);
+      await a.shutdown();
+      return snap?.decisionSeq ?? 0;
+    };
+
+    const left = dir("digest-a");
+    const right = dir("digest-b");
+    try {
+      const seqA = await build(left, "7");
+      const seqB = await build(right, "8");
+      assert.equal(seqA, seqB, "the two histories reach the same decision sequence");
+
+      const sizeA = fs.statSync(logPath(left)).size;
+      const sizeB = fs.statSync(logPath(right)).size;
+      assert.equal(sizeA, sizeB, "and the same byte length, so only content differs");
+      assert.ok(!fs.readFileSync(logPath(left)).equals(fs.readFileSync(logPath(right))),
+        "the bytes genuinely differ");
+
+      const source = listSnapshots(left)[0] as { path: string };
+      const target = listSnapshots(right)[0] as { path: string };
+      fs.copyFileSync(source.path, target.path);
+
+      const x = DurableExchange.open(right, MARKET_INPUT, { durability: "group-commit" });
+      assert.equal(x.recovery.snapshotUsed, null, "the foreign checkpoint is refused");
+      assert.ok(x.recovery.snapshotsRejected.some((r) => /different history|digest/.test(r)),
+        `expected a digest refusal, got ${JSON.stringify(x.recovery.snapshotsRejected)}`);
+      console.log(`#       R17.18 equal-length foreign history (${sizeA} bytes both) refused by digest`);
+      assert.deepEqual(x.checkInvariants(), []);
+      await x.shutdown();
+    } finally {
+      fs.rmSync(left, { recursive: true, force: true });
+      fs.rmSync(right, { recursive: true, force: true });
+    }
+  });
+
+  test("R17.19 a checkpoint whose offset and sequence disagree is refused", async () => {
+    const d = dir("disagree");
+    try {
+      const a = DurableExchange.open(d, MARKET_INPUT, { durability: "group-commit" });
+      await a.submitAdmin({ command: { kind: "credit", userId: 1, asset: "USDT", amount: usdt(100_000) } });
+      for (let i = 0; i < 4; i++) {
+        await a.submit({ command: { kind: "place", userId: 1, side: "buy", price: usdt(100 + i), quantity: btc(0.01) } });
+      }
+      await a.snapshot();
+      await a.shutdown();
+
+      // Move the offset to a DIFFERENT but still valid frame boundary, and
+      // recompute the digest so it matches those bytes. Only the association
+      // between the offset and the claimed sequence is now wrong.
+      const ends: number[] = [];
+      scanIncrementally(logPath(d), (r) => { ends.push(r.endOffset); });
+      const file = listSnapshots(d)[0] as { path: string };
+      const raw = fs.readFileSync(file.path);
+      const body = JSON.parse(raw.subarray(16, raw.length - 4).toString("utf8")) as Record<string, unknown>;
+      const earlier = ends[2] as number;
+      body["walOffset"] = earlier;
+      body["walPrefixDigest"] = walPrefixDigest(d, earlier);
+      fs.writeFileSync(file.path, encodeFrame(Buffer.from(JSON.stringify(body), "utf8"), MAX_SNAPSHOT_BYTES));
+
+      const x = DurableExchange.open(d, MARKET_INPUT, { durability: "group-commit" });
+      assert.equal(x.recovery.snapshotUsed, null, "a valid digest at the wrong point is still refused");
+      assert.ok(x.recovery.snapshotsRejected.some((r) => /different points in the log/.test(r)),
+        `expected a sequence/offset refusal, got ${JSON.stringify(x.recovery.snapshotsRejected)}`);
+      console.log(`#       R17.19 ${(x.recovery.snapshotsRejected[0] ?? "").slice(0, 110)}`);
+      assert.deepEqual(x.checkInvariants(), []);
+      await x.shutdown();
+    } finally { fs.rmSync(d, { recursive: true, force: true }); }
+  });
+});
+
+describe("Review 17: lifecycle and guards", () => {
+  test("R17.20 a snapshot requested during a group-commit barrier does not publish mid-batch", async () => {
+    const d = dir("barrier");
+    try {
+      const a = DurableExchange.open(d, MARKET_INPUT, {
+        durability: "group-commit", maxBatchSize: 32, queueCapacity: 1024,
+      });
+      await a.submitAdmin({ command: { kind: "credit", userId: 1, asset: "USDT", amount: usdt(1_000_000) } });
+
+      // Hold the fsync open so a batch is genuinely mid-barrier, then make a
+      // REAL snapshot request during it rather than inspecting a metric.
+      let snapshotResult: unknown = "not settled";
+      armWalFault({ kind: "fsync-delay", ms: 300, onEnter: () => {
+        void a.snapshot().then((r) => { snapshotResult = r; });
+      } });
+
+      const inFlight: Promise<unknown>[] = [];
+      for (let i = 0; i < 8; i++) {
+        inFlight.push(a.submit({
+          command: { kind: "place", userId: 1, side: "buy", price: usdt(1_000 + i), quantity: btc(0.01) },
+        }));
+      }
+      const results = await Promise.all(inFlight);
+      assert.ok(results.every((r) => (r as { status: string }).status === "accepted"),
+        "the batch itself completes normally");
+
+      // Give the in-barrier request time to settle either way.
+      await new Promise<void>((r) => setTimeout(r, 200));
+      const marks = a.watermarks();
+      assert.equal(marks.speculativeDecisions, 0, "no speculative state remains afterwards");
+
+      // Whatever it returned, it must not have published a checkpoint that
+      // describes a point the batch had not reached.
+      for (const generation of listSnapshots(d)) {
+        assert.ok(generation.decisionSeq <= marks.durableSeq,
+          `a checkpoint at ${generation.decisionSeq} must not exceed the durable sequence ${marks.durableSeq}`);
+      }
+      console.log(`#       R17.20 in-barrier request returned ${snapshotResult === null ? "null (declined)" : "a checkpoint"}`
+        + `, generations: ${listSnapshots(d).length}, durableSeq ${marks.durableSeq}`);
+      assert.deepEqual(a.checkInvariants(), []);
+      await a.shutdown();
+    } finally { fs.rmSync(d, { recursive: true, force: true }); }
+  });
+
+  test("R17.21 a snapshot suspended across shutdown does not publish", async () => {
+    const d = dir("afterclose");
+    try {
+      const a = DurableExchange.open(d, MARKET_INPUT, { durability: "group-commit", queueCapacity: 1024 });
+      await a.submitAdmin({ command: { kind: "credit", userId: 1, asset: "USDT", amount: usdt(100_000) } });
+      const before = listSnapshots(d).length;
+
+      // Suspend the request deterministically: hold the fsync open so the
+      // exchange is genuinely mid-barrier, request a checkpoint from inside
+      // that window, and begin shutting down while it waits. A request that
+      // already sits at a committed boundary publishes legitimately - queuing
+      // work is not enough, because the consumer has not started yet.
+      let settled: unknown = "pending";
+      let closing: Promise<void> | null = null;
+      armWalFault({ kind: "fsync-delay", ms: 300, onEnter: () => {
+        void a.snapshot().then((r) => { settled = r; });
+        closing = a.shutdown();
+      } });
+
+      const work = Promise.all([0, 1, 2, 3].map((i) => a.submit({
+        command: { kind: "place", userId: 1, side: "buy", price: usdt(100 + i), quantity: btc(0.01) },
+      })));
+      await work;
+      await (closing ?? Promise.resolve());
+      await new Promise<void>((r) => setTimeout(r, 150));
+
+      assert.equal(settled, null, "a checkpoint suspended across shutdown does not publish");
+      assert.equal(listSnapshots(d).length, before, "and no generation appeared");
+
+      // And a request made after shutdown is refused outright.
+      assert.equal(await a.snapshot(), null, "a request after shutdown is refused");
+      assert.equal(listSnapshots(d).length, before);
+      console.log("#       R17.21 suspended and post-shutdown requests both declined, no generation written");
+    } finally { fs.rmSync(d, { recursive: true, force: true }); }
+  });
+
+  test("R17.22 a refused candidate leaves no restored state behind", async () => {
+    const d = dir("fallback-clean");
+    try {
+      const a = DurableExchange.open(d, MARKET_INPUT, { durability: "group-commit" });
+      await a.submitAdmin({ command: { kind: "credit", userId: 1, asset: "USDT", amount: usdt(100_000) } });
+      for (let i = 0; i < 3; i++) {
+        await a.submit({ command: { kind: "place", userId: 1, side: "buy", price: usdt(100 + i), quantity: btc(0.01) } });
+      }
+      await a.snapshot();
+      await a.submit({ command: { kind: "place", userId: 1, side: "buy", price: usdt(200), quantity: btc(0.01) } });
+      await a.snapshot();
+      const expected = JSON.stringify({
+        counters: a.counters(), orders: a.allOrders().length,
+        usdt: a.balanceOf(1, "USDT"),
+      }, (_k, v) => (typeof v === "bigint" ? v.toString() : v));
+      await a.shutdown();
+
+      // Break EVERY generation after validation but before it can be adopted:
+      // the state restores, then the decision list is made unusable.
+      const generations = listSnapshots(d);
+      assert.ok(generations.length >= 2, "at least two generations are retained");
+      for (const g of generations) {
+        const raw = fs.readFileSync(g.path);
+        const body = JSON.parse(raw.subarray(16, raw.length - 4).toString("utf8")) as Record<string, unknown>;
+        body["decisions"] = [{ scoped: "x", identity: "y", status: "accepted" }];   // no transaction
+        fs.writeFileSync(g.path, encodeFrame(Buffer.from(JSON.stringify(body), "utf8"), MAX_SNAPSHOT_BYTES));
+      }
+
+      const x = DurableExchange.open(d, MARKET_INPUT, { durability: "group-commit" });
+      assert.equal(x.recovery.snapshotUsed, null, "every generation was refused");
+      assert.equal(x.recovery.snapshotsRejected.length, generations.length, "and each was recorded");
+      const actual = JSON.stringify({
+        counters: x.counters(), orders: x.allOrders().length,
+        usdt: x.balanceOf(1, "USDT"),
+      }, (_k, v) => (typeof v === "bigint" ? v.toString() : v));
+      assert.equal(actual, expected,
+        "full replay reaches the identical state, with nothing left over from a refused candidate");
+      assert.deepEqual(x.checkInvariants(), []);
+      console.log(`#       R17.22 ${generations.length} generations refused, full replay state identical`);
+      await x.shutdown();
+    } finally { fs.rmSync(d, { recursive: true, force: true }); }
+  });
+
+  test("R17.23 two published generations are retained", async () => {
+    const d = dir("retain");
+    try {
+      const a = DurableExchange.open(d, MARKET_INPUT, { durability: "group-commit" });
+      await a.submitAdmin({ command: { kind: "credit", userId: 1, asset: "USDT", amount: usdt(100_000) } });
+      for (let i = 0; i < 5; i++) {
+        await a.submit({ command: { kind: "place", userId: 1, side: "buy", price: usdt(100 + i), quantity: btc(0.01) } });
+        await a.snapshot();
+      }
+      const generations = listSnapshots(d);
+      assert.equal(generations.length, 2, "exactly two generations are kept under the default policy");
+      assert.ok((generations[0]?.decisionSeq ?? 0) > (generations[1]?.decisionSeq ?? 0), "newest first");
+      await a.shutdown();
+    } finally { fs.rmSync(d, { recursive: true, force: true }); }
+  });
+
+  test("R17.24 every public authoritative read is guarded alike", async () => {
+    const d = dir("guards");
+    try {
+      const a = DurableExchange.open(d, MARKET_INPUT, { durability: "group-commit", maxBatchSize: 16 });
+      await a.submitAdmin({ command: { kind: "credit", userId: 1, asset: "USDT", amount: usdt(100_000) } });
+
+      // Mid-barrier, every authoritative read must behave the same way.
+      const observed: Record<string, string> = {};
+      armWalFault({ kind: "fsync-delay", ms: 200, onEnter: () => {
+        const probe = (name: string, read: () => unknown): void => {
+          try { read(); observed[name] = "returned"; }
+          catch { observed[name] = "refused"; }
+        };
+        probe("counters", () => a.counters());
+        probe("balanceOf", () => a.balanceOf(1, "USDT"));
+        probe("allOrders", () => a.allOrders());
+        probe("bestBid", () => a.bestBid());
+        probe("bestAsk", () => a.bestAsk());
+        probe("supplyOf", () => a.supplyOf("USDT"));
+        probe("knownAccounts", () => a.knownAccounts());
+      } });
+
+      await Promise.all([0, 1, 2].map((i) => a.submit({
+        command: { kind: "place", userId: 1, side: "buy", price: usdt(100 + i), quantity: btc(0.01) },
+      })));
+      await new Promise<void>((r) => setTimeout(r, 100));
+
+      const distinct = new Set(Object.values(observed));
+      console.log(`#       R17.24 mid-barrier reads: ${JSON.stringify(observed)}`);
+      assert.equal(distinct.size, 1,
+        `every authoritative read must behave alike mid-barrier, got ${JSON.stringify(observed)}`);
+      await a.shutdown();
+    } finally { fs.rmSync(d, { recursive: true, force: true }); }
+  });
+});
+
+describe("Review 17: bus-level read guards", () => {
+  test("R17.25 bookSnapshot is guarded on the bus like its neighbours", async () => {
+    // bookSnapshot is not exposed on DurableExchange, which is how its missing
+    // guard escaped notice: every neighbouring read refused mid-barrier and on
+    // a poisoned engine while this one answered.
+    const { CommandBus } = await import("../../src/queue/CommandBus.js");
+    const source = fs.readFileSync("src/queue/CommandBus.ts", "utf8");
+    const reads = [
+      "counters", "balanceOf", "supplyOf", "orderOf", "allOrders",
+      "knownAccounts", "bestBid", "bestAsk", "bookSnapshot",
+    ];
+    for (const name of reads) {
+      const line = source.split("\n").find((l) => l.includes(`public ${name}(`));
+      assert.notEqual(line, undefined, `${name} must exist`);
+      assert.ok((line ?? "").includes("#assertReadable()"),
+        `${name} must carry the same readability guard as its neighbours`);
+    }
+    assert.ok(typeof CommandBus === "function");
+    console.log(`#       R17.25 ${reads.length} authoritative reads all guarded`);
   });
 });

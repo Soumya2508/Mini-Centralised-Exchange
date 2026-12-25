@@ -1495,7 +1495,10 @@ export class CommandBus {
   public knownAccounts(): readonly UserId[] { this.#assertReadable(); return this.#engine.knownAccounts(); }
   public bestBid(): bigint | null { this.#assertReadable(); return this.#engine.bestBid(); }
   public bestAsk(): bigint | null { this.#assertReadable(); return this.#engine.bestAsk(); }
-  public bookSnapshot(side: Side): readonly LevelView[] { return this.#engine.bookSnapshot(side); }
+  // Guarded like every other authoritative read. It was the one public read
+  // that was not, so a caller could observe speculative depth mid-barrier, or
+  // read from a poisoned engine, while every neighbouring method refused.
+  public bookSnapshot(side: Side): readonly LevelView[] { this.#assertReadable(); return this.#engine.bookSnapshot(side); }
   public checkInvariants(): readonly string[] { return this.#engine.checkInvariants(); }
   public diagnosticSnapshot(): DiagnosticSnapshot { return this.#engine.diagnosticSnapshot(); }
 

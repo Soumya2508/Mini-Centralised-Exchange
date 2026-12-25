@@ -16,20 +16,21 @@ const pad = (s: string, n: number): string => s.padEnd(n);
 const kib = (b: number): string => `${num(b / 1024, 1)} KiB`;
 
 function costTable(rows: readonly SnapshotCostResult[]): void {
-  console.log(pad("resting orders", 16) + pad("history", 10) + pad("WAL", 12) + pad("snapshot", 12)
-    + pad("capture", 11) + pad("digest", 11) + pad("write+fsync", 13) + pad("pause", 11) + pad("total", 11) + "write share");
-  console.log("-".repeat(128));
+  console.log(pad("resting orders", 16) + pad("history", 10) + pad("snapshot", 11)
+    + pad("capture", 10) + pad("digest", 10) + pad("serialize", 11) + pad("file+fsync", 12)
+    + pad("prune", 9) + pad("BLOCKING", 12) + "file share");
+  console.log("-".repeat(124));
   for (const r of rows) {
     console.log(pad(num(r.restingOrders), 16)
       + pad(num(r.historyDecisions), 10)
-      + pad(kib(r.walBytes), 12)
-      + pad(kib(r.snapshotBytes), 12)
-      + pad(`${num(r.captureUs)} us`, 11)
-      + pad(`${num(r.digestUs)} us`, 11)
-      + pad(`${num(r.serializeAndWriteUs)} us`, 13)
-      + pad(`${num(r.mutationPauseUs)} us`, 11)
-      + pad(`${num(r.totalUs)} us`, 11)
-      + `${num(r.writeShare * 100, 1)}%`);
+      + pad(kib(r.snapshotBytes), 11)
+      + pad(`${num(r.captureUs)} us`, 10)
+      + pad(`${num(r.digestUs)} us`, 10)
+      + pad(`${num(r.serializeUs)} us`, 11)
+      + pad(`${num(r.fileUs)} us`, 12)
+      + pad(`${num(r.pruneUs)} us`, 9)
+      + pad(`${num(r.blockingUs / 1000, 1)} ms`, 12)
+      + `${num(r.fileShare * 100, 1)}%`);
   }
 }
 

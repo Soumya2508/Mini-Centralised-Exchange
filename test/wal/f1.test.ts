@@ -363,7 +363,12 @@ describe("Stage F: snapshot refusals and fallback", () => {
 
       const x = DurableExchange.open(right, MARKET_INPUT, { durability: "group-commit" });
       assert.equal(x.recovery.snapshotUsed, null, "the foreign checkpoint must not be used");
-      assert.ok(x.recovery.snapshotsRejected.some((r) => /different history|digest/.test(r)),
+      // Any history-binding refusal is correct here. Which one fires depends
+      // on how the two histories differ: a different byte length is caught by
+      // the offset and frame-boundary checks before the digest is reached.
+      // R17.18 below isolates the digest itself.
+      assert.ok(x.recovery.snapshotsRejected.some(
+        (r) => /different history|digest|frame boundary|beyond the log|different points/.test(r)),
         `expected a history-binding refusal, got ${J(x.recovery.snapshotsRejected)}`);
       assert.deepEqual(x.checkInvariants(), [], "and recovery falls back to full replay");
       assert.equal(snapshot(x), beforeB, "reaching B's own state, not A's");
@@ -398,7 +403,9 @@ describe("Stage F: snapshot refusals and fallback", () => {
         const body = JSON.parse(b.subarray(HEADER_SIZE, b.length - 4).toString("utf8")) as Record<string, unknown>;
         body["walOffset"] = 7;
         fs.writeFileSync(p, encodeFrame(Buffer.from(JSON.stringify(body), "utf8")));
-      }, /different history|digest/],
+        // Caught by the frame-boundary check now, which runs before the
+        // digest: offset 7 is inside the genesis frame.
+      }, /not a frame boundary|different history|digest/],
     ];
 
     for (const [what, damage, expected] of cases) {
@@ -678,7 +685,7 @@ describe("Stage F: differential", () => {
       if (!placed.ok) throw new Error("the fixture placement must succeed");
       const realTransaction = placed.transaction;
       const contents = {
-        schema: 1, market: MARKET, decisionSeq: 5, walOffset: 1_234, walPrefixDigest: 42,
+        schema: 1, market: MARKET, decisionSeq: 5, walOffset: 1_234, walPrefixDigest: "a".repeat(64),
         state: {
           accounts: [{ userId: 1, asset: "USDT", available: usdt(9_900), locked: usdt(100) }],
           supply: [{ asset: "USDT", supply: usdt(10_000) }],
@@ -694,7 +701,7 @@ describe("Stage F: differential", () => {
       const decoded = decodeSnapshot(encodeSnapshot(contents));
       assert.equal(decoded.decisionSeq, 5);
       assert.equal(decoded.walOffset, 1_234);
-      assert.equal(decoded.walPrefixDigest, 42);
+      assert.equal(decoded.walPrefixDigest, "a".repeat(64));
       assert.equal(J(decoded.state.orders), J(contents.state.orders), "orders round-trip exactly");
       assert.equal(decoded.state.accounts[0]?.available, usdt(9_900));
       assert.equal(decoded.state.supply[0]?.supply, usdt(10_000));

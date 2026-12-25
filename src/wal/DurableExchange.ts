@@ -27,7 +27,8 @@ import { logExists } from "./scanner.js";
 import { reachCrash } from "./crashpoints.js";
 import { checkRecordSemantics, checkRejectionSemantics } from "./semantics.js";
 import {
-  listSnapshots, publishSnapshot, pruneSnapshots, readSnapshotFile, walPrefixDigest,
+  assertOffsetMatchesSequence, listSnapshots, publishSnapshot, pruneSnapshots,
+  readSnapshotFile, walPrefixDigest,
   SnapshotError, type SnapshotContents,
 } from "./snapshot.js";
 import type { WalRecord } from "./codec.js";
@@ -73,14 +74,28 @@ export interface RecoveryReport {
  * measurement, not an assumption: capturing and serializing state scales with
  * the number of accounts and resting orders, digesting the covered prefix
  * scales with the length of history behind it, and the file work includes two
- * fsyncs. `pauseNs` is the part during which no decision could execute.
+ * fsyncs whose cost depends on how many bytes they flush, not merely on how
+ * many calls are made.
+ *
+ * All of them block the consumer, so `blockingNs` is their sum.
  */
 export interface SnapshotTimings {
+  /** Reading coherent state out of the engine. */
   readonly captureNs: number;
+  /** Digesting the covered WAL prefix (SHA-256), which re-reads history. */
   readonly digestNs: number;
-  readonly pauseNs: number;
-  readonly serializeAndWriteNs: number;
+  /** Turning state into bytes. */
+  readonly serializeNs: number;
+  /** Writing, fsyncing, renaming and fsyncing the directory. */
+  readonly fileNs: number;
+  /** Removing superseded generations. */
   readonly pruneNs: number;
+  /**
+   * The COMPLETE interval during which no decision could execute. Every phase
+   * above is synchronous on the consumer's thread, so this is their sum - not
+   * capture alone.
+   */
+  readonly blockingNs: number;
   readonly totalNs: number;
 }
 
@@ -207,15 +222,28 @@ export class DurableExchange {
           assertSnapshotUsable(directory, contents, market, candidate);
           const digestEnded = hrtime.bigint();
           digestVerifyNs += digestEnded - digestStarted;
-          engine = ExchangeEngine.restore(marketInput, contents.state);
-          seeded = seedFromSnapshot(contents);
+          // Build into LOCALS and adopt only once every step has succeeded.
+          // Assigning `engine` before `seedFromSnapshot` could leave a
+          // partially restored engine behind when a later step threw: if every
+          // remaining candidate then failed too, recovery would replay the
+          // whole log on top of state restored from a checkpoint it had
+          // already refused.
+          const restored = ExchangeEngine.restore(marketInput, contents.state);
+          const restoredDecisions = seedFromSnapshot(contents);
+          engine = restored;
+          seeded = restoredDecisions;
           usedSnapshot = candidate;
           usedOffset = contents.walOffset;
           // Everything but the digest: read, decode, validate, restore.
           snapshotLoadNs += (hrtime.bigint() - loadStarted) - (digestEnded - digestStarted);
           break;
         } catch (error) {
-          // A bad checkpoint is not a bad log. It is recorded and skipped.
+          // A bad checkpoint is not a bad log. It is recorded and skipped, and
+          // nothing it produced is kept.
+          engine = null;
+          seeded = new Map<string, SeededDecision>();
+          usedSnapshot = null;
+          usedOffset = 0;
           snapshotLoadNs += hrtime.bigint() - loadStarted;
           rejectedSnapshots.push(`${path.basename(candidate.path)}: ${error instanceof Error ? error.message : String(error)}`);
         }
@@ -399,6 +427,11 @@ export class DurableExchange {
       if (w.speculativeDecisions === 0 && w.publishedSeq === w.durableSeq && w.publishedSeq === w.appliedSeq) break;
       await new Promise<void>((r) => setImmediate(r));
     }
+    // The drain above awaits, so shutdown may have begun in the meantime. A
+    // checkpoint must not be published after the exchange has closed: the
+    // guard at the top of this method is necessary but not sufficient.
+    if (this.#closed || this.#shutdown !== null) return null;
+
     const marks = this.#bus.watermarks();
     if (marks.speculativeDecisions !== 0 || marks.publishedSeq !== marks.durableSeq || marks.publishedSeq !== marks.appliedSeq) {
       return null;
@@ -448,29 +481,31 @@ export class DurableExchange {
       return null;
     }
     reachCrash("snapshotCaptured");
-    // The mutation pause ends here: everything after this point is file work
-    // on an already-captured value, during which the consumer could run.
-    const pauseNs = hrtime.bigint() - startedAt;
-
     try {
-      const publishStarted = hrtime.bigint();
       const published = publishSnapshot(this.#journal.directory, contents);
-      const publishNs = hrtime.bigint() - publishStarted;
       this.#lastSnapshotSeq = contents.decisionSeq;
       const pruneStarted = hrtime.bigint();
       pruneSnapshots(this.#journal.directory, this.#keepSnapshots);
-      const pruneNs = hrtime.bigint() - pruneStarted;
+      const pruneNs = Number(hrtime.bigint() - pruneStarted);
+      // EVERY phase above runs synchronously on the consumer's own thread, so
+      // the mutation-blocking interval is the whole of it - capture, digest,
+      // serialization, file work and pruning alike. An earlier version of this
+      // instrumentation ended the "pause" before publication and reported a
+      // figure roughly three times smaller than the interval during which no
+      // decision could execute.
+      const totalNs = Number(hrtime.bigint() - startedAt);
       return {
         decisionSeq: contents.decisionSeq,
         bytes: published.bytes,
-        pauseMs: Number(pauseNs / 1_000_000n),
+        pauseMs: Math.round(totalNs / 1_000_000),
         timings: {
           captureNs: Number(captureNs),
           digestNs: Number(digestNs),
-          pauseNs: Number(pauseNs),
-          serializeAndWriteNs: Number(publishNs),
-          pruneNs: Number(pruneNs),
-          totalNs: Number(hrtime.bigint() - startedAt),
+          serializeNs: published.timings.serializeNs,
+          fileNs: published.timings.fileNs,
+          pruneNs,
+          blockingNs: totalNs,
+          totalNs,
         },
         accounts: contents.state.accounts.length,
         orders: contents.state.orders.length,
@@ -489,9 +524,13 @@ export class DurableExchange {
   /**
    * Take a snapshot if enough decisions have passed since the last one.
    *
-   * Called by the owner after submitting work; it executes only at a verified
-   * committed boundary, so reaching the threshold is necessary but not
-   * sufficient.
+   * CALLER-DRIVEN, not automatic. Nothing in the exchange schedules
+   * checkpoints: no timer, no background task, and no hook inside the command
+   * path. The owner decides when to call this, and it is a no-op unless the
+   * decision threshold has been reached AND the exchange is at a verified
+   * committed boundary - reaching the threshold is necessary but not
+   * sufficient. Automatic scheduling is deliberately not implemented, so there
+   * is no mechanism here that can checkpoint behind the owner's back.
    */
   public async maybeSnapshot(): Promise<SnapshotOutcome | null> {
     if (this.#snapshotInterval <= 0) return null;
@@ -537,11 +576,20 @@ function assertSnapshotUsable(
       throw new SnapshotError(`it was taken for a different market (${String(field)} differs)`);
     }
   }
+  if (!Number.isSafeInteger(contents.walOffset) || contents.walOffset < 0) {
+    throw new SnapshotError(`its WAL offset ${contents.walOffset} is not a valid byte offset`);
+  }
+  // That the offset is a frame boundary, follows a genesis record, and sits
+  // exactly `decisionSeq` decisions into the log. The digest below proves the
+  // bytes are the ones checkpointed; it says nothing about whether the offset
+  // and the sequence describe the same point.
+  assertOffsetMatchesSequence(directory, contents.walOffset, contents.decisionSeq);
+
   const actual = walPrefixDigest(directory, contents.walOffset);
   if (actual !== contents.walPrefixDigest) {
     throw new SnapshotError(
-      `its WAL prefix digest is ${contents.walPrefixDigest} but this log's first ${contents.walOffset} bytes `
-      + `digest to ${actual}; it is a checkpoint of a different history`,
+      `its WAL prefix digest is ${contents.walPrefixDigest.slice(0, 16)}... but this log's first `
+      + `${contents.walOffset} bytes digest to ${actual.slice(0, 16)}...; it is a checkpoint of a different history`,
     );
   }
 }
