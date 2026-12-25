@@ -1227,3 +1227,122 @@ RSS is sensitive to garbage-collection timing, so the correct conclusion is
 that **this measurement does not establish any effect on peak memory in either
 direction**. What it does establish is the distinction above: bounded scanning,
 unbounded reconstructed state, and nothing in Stage F bounds the latter.
+
+---
+
+# Part 9 — Stage G: does moving projection off the execution path isolate it?
+
+Commit `97ae8b3`, Node v22.23.5, 2 vCPU, PostgreSQL 16.15 with `fsync=on`.
+Raw results in `bench/results/projection-97ae8b3-*.json`. Reproduce with
+`npm run bench:proj`.
+
+Storage as before: `ext4 ... nobarrier`, so fsync issues no device cache flush
+and nothing here demonstrates power-loss durability.
+
+The projector runs on the **same machine**, sharing two vCPUs and one disk with
+the writer. Zero interference is not a plausible hypothesis and was not
+assumed; a measurable cost is a valid result rather than a defect.
+
+4 repeats of 6,000 commands, interleaved across scenarios, after a discarded
+warm-up pass. Identical workload, initial state and command stream throughout:
+a resting sell consumed by a stream of small buys, so every measured decision
+produces exactly one trade and projection work per decision is constant.
+
+## 9.1 Writer throughput and latency
+
+| scenario | accepted/s | observed range | p50 | p95 | p99 | mean batch |
+|:--|---:|:--|---:|---:|---:|---:|
+| 1. writer alone | 13,658 | 12,598–14,978 | 10.1 ms | 19.3 ms | 24.5 ms | 29.8 |
+| 2. + active projector | 9,406 | 9,087–10,281 | 13.6 ms | 31.6 ms | 47.2 ms | 31.7 |
+| 3. + projector + concurrent reads | 9,612 | 8,339–11,070 | 14.4 ms | 31.9 ms | 40.8 ms | 32.8 |
+| 4. projector stopped | 13,583 | 12,983–15,102 | 10.1 ms | 19.0 ms | 24.6 ms | 29.4 |
+| 5. writer during projector catch-up | 10,163 | 8,612–11,922 | 11.7 ms | 29.8 ms | 37.4 ms | **3.7** |
+
+**An active projector costs the writer about 31% of its throughput**, and this
+one is established: 12,598–14,978 and 9,087–10,281 do not overlap. p99 roughly
+doubles, 24.5 → 47.2 ms.
+
+**Scenario 4 is the control that makes the attribution sound.** With the
+projector stopped — same schema, same database, same process — throughput
+returns to 13,583, statistically indistinguishable from the writer alone. So
+the cost belongs to concurrent projection *work*, not to the read model
+existing, the extra connections, or anything about the setup.
+
+**Concurrent reads add no demonstrable further cost.** Scenario 3's range
+overlaps scenario 2's almost entirely. Read queries are served from indexes in
+well under a millisecond (9.4), so they are not where the contention is.
+
+**A first version of this benchmark established nothing**, and that is worth
+recording. Without a warm-up pass, the first scenario to run paid JIT
+compilation, page-cache population and PostgreSQL plan caching: writer-alone
+measured 7,769–14,915, a span of nearly 2×, which overlapped every other
+scenario. The median still showed −21.9% and the runner correctly reported that
+the ranges overlapped and the effect was not established. The discarded
+warm-up numbers show the size of that cost directly: 6,170, 4,260, 6,933,
+13,073 and 8,199 accepted/s against steady-state figures two to three times
+higher.
+
+## 9.2 Projection progress, lag and catch-up
+
+| scenario | projection dec/s | batches | mean batch | txn p50 | txn p99 | lag at end | catch-up |
+|:--|---:|---:|---:|---:|---:|---:|---:|
+| 2. + projector | 9,398 | 31 | 193.3 | 31.0 ms | 41.5 ms | 2,658 | 372 ms |
+| 3. + projector + reads | 9,551 | 31 | 192.4 | 30.5 ms | 41.5 ms | 2,629 | 347 ms |
+| 5. during catch-up | 13,523 | 40 | 199.4 | 28.5 ms | 46.0 ms | 4,503 | 644 ms |
+
+The projector keeps up with the writer in steady state (9,398 vs 9,406
+decisions/s) but **does not finish with it**: roughly 2,650 decisions of lag
+remain when the workload stops, cleared in 372 ms. Lag is reported in
+decisions rather than time because time-based lag would require pairing each
+decision with a writer timestamp the WAL does not record; the decision figure
+is what the system actually knows.
+
+**The most interesting number here is the batch collapse in scenario 5.** While
+the projector is catching up, the writer's mean group-commit batch falls from
+~30 to **3.7** — each fsync amortises across a tenth as many decisions. Yet
+throughput only falls to 10,163, better than steady-state scenario 2. The
+reading is that catch-up competes for I/O rather than CPU: it starves the
+writer's batch *formation* without starving its progress, because a smaller
+batch still commits.
+
+## 9.3 CPU, memory and WAL rate
+
+| scenario | CPU | peak RSS | durable decisions/s | WAL bytes/s |
+|:--|---:|---:|---:|---:|
+| 1. writer alone | 0.4 s | 175.1 MiB | 13,665 | 19.0 MB/s |
+| 2. + projector | 0.7 s | 175.2 MiB | 9,411 | 13.1 MB/s |
+| 3. + projector + reads | 0.7 s | 176.0 MiB | 9,617 | 13.4 MB/s |
+| 4. projector stopped | 0.4 s | 176.1 MiB | 13,590 | 18.9 MB/s |
+| 5. during catch-up | 1.2 s | 176.7 MiB | 13,556 | 18.9 MB/s |
+
+CPU in this table is the **benchmark process's own** usage and excludes the
+PostgreSQL backends entirely, so it understates total system cost; it is
+reported for comparison between scenarios, not as a system figure. Peak RSS is
+flat across scenarios, which is the expected consequence of bounded batches:
+the projector's decoded records exist only for the batch in flight, so an
+outage grows lag on disk rather than memory.
+
+## 9.4 Query plans on a populated fixture
+
+~7,900 orders and ~3,900 trades, after `ANALYZE`.
+
+| query | plan | execution |
+|:--|:--|---:|
+| depth, asks | Index Scan using `orders_resting_idx` | 0.100 ms |
+| recent trades | Index Scan Backward using `trades_pkey` | 0.038 ms |
+| user open orders | Index Scan Backward using `orders_pkey` | **1.605 ms** |
+| user trade history | Index Scan Backward using `trades_pkey` | 0.042 ms |
+
+**The open-orders query did not use the partial index built for it**, and took
+40× longer than its neighbours. Rather than assume a missing index, this was
+investigated: the index exists, and at this fixture size the planner prefers a
+backward primary-key scan because the `LIMIT 50` makes it look cheap. For a
+user with *no* open orders that estimate is wrong and the scan reads the whole
+table — which is exactly the 1.6 ms case. Repeating the query at **200,000
+orders** switches the plan to an `Index Only Scan using orders_open_by_user_idx`
+at 0.067 ms for 50 rows.
+
+So the partial index earns its place at scale and the 1.6 ms figure is a
+small-table artifact of planner cost estimation, not a schema defect. It is
+reported rather than tuned away: forcing the index at this size would be
+optimisation without measured justification.

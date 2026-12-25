@@ -130,6 +130,18 @@ async function main(): Promise<void> {
   ];
   const groups = new Map<Scenario, ProjectionResult[]>();
   const all: ProjectionResult[] = [];
+  const warmUp: ProjectionResult[] = [];
+
+  // One WARM-UP pass over every scenario, discarded. The first run of a
+  // scenario pays JIT compilation, page-cache population and PostgreSQL plan
+  // caching, and in an earlier version of this benchmark that cost landed
+  // entirely on whichever scenario ran first - widening its range enough to
+  // overlap every other scenario and make the comparison say nothing.
+  for (const scenario of order) {
+    warmUp.push(await runScenario(scenario, Math.min(commands, 2_000)));
+  }
+  console.log(`warm-up discarded: ${warmUp.map((w) => num(w.acceptedPerSecond)).join(", ")} accepted/s\n`);
+
   // Interleaved, so a drift in machine speed does not land on one scenario.
   for (let r = 0; r < repeats; r++) {
     for (const scenario of order) {
@@ -175,7 +187,7 @@ async function main(): Promise<void> {
   const file = path.join("bench/results", `projection-${commit}-${new Date().toISOString().replace(/[:.]/g, "-")}.json`);
   fs.writeFileSync(file, JSON.stringify({
     stage: "G", environment: env, wallClockSeconds: (Date.now() - started) / 1000,
-    repeats, commands, results: all, plans: plansResult,
+    repeats, commands, results: all, warmUpDiscarded: warmUp, plans: plansResult,
   }, (_k, v) => (typeof v === "bigint" ? v.toString() : v), 2) + "\n");
   console.log(`\nraw results: ${file}`);
 }
