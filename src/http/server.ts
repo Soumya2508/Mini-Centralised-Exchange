@@ -32,8 +32,8 @@ import type { DurableExchange } from "../wal/DurableExchange.js";
 import type { Database } from "../postgres/db.js";
 import { ReadModelQueries } from "../readmodel/queries.js";
 import {
-  ValidationError, asObject, parseBoundedString, parseDecimalToUnits, parseEnum,
-  parseIdentifier,
+  ValidationError, asObject, formatUnitsToDecimal, parseBoundedString, parseDecimalToUnits,
+  parseEnum, parseIdentifier,
 } from "./decimal.js";
 import { DEMO_USERS, DEMO_USER_HEADER, resolveDemoIdentity, rejectBodyIdentity } from "./identity.js";
 import { categoriseOutcome, sendError } from "./errors.js";
@@ -49,6 +49,55 @@ export interface ServerOptions {
   readonly maxInFlight?: number;
   /** Enable administrative endpoints. Local demo use only. */
   readonly enableAdmin?: boolean;
+}
+
+/** A bounded `limit` query parameter, or undefined. */
+function parseOptionalLimit(value: unknown, field: string): number | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "string" || !/^[1-9][0-9]{0,3}$/.test(value)) {
+    throw new ValidationError(field, "MALFORMED", `${field} must be a positive integer`);
+  }
+  // The query layer clamps to its own maximum; this only refuses nonsense.
+  return Number(value);
+}
+
+function parseOptionalIdentifier(value: unknown, field: string): number | undefined {
+  if (value === undefined) return undefined;
+  return parseIdentifier(value, field);
+}
+
+function projectedOrder(market: Market, o: {
+  orderId: number; userId: number; side: string; price: string;
+  originalQty: string; executedQty: string; openQty: string; cancelledQty: string; status: string;
+}): Record<string, unknown> {
+  const base = (v: string): string => formatUnitsToDecimal(BigInt(v), market.baseDecimals);
+  return {
+    orderId: o.orderId, userId: o.userId, side: o.side,
+    price: formatUnitsToDecimal(BigInt(o.price), market.quoteDecimals),
+    priceUnits: o.price,
+    quantity: base(o.originalQty), quantityUnits: o.originalQty,
+    executedQuantity: base(o.executedQty),
+    openQuantity: base(o.openQty),
+    cancelledQuantity: base(o.cancelledQty),
+    status: o.status,
+  };
+}
+
+function projectedTrade(market: Market, t: {
+  tradeId: number; price: string; quantity: string; quoteAmount: string;
+  buyerUserId: number; sellerUserId: number; buyOrderId: number; sellOrderId: number;
+}): Record<string, unknown> {
+  return {
+    tradeId: t.tradeId,
+    price: formatUnitsToDecimal(BigInt(t.price), market.quoteDecimals),
+    priceUnits: t.price,
+    quantity: formatUnitsToDecimal(BigInt(t.quantity), market.baseDecimals),
+    quantityUnits: t.quantity,
+    quoteAmount: formatUnitsToDecimal(BigInt(t.quoteAmount), market.quoteDecimals),
+    quoteAmountUnits: t.quoteAmount,
+    buyerUserId: t.buyerUserId, sellerUserId: t.sellerUserId,
+    buyOrderId: t.buyOrderId, sellOrderId: t.sellOrderId,
+  };
 }
 
 /** Bodies are tiny; this is far above any valid order and far below abuse. */
@@ -338,6 +387,162 @@ export class ExchangeServer {
         this.#sendOutcomeError(res, outcome);
       }));
     }
+
+    // ── projected reads ──
+    //
+    // Every one of these is EVENTUALLY CONSISTENT and says so, carrying the
+    // decision sequence it represents alongside the writer's acknowledged and
+    // published sequences. A client that has just had a mutation acknowledged
+    // can compare the two and tell "not caught up yet" from "did not happen" -
+    // which it must, because an immediate fetch after an acknowledged command
+    // may legitimately return an older state.
+    const projected = (handler: (q: ReadModelQueries, req: Request) => Promise<Record<string, unknown>>) =>
+      this.#handle(async (req, res) => {
+        const queries = this.#queries;
+        if (queries === null) {
+          sendError(res, "read-unavailable", "NO_READ_MODEL",
+            "no read model is configured; this endpoint serves projected data only");
+          return;
+        }
+        let answer: Record<string, unknown>;
+        try {
+          answer = await handler(queries, req);
+        } catch (error) {
+          // A bad request is a bad request. Catching everything here reported
+          // "limit=abc" as the read model being unavailable, which told the
+          // client to retry an request that will never succeed.
+          if (error instanceof ValidationError) throw error;
+          // PostgreSQL being unavailable is independent of trading: the
+          // exchange keeps accepting commands, and only projected reads fail.
+          sendError(res, "read-unavailable", "PROJECTION_UNAVAILABLE",
+            "the read model is unavailable; trading is unaffected");
+          return;
+        }
+        const boundary = exchange.publishedBoundary();
+        const asOf = Number(answer["asOfDecisionSeq"] ?? 0);
+        res.json({
+          consistency: "projected",
+          // The sequence this answer represents, and where the writer is.
+          asOfDecisionSeq: asOf,
+          writerPublishedDecisionSeq: boundary.decisionSeq,
+          caughtUp: asOf >= boundary.decisionSeq,
+          lagDecisions: Math.max(0, boundary.decisionSeq - asOf),
+          ...answer,
+        });
+      });
+
+    app.get("/api/orders/open", projected(async (queries, req) => {
+      const identity = resolveDemoIdentity(req);
+      const limit = parseOptionalLimit(req.query["limit"], "limit");
+      const result = await queries.openOrders(identity.userId, limit);
+      return {
+        userId: identity.userId,
+        asOfDecisionSeq: result.asOfDecisionSeq,
+        orders: result.orders.map((o) => projectedOrder(market, o)),
+      };
+    }));
+
+    app.get("/api/orders/history", projected(async (queries, req) => {
+      const identity = resolveDemoIdentity(req);
+      const limit = parseOptionalLimit(req.query["limit"], "limit");
+      const before = parseOptionalIdentifier(req.query["before"], "before");
+      const result = await queries.orderHistory(identity.userId, {
+        ...(limit === undefined ? {} : { limit }),
+        ...(before === undefined ? {} : { before }),
+      });
+      return {
+        userId: identity.userId,
+        asOfDecisionSeq: result.asOfDecisionSeq,
+        orders: result.orders.map((o) => projectedOrder(market, o)),
+        nextBefore: result.nextBefore,
+      };
+    }));
+
+    app.get("/api/trades", projected(async (queries, req) => {
+      const limit = parseOptionalLimit(req.query["limit"], "limit");
+      const before = parseOptionalIdentifier(req.query["before"], "before");
+      const mine = req.query["mine"] === "true";
+      const userId = mine ? resolveDemoIdentity(req).userId : undefined;
+      const result = await queries.tradeHistory({
+        ...(limit === undefined ? {} : { limit }),
+        ...(before === undefined ? {} : { before }),
+        ...(userId === undefined ? {} : { userId }),
+      });
+      return {
+        asOfDecisionSeq: result.asOfDecisionSeq,
+        trades: result.trades.map((t) => projectedTrade(market, t)),
+        nextBefore: result.nextBefore,
+      };
+    }));
+
+    app.get("/api/orderbook", projected(async (queries, req) => {
+      const levels = parseOptionalLimit(req.query["levels"], "levels");
+      const result = await queries.depth(levels);
+      const level = (l: { price: string; quantity: string; orders: number }) => ({
+        price: formatUnitsToDecimal(BigInt(l.price), market.quoteDecimals),
+        priceUnits: l.price,
+        quantity: formatUnitsToDecimal(BigInt(l.quantity), market.baseDecimals),
+        quantityUnits: l.quantity,
+        orders: l.orders,
+      });
+      return {
+        asOfDecisionSeq: result.asOfDecisionSeq,
+        bids: result.bids.map(level),
+        asks: result.asks.map(level),
+      };
+    }));
+
+    /**
+     * Operational status.
+     *
+     * Deliberately cheap: the writer's own watermarks, plus a cursor read and
+     * one indexed lookup in the read model. It never counts historical tables,
+     * so polling it does not become more expensive as history grows.
+     */
+    app.get("/api/status", this.#handle(async (_req, res) => {
+      const marks = exchange.watermarks();
+      const boundary = exchange.publishedBoundary();
+      const batches = exchange.batchStats();
+      let projection: Record<string, unknown> | null = null;
+      if (this.#queries !== null) {
+        try {
+          const status = await this.#queries.status();
+          projection = {
+            available: true,
+            asOfDecisionSeq: status.asOfDecisionSeq,
+            walOffset: status.walOffset,
+            latestTradeId: status.latestTradeId,
+            lagDecisions: Math.max(0, boundary.decisionSeq - status.asOfDecisionSeq),
+            caughtUp: status.asOfDecisionSeq >= boundary.decisionSeq,
+          };
+        } catch {
+          projection = { available: false, reason: "the read model is unavailable" };
+        }
+      }
+      res.json({
+        writer: {
+          appendedSeq: marks.appendedSeq,
+          appliedSeq: marks.appliedSeq,
+          durableSeq: marks.durableSeq,
+          publishedSeq: marks.publishedSeq,
+          publishedOffset: marks.publishedOffset,
+          speculativeDecisions: marks.speculativeDecisions,
+          queueDepth: exchange.stats.queueDepth,
+        },
+        groupCommit: {
+          flushes: batches.flushes,
+          decisionsSynchronised: batches.decisionsSynchronised,
+          meanBatchSize: batches.decisionsSynchronised / Math.max(1, batches.flushes),
+        },
+        http: { inFlight: this.#inFlight, acceptingCommands: this.#accepting },
+        projection,
+        limitations: {
+          authenticatedIdentities: false,
+          realTimeMarketData: false,
+          perClientRateLimiting: false,
+        },
+      });
+    }));
 
     app.use((_req, res) => {
       sendError(res, "invalid-input", "NOT_FOUND", "no such endpoint");

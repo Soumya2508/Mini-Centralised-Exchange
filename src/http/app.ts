@@ -1,0 +1,169 @@
+/**
+ * Starting and stopping the application.
+ *
+ * ── Startup order, and why it is that order ──────────────────────
+ *
+ *   1. validate configuration — before anything is opened, so a typo fails
+ *      immediately rather than after the WAL lock is taken;
+ *   2. open and recover the authoritative exchange — recovery must finish
+ *      before any command can be admitted;
+ *   3. establish the published boundary — so a projector has something
+ *      authorised to read from the moment it starts;
+ *   4. initialise adapters — the read model connection, which may be absent;
+ *   5. accept HTTP only now. A request admitted before recovery completed
+ *      would be a command against a half-built state.
+ *
+ * The PostgreSQL projector is a separate process and is NOT started here.
+ * Trading stays available when projected queries are not.
+ *
+ * ── Demo provisioning ────────────────────────────────────────────
+ *
+ * Demo balances are credited under FIXED idempotency keys, so a restart
+ * re-issues the same keys and the existing registry returns the original
+ * outcomes. Unconditional crediting on every start would multiply the demo
+ * balances by the number of restarts.
+ *
+ * ── Stale ownership locks ────────────────────────────────────────
+ *
+ * The WAL directory is owned exclusively. If a previous process died without
+ * releasing it, startup fails with the lock file named. The lock is never
+ * removed automatically: a lock file whose owner is still alive and a lock
+ * file whose owner is gone look identical from outside, and deleting the
+ * wrong one admits two writers to one log. Recovery is manual and deliberate:
+ * confirm no exchange process is running against that directory, then remove
+ * the named lock file.
+ */
+
+import type { Market } from "../domain/units.js";
+import { createMarket } from "../domain/units.js";
+import { DurableExchange } from "../wal/DurableExchange.js";
+import { Database } from "../postgres/db.js";
+import { installExactTypeParsers } from "../postgres/numeric.js";
+import { ExchangeServer } from "./server.js";
+import { DEMO_USERS } from "./identity.js";
+import { parseDecimalToUnits } from "./decimal.js";
+
+export interface AppConfig {
+  readonly walDirectory: string;
+  readonly port: number;
+  readonly market?: unknown;
+  /** Omit to run without projected endpoints. */
+  readonly database?: {
+    readonly host: string; readonly port: number; readonly database: string; readonly user: string;
+  } | undefined;
+  /** Fund the demo accounts on startup, idempotently. */
+  readonly provisionDemoBalances?: boolean;
+  readonly enableAdmin?: boolean;
+  readonly announceBoundaryIntervalMs?: number;
+}
+
+export const DEFAULT_MARKET_INPUT = {
+  base: "BTC", quote: "USDT", baseDecimals: 8, quoteDecimals: 6,
+  tickSize: 10_000n, lotSize: 10_000n,
+};
+
+/** Demo funding, fixed so a restart cannot double it. */
+const DEMO_FUNDING: ReadonlyArray<{ userId: number; asset: "base" | "quote"; amount: string }> =
+  Object.freeze([
+    { userId: 1, asset: "quote", amount: "1000000.00" },
+    { userId: 2, asset: "base", amount: "10.00000000" },
+    { userId: 3, asset: "quote", amount: "500000.00" },
+    { userId: 3, asset: "base", amount: "5.00000000" },
+    { userId: 4, asset: "base", amount: "20.00000000" },
+  ]);
+
+export interface RunningApp {
+  readonly exchange: DurableExchange;
+  readonly server: ExchangeServer;
+  readonly market: Market;
+  readonly port: number;
+  readonly database: Database | null;
+  readonly recovery: Record<string, unknown>;
+  shutdown(): Promise<void>;
+}
+
+function validateConfig(config: AppConfig): void {
+  if (typeof config.walDirectory !== "string" || config.walDirectory.length === 0) {
+    throw new Error("walDirectory is required");
+  }
+  if (!Number.isInteger(config.port) || config.port < 0 || config.port > 65_535) {
+    throw new Error(`port must be 0..65535, got ${String(config.port)}`);
+  }
+}
+
+export async function startApp(config: AppConfig): Promise<RunningApp> {
+  // 1. configuration
+  validateConfig(config);
+  const market = createMarket(config.market ?? DEFAULT_MARKET_INPUT);
+
+  // 2. the authoritative exchange, recovered before anything else
+  let exchange: DurableExchange;
+  try {
+    exchange = DurableExchange.open(config.walDirectory, config.market ?? DEFAULT_MARKET_INPUT, {
+      durability: "group-commit", maxBatchSize: 64, queueCapacity: 65_536,
+      idempotencyCapacity: 200_000,
+    });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    if (/lock/i.test(message)) {
+      throw new Error(
+        `${message}\n\nThe write-ahead log directory is owned exclusively. If a previous process `
+        + "died without releasing it, confirm no exchange is running against this directory and "
+        + "then remove the lock file named above. It is never removed automatically: a live owner "
+        + "and a dead one look identical from outside, and removing the wrong lock admits two "
+        + "writers to one log.",
+      );
+    }
+    throw error;
+  }
+  const recovery = exchange.recovery as unknown as Record<string, unknown>;
+
+  // 3. the published boundary, so a projector has something to read
+  exchange.announceBoundaryTo(config.announceBoundaryIntervalMs ?? 25);
+
+  // 4. adapters
+  let database: Database | null = null;
+  if (config.database !== undefined) {
+    installExactTypeParsers();
+    database = new Database({ ...config.database, max: 8 });
+  }
+
+  // Demo provisioning, under fixed keys so restarts do not re-credit.
+  if (config.provisionDemoBalances === true) {
+    for (const entry of DEMO_FUNDING) {
+      const asset = entry.asset === "base" ? market.base : market.quote;
+      const decimals = entry.asset === "base" ? market.baseDecimals : market.quoteDecimals;
+      const amount = parseDecimalToUnits(entry.amount, decimals, "amount");
+      const outcome = await exchange.submitAdmin({
+        command: { kind: "credit", userId: entry.userId, asset, amount: amount.toString() },
+        idempotencyKey: `demo-funding:${String(entry.userId)}:${asset}`,
+      });
+      if (outcome.status !== "accepted") {
+        throw new Error(
+          `demo provisioning failed for user ${entry.userId} ${asset}: ${outcome.status}`);
+      }
+    }
+  }
+
+  // 5. HTTP, only now
+  const server = new ExchangeServer({
+    exchange, market, walDirectory: config.walDirectory,
+    database: database ?? undefined,
+    ...(config.enableAdmin === undefined ? {} : { enableAdmin: config.enableAdmin }),
+  });
+  const port = await server.listen(config.port);
+
+  return {
+    exchange, server, market, port, database, recovery,
+    async shutdown(): Promise<void> {
+      // Order matters in reverse: stop admitting, let admitted commands
+      // finish, drain the writer, publish the final boundary, then release.
+      await server.close();              // stops admission, drains in-flight
+      await exchange.shutdown();         // drains, publishes final boundary,
+                                         // clears timers, releases WAL lock
+      if (database !== null) await database.close();
+    },
+  };
+}
+
+export { DEMO_USERS, DEMO_FUNDING };

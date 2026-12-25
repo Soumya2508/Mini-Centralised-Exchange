@@ -230,21 +230,49 @@ export class ReadModelQueries {
     });
   }
 
-  /** Where the projection stands. */
+  /**
+   * Where the projection stands. Deliberately cheap.
+   *
+   * This reads the cursor row and the highest trade id - an index lookup -
+   * and nothing else. An earlier version ran count(*) over trades, orders and
+   * accounts, which makes an operational-status poll scan every historical
+   * table and grow more expensive exactly as history grows. Lag is a
+   * difference of two sequence numbers; it never requires counting rows.
+   */
   public async status(): Promise<AsOf & {
-    walOffset: number; trades: number; orders: number; accounts: number;
+    walOffset: number; latestTradeId: number | null;
   }> {
     return this.#coherent(async (client) => {
       const cursor = await client.query(
         "SELECT wal_offset FROM readmodel.projection_cursor WHERE only_row = TRUE");
+      // ORDER BY ... LIMIT 1 on the primary key: no scan.
+      const latest = await client.query(
+        "SELECT trade_id FROM readmodel.trades ORDER BY trade_id DESC LIMIT 1");
+      const row = cursor.rows[0] as Record<string, unknown> | undefined;
+      const trade = latest.rows[0] as Record<string, unknown> | undefined;
+      return {
+        walOffset: row === undefined ? 0 : Number(row["wal_offset"]),
+        latestTradeId: trade === undefined ? null : Number(trade["trade_id"]),
+      };
+    });
+  }
+
+  /**
+   * Exact row counts. NOT part of status: these scan.
+   *
+   * Kept for tests and one-off inspection, and named so no one reaches for it
+   * in a polling path by accident.
+   */
+  public async expensiveCounts(): Promise<AsOf & {
+    trades: number; orders: number; accounts: number;
+  }> {
+    return this.#coherent(async (client) => {
       const counts = await client.query(
         `SELECT (SELECT count(*)::bigint FROM readmodel.trades)   AS trades,
                 (SELECT count(*)::bigint FROM readmodel.orders)   AS orders,
                 (SELECT count(*)::bigint FROM readmodel.accounts) AS accounts`);
       const c = counts.rows[0] as Record<string, unknown>;
-      const row = cursor.rows[0] as Record<string, unknown> | undefined;
       return {
-        walOffset: row === undefined ? 0 : Number(row["wal_offset"]),
         trades: Number(c["trades"]), orders: Number(c["orders"]), accounts: Number(c["accounts"]),
       };
     });

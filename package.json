@@ -19,7 +19,8 @@
     "bench:snap": "npm run build && node build/bench/snaprun.js",
     "bench:proj": "npm run build && node build/bench/projrun.js",
     "bench:iso": "npm run build && node build/bench/isorun.js",
-    "experiment:outage": "npm run build && node build/experiments/pg-outage.js"
+    "experiment:outage": "npm run build && node build/experiments/pg-outage.js",
+    "serve": "npm run build && node build/src/http/main.js --demo"
   },
   "keywords": [],
   "author": "",

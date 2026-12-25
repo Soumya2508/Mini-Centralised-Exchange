@@ -106,8 +106,9 @@ describe("Stage G3: queries, process failure and outage", () => {
     assert.equal(balances.balances.length, 2, "both assets for user 1");
     assert.equal(trades.trades.length, 1);
     assert.equal(depth.asks.length, 1, "the remaining sell rests");
+    const counts = await q.expensiveCounts();
     console.log(`#       G3.1 all answers as of decision ${String(cursor?.decisionSeq)}, `
-      + `${status.trades} trades, ${status.orders} orders`);
+      + `${counts.trades} trades, ${counts.orders} orders, status read without counting`);
     await exchange.shutdown();
   });
 
