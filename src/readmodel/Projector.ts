@@ -30,8 +30,9 @@ import {
   ProjectionError, advanceCursor, initialiseCursor, lockCursor, readCursor,
   type ProjectionCursor,
 } from "./cursor.js";
-import { genesisDigest, readDecisions, verifyChain } from "./reader.js";
+import { assertBoundaryFitsLog, genesisDigest, readDecisions, verifyChain } from "./reader.js";
 import { reachProjectionCrash } from "./crashpoints.js";
+import { acquireProjectorLease, type ProjectorLease } from "./maintenance.js";
 
 export interface DurableBoundary {
   /** The last PUBLISHED decision and the byte offset just past it. */
@@ -42,6 +43,14 @@ export interface DurableBoundary {
 export interface ProjectorOptions {
   readonly maxDecisionsPerBatch?: number;
   readonly maxBytesPerBatch?: number;
+  /**
+   * Skip the shared maintenance lease.
+   *
+   * Set ONLY by a rebuild for its own internal replay: the rebuild already
+   * holds the exclusive lock, and taking a shared lease on a second connection
+   * would block on itself.
+   */
+  readonly skipMaintenanceLease?: boolean;
 }
 
 export interface BatchReport extends ApplyCounts {
@@ -58,9 +67,11 @@ export class Projector {
   readonly #db: Database;
   readonly #directory: string;
   readonly #market: Market;
+  readonly #options: ProjectorOptions;
   readonly #maxDecisions: number;
   readonly #maxBytes: number;
   #cursor: ProjectionCursor | null = null;
+  #lease: ProjectorLease | null = null;
 
   public constructor(
     db: Database, directory: string, market: Market, options: ProjectorOptions = {},
@@ -68,6 +79,7 @@ export class Projector {
     this.#db = db;
     this.#directory = directory;
     this.#market = market;
+    this.#options = options;
     this.#maxDecisions = Math.max(1, options.maxDecisionsPerBatch ?? DEFAULT_MAX_DECISIONS);
     this.#maxBytes = Math.max(1024, options.maxBytesPerBatch ?? DEFAULT_MAX_BYTES);
   }
@@ -79,22 +91,36 @@ export class Projector {
    * says that the consumed bytes of that history are unchanged.
    */
   public async start(): Promise<ProjectionCursor> {
-    const digest = genesisDigest(this.#directory);
-    let cursor = await readCursor(this.#db);
-    if (cursor === null) {
-      await initialiseCursor(this.#db, digest);
-      cursor = await readCursor(this.#db);
-      if (cursor === null) throw new ProjectionError("the projection cursor could not be created");
+    // The shared lease is taken BEFORE anything is read, so a rebuild cannot
+    // drop the schema between validation and the first batch.
+    if (this.#options.skipMaintenanceLease !== true && this.#lease === null) {
+      this.#lease = await acquireProjectorLease(this.#db);
     }
-    if (cursor.genesisDigest !== digest) {
-      throw new ProjectionError(
-        `this read model was built from a different log (genesis ${cursor.genesisDigest.slice(0, 16)}..., `
-        + `this log's genesis is ${digest.slice(0, 16)}...). Rebuild the read model rather than mixing projections.`,
-      );
+    // Everything after the lease must release it on failure. Without this, a
+    // start() that acquired the lease and then threw on validation left the
+    // lease held by a pooled connection: a later DROP DATABASE waited on it
+    // forever, which is how a hung test suite exposed it.
+    try {
+      const digest = genesisDigest(this.#directory);
+      let cursor = await readCursor(this.#db);
+      if (cursor === null) {
+        await initialiseCursor(this.#db, digest);
+        cursor = await readCursor(this.#db);
+        if (cursor === null) throw new ProjectionError("the projection cursor could not be created");
+      }
+      if (cursor.genesisDigest !== digest) {
+        throw new ProjectionError(
+          `this read model was built from a different log (genesis ${cursor.genesisDigest.slice(0, 16)}..., `
+          + `this log's genesis is ${digest.slice(0, 16)}...). Rebuild the read model rather than mixing projections.`,
+        );
+      }
+      verifyChain(this.#directory, cursor.walOffset, cursor.historyChain);
+      this.#cursor = cursor;
+      return cursor;
+    } catch (error) {
+      await this.close();
+      throw error;
     }
-    verifyChain(this.#directory, cursor.walOffset, cursor.historyChain);
-    this.#cursor = cursor;
-    return cursor;
   }
 
   public get cursor(): ProjectionCursor | null { return this.#cursor; }
@@ -111,11 +137,24 @@ export class Projector {
     const cursor = this.#cursor;
     if (cursor === null) throw new ProjectionError("the projector has not been started");
 
+    // The announced pair must be well-formed and must fit the log on disk
+    // before any of it is trusted.
+    assertBoundaryFitsLog(this.#directory, boundary);
+
     if (cursor.decisionSeq > boundary.decisionSeq) {
       throw new ProjectionError(
         `the projection is at decision ${cursor.decisionSeq} but the writer's authorised boundary is `
         + `${boundary.decisionSeq}. A projection ahead of the writer is an inconsistency requiring `
         + "explicit recovery, not something to continue from.",
+      );
+    }
+    // Progression must be coherent in BOTH dimensions: a cursor behind in
+    // sequence but at or past the announced offset is a contradiction.
+    if (cursor.decisionSeq < boundary.decisionSeq && cursor.walOffset > boundary.walOffset) {
+      throw new ProjectionError(
+        `the cursor is at decision ${cursor.decisionSeq} and offset ${cursor.walOffset}, while the `
+        + `boundary names decision ${boundary.decisionSeq} at offset ${boundary.walOffset}: `
+        + "the cursor is behind in sequence but ahead in bytes",
       );
     }
     if (cursor.walOffset >= boundary.walOffset) return null;
@@ -125,6 +164,7 @@ export class Projector {
       fromOffset: cursor.walOffset,
       fromDecisionSeq: cursor.decisionSeq + 1,
       untilOffset: boundary.walOffset,
+      untilDecisionSeq: boundary.decisionSeq,
       maxDecisions: this.#maxDecisions,
       maxBytes: this.#maxBytes,
       chain: cursor.historyChain,
@@ -207,6 +247,19 @@ export class Projector {
       // in-memory copy is still correct and the batch can be retried.
       throw error;
     }
+  }
+
+  /**
+   * Release the maintenance lease.
+   *
+   * Called on shutdown and on a fatal error. Process death releases it too,
+   * because the lock is session-level, but a clean release lets a rebuild
+   * start immediately rather than after a connection times out.
+   */
+  public async close(): Promise<void> {
+    const lease = this.#lease;
+    this.#lease = null;
+    if (lease !== null) await lease.release();
   }
 
   /** Re-read the cursor from the database after an uncertain outcome. */

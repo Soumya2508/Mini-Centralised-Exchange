@@ -42,6 +42,8 @@ interface Rig {
   readonly directory: string;
   readonly exchange: DurableExchange;
   readonly projector: Projector;
+  /** Any additional projectors a test starts, closed with the rig. */
+  readonly extraProjectors: Projector[];
   drain(): Promise<number>;
 }
 
@@ -58,7 +60,7 @@ async function rig(label: string, options: Record<string, unknown> = {}): Promis
   const projector = new Projector(harness.db, directory, MARKET, { maxDecisionsPerBatch: 50 });
   await projector.start();
   const r: Rig = {
-    harness, directory, exchange, projector,
+    harness, directory, exchange, projector, extraProjectors: [],
     async drain(): Promise<number> {
       let batches = 0;
       for (;;) {
@@ -151,6 +153,12 @@ describe("Stage G1: projecting recorded results into PostgreSQL", () => {
   after(async () => {
     for (const r of rigs) {
       try { await r.exchange.shutdown(); } catch { /* already closed */ }
+      // A started Projector holds a pooled client for its maintenance lease;
+      // DROP DATABASE waits on it, so it must be closed first.
+      try { await r.projector.close(); } catch { /* already closed */ }
+      for (const extra of r.extraProjectors) {
+        try { await extra.close(); } catch { /* already closed */ }
+      }
       await r.harness.drop();
       fs.rmSync(r.directory, { recursive: true, force: true });
     }
@@ -327,7 +335,8 @@ describe("Stage G1: projecting recorded results into PostgreSQL", () => {
     // Claim more than the writer authorised.
     await assert.rejects(
       () => r.projector.projectOnce({ decisionSeq: real.decisionSeq + 5, walOffset: real.walOffset + 10_000 }),
-      /beyond the log|scan bound/,
+      // Refused by the boundary check now, which runs before any read.
+      /beyond the log|scan bound|replaced or truncated/,
       "a boundary past the log is refused rather than read",
     );
     // And the cursor must not have moved.
@@ -357,6 +366,7 @@ describe("Stage G1: projecting recorded results into PostgreSQL", () => {
     for (let i = 0; i < 10; i++) await x.submit(place(1, "buy", usdt(100 + i), btc(0.01)));
 
     const second = new Projector(r.harness.db, r.directory, MARKET, { maxDecisionsPerBatch: 50 });
+    r.extraProjectors.push(second);
     await second.start();
     const boundary = x.publishedBoundary();
 
@@ -391,6 +401,7 @@ describe("Stage G1: projecting recorded results into PostgreSQL", () => {
     // writing, and the transaction must leave no rows behind.
     const read = readDecisions(r.directory, MARKET, {
       fromOffset: 0, fromDecisionSeq: 1, untilOffset: boundary.walOffset,
+      untilDecisionSeq: boundary.decisionSeq,
       maxDecisions: 50, maxBytes: 1 << 20, chain: "0".repeat(64),
     });
     assert.ok(read.decisions.length >= 3, "a gap needs at least three decisions to skip one");
@@ -440,12 +451,14 @@ describe("Stage G1: projecting recorded results into PostgreSQL", () => {
       await other.shutdown();
       assert.notEqual(genesisDigest(distinct), genesisDigest(r.directory));
       const stranger = new Projector(r.harness.db, distinct, MARKET);
+      r.extraProjectors.push(stranger);
       await assert.rejects(() => stranger.start(), /different log|Rebuild the read model/,
         "a read model from another origin is refused rather than mixed");
 
       // And the twin, whose genesis matches, is caught by the CHAIN as soon as
       // this projection has consumed any decision the twin does not hold.
       const twinProjector = new Projector(r.harness.db, twin, MARKET);
+      r.extraProjectors.push(twinProjector);
       await assert.rejects(() => twinProjector.start(), /different history|ahead of the log/,
         "an identical origin with diverged history is still refused");
     } finally {
@@ -469,6 +482,7 @@ describe("Stage G1: projecting recorded results into PostgreSQL", () => {
       "UPDATE readmodel.projection_cursor SET history_chain = $1 WHERE only_row = TRUE",
       ["b".repeat(64)]);
     const fresh = new Projector(r.harness.db, r.directory, MARKET);
+    r.extraProjectors.push(fresh);
     await assert.rejects(() => fresh.start(), /different history/,
       "a chain that does not match the log is refused");
   });
@@ -489,7 +503,8 @@ describe("Stage G1: projecting recorded results into PostgreSQL", () => {
     // value - which is what makes advancing it O(batch) rather than O(history).
     const read = readDecisions(r.directory, MARKET, {
       fromOffset: first?.walOffset ?? 0, fromDecisionSeq: (first?.decisionSeq ?? 0) + 1,
-      untilOffset: second?.walOffset ?? 0, maxDecisions: 50, maxBytes: 1 << 20,
+      untilOffset: second?.walOffset ?? 0, untilDecisionSeq: second?.decisionSeq ?? 0,
+      maxDecisions: 50, maxBytes: 1 << 20,
       chain: first?.historyChain ?? "",
     });
     assert.equal(read.chain, second?.historyChain, "the stored chain is reproducible from the frames");
@@ -505,6 +520,7 @@ describe("Stage G1: projecting recorded results into PostgreSQL", () => {
     // UPDATED by later ones. The single-batch tests above never reach that
     // path: they fold creation and updates together and emit one INSERT.
     const small = new Projector(r.harness.db, r.directory, MARKET, { maxDecisionsPerBatch: 3 });
+    r.extraProjectors.push(small);
     await small.start();
 
     await x.submitAdmin(credit(1, "USDT", usdt(10_000)));

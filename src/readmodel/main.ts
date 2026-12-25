@@ -10,12 +10,26 @@
  * same ones the Stage B suites use.
  */
 
+import * as fs from "node:fs";
+
 import { createMarket } from "../domain/units.js";
 import { Database } from "../postgres/db.js";
 import { installExactTypeParsers } from "../postgres/numeric.js";
 import { migrateReadModel, setReadModelMarket, readReadModelMarket } from "./migrate.js";
 import { ProjectionWorker, projectionStatus } from "./worker.js";
 import { rebuildReadModel } from "./rebuild.js";
+
+/** This process's own CPU and peak RSS, read from /proc. */
+function ownResources(): { cpuSeconds: number; peakRssMiB: number } {
+  let peakRssMiB = 0;
+  try {
+    const status = fs.readFileSync("/proc/self/status", "utf8");
+    const line = status.split("\n").find((l) => l.startsWith("VmHWM:"));
+    peakRssMiB = Number((line ?? "").replace(/[^0-9]/g, "")) / 1024;
+  } catch { /* not fatal */ }
+  const cpu = process.cpuUsage();
+  return { cpuSeconds: (cpu.user + cpu.system) / 1e6, peakRssMiB };
+}
 
 interface Args {
   readonly wal: string;
@@ -97,9 +111,15 @@ async function main(): Promise<void> {
     process.on("SIGINT", stop);
     process.on("SIGTERM", stop);
 
+    // A readiness line, so a benchmark harness can start its timed window only
+    // once the projector is actually consuming rather than still starting up.
+    process.stdout.write(`${JSON.stringify({ ready: true, pid: process.pid })}\n`);
+
     const stats = await worker.run();
     const status = await projectionStatus(db, args.wal);
-    process.stdout.write(`${JSON.stringify({ stopped: stats, status })}\n`);
+    process.stdout.write(`${JSON.stringify({
+      stopped: stats, status, resources: ownResources(),
+    })}\n`);
   } finally {
     await db.close();
   }

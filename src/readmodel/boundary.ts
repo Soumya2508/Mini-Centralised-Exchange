@@ -44,24 +44,79 @@ export function boundaryPath(directory: string): string {
   return path.join(directory, BOUNDARY_FILENAME);
 }
 
-/** Writes the boundary, coalesced. Owned by the writer process. */
+/**
+ * Writes the boundary, coalesced, with a TRAILING publication.
+ *
+ * Coalescing alone is not enough. The writer announces only after a completed
+ * submission, so a boundary skipped inside the throttle window is never
+ * announced if no further command arrives - and the projector stays
+ * permanently behind. Reproduced: with a 60-second interval, five durable
+ * decisions after the first announcement left the projector unable to advance
+ * at all, because the only announcement named decision 0.
+ *
+ * A throttled or failed publication therefore arms a trailing timer that
+ * publishes the LATEST boundary once trading goes quiet. The timer is unrefed,
+ * so it never holds the process open, and there is exactly one of it - a
+ * pending timer is re-armed rather than queued, so notifications cannot
+ * accumulate.
+ */
 export class BoundaryPublisher {
   readonly #directory: string;
   readonly #genesisDigest: string;
   readonly #intervalMs: number;
+  readonly #read: (() => { decisionSeq: number; walOffset: number }) | null;
   #lastWriteAt = 0;
   #lastSeq = -1;
   #writes = 0;
   #failures = 0;
+  #trailing: NodeJS.Timeout | null = null;
+  #closed = false;
 
-  public constructor(directory: string, genesisDigest: string, intervalMs = 50) {
+  public constructor(
+    directory: string, genesisDigest: string, intervalMs = 50,
+    read?: () => { decisionSeq: number; walOffset: number },
+  ) {
     this.#directory = directory;
     this.#genesisDigest = genesisDigest;
     this.#intervalMs = Math.max(0, intervalMs);
+    this.#read = read ?? null;
   }
 
   public get writes(): number { return this.#writes; }
   public get failures(): number { return this.#failures; }
+  public get trailingPending(): boolean { return this.#trailing !== null; }
+
+  /**
+   * Arm a single trailing publication.
+   *
+   * Re-arming an existing timer rather than adding one keeps this bounded at
+   * one pending notification regardless of how many submissions were
+   * throttled.
+   */
+  #armTrailing(delayMs: number): void {
+    if (this.#closed || this.#read === null) return;
+    if (this.#trailing !== null) return;
+    const timer = setTimeout(() => {
+      this.#trailing = null;
+      if (this.#closed || this.#read === null) return;
+      // Read the CURRENT boundary rather than the one that was throttled:
+      // more decisions may have published since.
+      this.publish(this.#read(), true);
+    }, Math.max(1, delayMs));
+    timer.unref();                 // never keeps the process alive
+    this.#trailing = timer;
+  }
+
+  /** Publish the final boundary and release the timer. */
+  public close(boundary?: { decisionSeq: number; walOffset: number }): void {
+    if (this.#trailing !== null) {
+      clearTimeout(this.#trailing);
+      this.#trailing = null;
+    }
+    const final = boundary ?? (this.#read === null ? null : this.#read());
+    if (final !== null) this.publish(final, true);
+    this.#closed = true;
+  }
 
   /**
    * Publish if the interval has elapsed and the boundary has moved.
@@ -70,10 +125,15 @@ export class BoundaryPublisher {
    * affect trading, which is the whole point of the projector being optional.
    */
   public publish(boundary: { decisionSeq: number; walOffset: number }, force = false): void {
+    if (this.#closed && !force) return;
     const now = Date.now();
     if (!force) {
       if (boundary.decisionSeq === this.#lastSeq) return;
-      if (now - this.#lastWriteAt < this.#intervalMs) return;
+      if (now - this.#lastWriteAt < this.#intervalMs) {
+        // Throttled: make sure it is eventually announced anyway.
+        this.#armTrailing(this.#intervalMs - (now - this.#lastWriteAt));
+        return;
+      }
     }
     const body: PublishedBoundaryFile = {
       decisionSeq: boundary.decisionSeq,
@@ -90,8 +150,12 @@ export class BoundaryPublisher {
       this.#lastSeq = boundary.decisionSeq;
       this.#writes += 1;
     } catch {
+      // A failed notification is retried on the trailing timer, independently
+      // of financial execution: the decision it describes has already
+      // committed and nothing here may change that outcome.
       this.#failures += 1;
       try { fs.unlinkSync(temp); } catch { /* never created */ }
+      this.#armTrailing(this.#intervalMs);
     }
   }
 }

@@ -24,6 +24,7 @@ import { ProjectionWorker } from "./worker.js";
 import { readCursor } from "./cursor.js";
 import { readBoundary } from "./boundary.js";
 import { genesisDigest } from "../wal/scanner.js";
+import { MAINTENANCE_LOCK, acquireRebuildLock } from "./maintenance.js";
 
 export interface RebuildReport {
   readonly decisions: number;
@@ -54,39 +55,42 @@ export async function rebuildReadModel(
     );
   }
 
-  // One advisory lock for the whole rebuild, held on a dedicated connection.
-  const client = await db.pool.connect();
+  // EXCLUSIVE on the same lock every projector holds shared, so a rebuild
+  // cannot start beneath a live projector. It refuses rather than waiting:
+  // the operator should stop the projector, not watch a hung command.
+  const release = await acquireRebuildLock(db);
   try {
-    const got = await client.query("SELECT pg_try_advisory_lock($1) AS locked", [REBUILD_LOCK]);
-    const locked = (got.rows[0] as Record<string, unknown>)["locked"] === true;
-    if (!locked) {
-      throw new Error("another rebuild or projector holds the rebuild lock; refusing to interleave");
-    }
-    try {
-      await rebuildReadModelSchema(db);
-      await setReadModelMarket(db, market);
+    await rebuildReadModelSchema(db);
+    await setReadModelMarket(db, market);
 
-      const worker = new ProjectionWorker(db, directory, market, {
-        pollMs: 1,
-        stopAtDecisionSeq: boundary.decisionSeq,
-        ...(options.maxDecisionsPerBatch === undefined ? {} : { maxDecisionsPerBatch: options.maxDecisionsPerBatch }),
-      });
-      const stats = await worker.run();
-      const cursor = await readCursor(db);
-      return Object.freeze({
-        decisions: stats.decisions,
-        trades: stats.trades,
-        batches: stats.batches,
-        durationMs: Date.now() - started,
-        finalDecisionSeq: cursor?.decisionSeq ?? 0,
-      });
-    } finally {
-      await client.query("SELECT pg_advisory_unlock($1)", [REBUILD_LOCK]);
+    // The internal replay must NOT take a shared lease: this rebuild already
+    // holds the exclusive lock, and a shared acquisition on a second
+    // connection would block on itself.
+    const worker = new ProjectionWorker(db, directory, market, {
+      pollMs: 1,
+      stopAtDecisionSeq: boundary.decisionSeq,
+      skipMaintenanceLease: true,
+      ...(options.maxDecisionsPerBatch === undefined ? {} : { maxDecisionsPerBatch: options.maxDecisionsPerBatch }),
+    });
+    const stats = await worker.run();
+    const cursor = await readCursor(db);
+    if ((cursor?.decisionSeq ?? -1) !== boundary.decisionSeq) {
+      throw new Error(
+        `the rebuild reached decision ${String(cursor?.decisionSeq)} but the authorised boundary is `
+        + `${boundary.decisionSeq}: the read model is incomplete`,
+      );
     }
+    return Object.freeze({
+      decisions: stats.decisions,
+      trades: stats.trades,
+      batches: stats.batches,
+      durationMs: Date.now() - started,
+      finalDecisionSeq: cursor?.decisionSeq ?? 0,
+    });
   } finally {
-    client.release();
+    await release();
   }
 }
 
-/** A fixed advisory-lock key for read-model rebuilds. */
-export const REBUILD_LOCK = 0x6d63_7872;
+/** Retained name for the maintenance lock, which rebuilds take exclusively. */
+export const REBUILD_LOCK = MAINTENANCE_LOCK;

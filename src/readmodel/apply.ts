@@ -156,6 +156,52 @@ function placeholders(rows: number, columns: number): string {
 }
 
 /**
+ * PostgreSQL's wire protocol allows at most 65,535 bind parameters per
+ * statement. A valid large multi-maker sweep exceeds that while staying well
+ * inside the 8 MiB WAL record limit: reproduced with a 6,000-maker sweep,
+ * which is 72,000 parameters for the trades insert and is rejected outright.
+ *
+ * Statements are therefore CHUNKED. The chunks run inside the same
+ * transaction as the cursor advancement, so a financial transaction is never
+ * split across independently committed cursors - only across statements.
+ */
+const MAX_BIND_PARAMETERS = 65_535;
+/** Leave headroom so a caller's own parameters cannot push a chunk over. */
+const PARAMETER_BUDGET = 60_000;
+
+function chunkSize(columns: number): number {
+  return Math.max(1, Math.floor(PARAMETER_BUDGET / Math.max(1, columns)));
+}
+
+/**
+ * Run one multi-row statement in parameter-bounded chunks.
+ *
+ * `build` receives the placeholder list for its chunk and returns the SQL;
+ * `flatten` turns a chunk of rows into its parameters.
+ */
+async function chunked<T>(
+  client: pg.PoolClient, rows: readonly T[], columns: number,
+  build: (placeholderList: string) => string,
+  flatten: (chunk: readonly T[]) => unknown[],
+): Promise<number> {
+  const size = chunkSize(columns);
+  let affected = 0;
+  for (let i = 0; i < rows.length; i += size) {
+    const chunk = rows.slice(i, i + size);
+    const parameters = flatten(chunk);
+    if (parameters.length > MAX_BIND_PARAMETERS) {
+      throw new Error(
+        `a projection statement would bind ${parameters.length} parameters, above PostgreSQL's `
+        + `${MAX_BIND_PARAMETERS} limit; chunking is misconfigured`,
+      );
+    }
+    const result = await client.query(build(placeholders(chunk.length, columns)), parameters);
+    affected += result.rowCount ?? 0;
+  }
+  return affected;
+}
+
+/**
  * Apply a contiguous batch inside an open transaction.
  *
  * The caller owns the transaction and the cursor; this writes only projection
@@ -179,35 +225,31 @@ export async function applyBatch(
   }
 
   if (fold.accounts.size > 0) {
-    const ids = [...fold.accounts];
-    await client.query(
-      `INSERT INTO readmodel.accounts (user_id) VALUES ${placeholders(ids.length, 1)}
-       ON CONFLICT (user_id) DO NOTHING`,
-      ids.map((id) => fromIdentifier(id, "user_id")),
-    );
+    await chunked(client, [...fold.accounts], 1,
+      (ph) => `INSERT INTO readmodel.accounts (user_id) VALUES ${ph}
+               ON CONFLICT (user_id) DO NOTHING`,
+      (chunk) => chunk.map((id) => fromIdentifier(id, "user_id")));
   }
 
   // Orders before trades and balances: the trade rows reference them.
   if (fold.orders.size > 0) {
-    const rows = [...fold.orders.values()];
-    await client.query(
-      `INSERT INTO readmodel.orders
+    await chunked(client, [...fold.orders.values()], 10,
+      (ph) => `INSERT INTO readmodel.orders
          (order_id, user_id, side, price, original_qty, executed_qty, open_qty, cancelled_qty, status, decision_seq)
-       VALUES ${placeholders(rows.length, 10)}
+       VALUES ${ph}
        ON CONFLICT (order_id) DO UPDATE SET
          executed_qty = EXCLUDED.executed_qty,
          open_qty = EXCLUDED.open_qty,
          cancelled_qty = EXCLUDED.cancelled_qty,
          status = EXCLUDED.status,
          decision_seq = EXCLUDED.decision_seq`,
-      rows.flatMap((o) => [
+      (chunk) => chunk.flatMap((o) => [
         fromIdentifier(o.orderId, "order_id"), fromIdentifier(o.userId, "user_id"), o.side,
         fromBigInt(o.price, "price"), fromBigInt(o.originalQty, "original_qty"),
         fromBigInt(o.executedQty, "executed_qty"), fromBigInt(o.openQty, "open_qty"),
         fromBigInt(o.cancelledQty, "cancelled_qty"), o.status,
         fromIdentifier(o.decisionSeq, "decision_seq"),
-      ]),
-    );
+      ]));
   }
 
   if (fold.updates.size > 0) {
@@ -219,64 +261,58 @@ export async function applyBatch(
     // Every column is cast explicitly. Parameters inside a VALUES list carry
     // no type, so PostgreSQL infers text and then refuses to assign text to a
     // numeric column - which failed the whole transaction deterministically.
-    const result = await client.query(
-      `UPDATE readmodel.orders AS o SET
+    const affected = await chunked(client, rows, 6,
+      (ph) => `UPDATE readmodel.orders AS o SET
          executed_qty  = v.executed_qty::numeric(38,0),
          open_qty      = v.open_qty::numeric(38,0),
          cancelled_qty = v.cancelled_qty::numeric(38,0),
          status        = v.status::text,
          decision_seq  = v.decision_seq::bigint
-       FROM (VALUES ${placeholders(rows.length, 6)}) AS
+       FROM (VALUES ${ph}) AS
          v(order_id, executed_qty, open_qty, cancelled_qty, status, decision_seq)
        WHERE o.order_id = v.order_id::bigint`,
-      rows.flatMap((o) => [
+      (chunk) => chunk.flatMap((o) => [
         fromIdentifier(o.orderId, "order_id"), fromBigInt(o.executedQty, "executed_qty"),
         fromBigInt(o.openQty, "open_qty"), fromBigInt(o.cancelledQty, "cancelled_qty"),
         o.status, fromIdentifier(o.decisionSeq, "decision_seq"),
-      ]),
-    );
-    if (result.rowCount !== rows.length) {
+      ]));
+    if (affected !== rows.length) {
       throw new Error(
-        `a batch updated ${String(result.rowCount)} of ${rows.length} pre-existing orders: `
+        `a batch updated ${affected} of ${rows.length} pre-existing orders: `
         + "the projection is missing orders the recorded results refer to",
       );
     }
   }
 
   if (fold.balances.size > 0) {
-    const rows = [...fold.balances.values()];
-    await client.query(
-      `INSERT INTO readmodel.balances (user_id, asset, available, locked)
-       VALUES ${placeholders(rows.length, 4)}
+    await chunked(client, [...fold.balances.values()], 4,
+      (ph) => `INSERT INTO readmodel.balances (user_id, asset, available, locked)
+       VALUES ${ph}
        ON CONFLICT (user_id, asset) DO UPDATE SET
          available = EXCLUDED.available, locked = EXCLUDED.locked`,
-      rows.flatMap((b) => [
+      (chunk) => chunk.flatMap((b) => [
         fromIdentifier(b.userId, "user_id"), b.asset,
         fromBigInt(b.available, "available"), fromBigInt(b.locked, "locked"),
-      ]),
-    );
+      ]));
   }
 
   if (fold.supply.size > 0) {
-    const rows = [...fold.supply];
-    await client.query(
-      `INSERT INTO readmodel.supply (asset, supply) VALUES ${placeholders(rows.length, 2)}
+    await chunked(client, [...fold.supply], 2,
+      (ph) => `INSERT INTO readmodel.supply (asset, supply) VALUES ${ph}
        ON CONFLICT (asset) DO UPDATE SET supply = EXCLUDED.supply`,
-      rows.flatMap(([asset, supply]) => [asset, fromBigInt(supply, "supply")]),
-    );
+      (chunk) => chunk.flatMap(([asset, supply]) => [asset, fromBigInt(supply, "supply")]));
   }
 
   if (fold.trades.length > 0) {
     // Trades are append-only and identifiers are unique, so a conflict means
     // the same decision is being applied twice - which the cursor check is
     // supposed to prevent. Surfacing it is better than absorbing it.
-    const rows = fold.trades;
-    await client.query(
-      `INSERT INTO readmodel.trades
+    await chunked(client, fold.trades, 12,
+      (ph) => `INSERT INTO readmodel.trades
          (trade_id, decision_seq, transaction_seq, maker_order_id, taker_order_id,
           buy_order_id, sell_order_id, buyer_user_id, seller_user_id, price, quantity, quote_amount)
-       VALUES ${placeholders(rows.length, 12)}`,
-      rows.flatMap((t) => [
+       VALUES ${ph}`,
+      (chunk) => chunk.flatMap((t) => [
         fromIdentifier(t.tradeId, "trade_id"), fromIdentifier(t.decisionSeq, "decision_seq"),
         fromIdentifier(t.transactionSeq, "transaction_seq"),
         fromIdentifier(t.makerOrderId, "maker_order_id"), fromIdentifier(t.takerOrderId, "taker_order_id"),
@@ -284,8 +320,7 @@ export async function applyBatch(
         fromIdentifier(t.buyerUserId, "buyer_user_id"), fromIdentifier(t.sellerUserId, "seller_user_id"),
         fromBigInt(t.price, "price"), fromBigInt(t.quantity, "quantity"),
         fromBigInt(t.quoteAmount, "quote_amount"),
-      ]),
-    );
+      ]));
   }
 
   return Object.freeze({

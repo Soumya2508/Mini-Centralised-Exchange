@@ -23,7 +23,8 @@
 import type { Market } from "../domain/units.js";
 import type { Database } from "../postgres/db.js";
 import { ConfirmedRollback, DatabaseFault, UnknownCommitOutcome } from "../postgres/db.js";
-import { readBoundary, BoundaryError } from "./boundary.js";
+import { MaintenanceLockError } from "./maintenance.js";
+import { readBoundary } from "./boundary.js";
 import { Projector, type BatchReport } from "./Projector.js";
 import { ProjectionError } from "./cursor.js";
 import { genesisDigest } from "../wal/scanner.js";
@@ -40,6 +41,8 @@ export interface WorkerOptions {
    * this many attempts.
    */
   readonly maxConsecutiveErrors?: number;
+  /** Only a rebuild's internal replay sets this; see ProjectorOptions. */
+  readonly skipMaintenanceLease?: boolean;
   readonly maxDecisionsPerBatch?: number;
   readonly maxBytesPerBatch?: number;
   /** Stop once the projection reaches this decision. For tests and rebuilds. */
@@ -90,6 +93,7 @@ export class ProjectionWorker {
     this.#projector = new Projector(db, directory, market, {
       ...(options.maxDecisionsPerBatch === undefined ? {} : { maxDecisionsPerBatch: options.maxDecisionsPerBatch }),
       ...(options.maxBytesPerBatch === undefined ? {} : { maxBytesPerBatch: options.maxBytesPerBatch }),
+      ...(options.skipMaintenanceLease === undefined ? {} : { skipMaintenanceLease: options.skipMaintenanceLease }),
     });
   }
 
@@ -110,7 +114,45 @@ export class ProjectionWorker {
     if (this.#running) throw new Error("this worker is already running");
     this.#running = true;
     this.#stopping = false;
+    try {
+      return await this.#loop();
+    } finally {
+      // The maintenance lease is released on EVERY exit path, including the
+      // fatal ones. Process death would release it too, but only after the
+      // connection times out, which would block a rebuild meanwhile.
+      this.#running = false;
+      await this.#projector.close();
+    }
+  }
 
+  /**
+   * Classify a failure rather than retrying everything alike.
+   *
+   *   - transient   a connection or pool problem; back off and retry.
+   *   - uncertain   COMMIT outcome unknown; the in-memory cursor is void and
+   *                 the persistent one decides what happens next.
+   *   - contention  another projector moved the cursor; retry immediately.
+   *   - fatal       a deterministic SQL failure, or a history or consistency
+   *                 failure. Retrying cannot fix it, so it is reported.
+   *
+   * A history-verification failure is never classified as transient: treating
+   * "this read model belongs to a different log" as an outage would retry
+   * forever against a projection that must not continue at all.
+   */
+  #classify(error: unknown): "transient" | "uncertain" | "contention" | "fatal" {
+    if (error instanceof UnknownCommitOutcome) return "uncertain";
+    if (error instanceof ProjectionError) {
+      return /moved the cursor|cursor moved/.test(error.message) ? "contention" : "fatal";
+    }
+    if (error instanceof MaintenanceLockError) return "transient";
+    // A confirmed rollback means a statement failed deterministically: the
+    // same batch will fail the same way.
+    if (error instanceof ConfirmedRollback) return "fatal";
+    if (error instanceof DatabaseFault) return "transient";
+    return "fatal";
+  }
+
+  async #loop(): Promise<WorkerStats> {
     const pollMs = Math.max(1, this.#options.pollMs ?? DEFAULT_POLL_MS);
     const maxBackoff = Math.max(pollMs, this.#options.maxBackoffMs ?? DEFAULT_MAX_BACKOFF_MS);
     const maxErrors = Math.max(1, this.#options.maxConsecutiveErrors ?? DEFAULT_MAX_ERRORS);
@@ -119,23 +161,43 @@ export class ProjectionWorker {
 
     let backoff = pollMs;
     let consecutiveErrors = 0;
+    // While set, the loop may do nothing but re-verify: an uncertain COMMIT
+    // leaves this process's idea of the cursor worthless, and projecting from
+    // it could duplicate or skip effects.
+    let needsResync = false;
 
     while (!this.#stopping) {
       const target = this.#options.stopAtDecisionSeq;
       const cursor = this.#projector.cursor;
-      if (target !== undefined && cursor !== null && cursor.decisionSeq >= target) break;
+      if (!needsResync && target !== undefined && cursor !== null && cursor.decisionSeq >= target) break;
+
+      if (needsResync) {
+        try {
+          await this.#projector.resynchronise();
+          needsResync = false;
+          consecutiveErrors = 0;
+          backoff = pollMs;
+          continue;
+        } catch (error) {
+          consecutiveErrors += 1;
+          this.#options.onError?.(error, consecutiveErrors);
+          // A history or consistency failure during resync is FATAL. Only a
+          // transient fault is worth waiting out.
+          if (this.#classify(error) !== "transient" || consecutiveErrors > maxErrors) throw error;
+          await this.#sleep(backoff);
+          backoff = Math.min(maxBackoff, backoff * 2);
+          continue;
+        }
+      }
 
       this.#stats.polls += 1;
       let boundary;
       try {
         boundary = readBoundary(this.#directory, digest);
       } catch (error) {
-        if (error instanceof BoundaryError) {
-          // A boundary belonging to another log, or malformed. Retrying will
-          // not change it and acting on it would be worse.
-          this.#options.onError?.(error, ++consecutiveErrors);
-          throw error;
-        }
+        // A boundary belonging to another log, or malformed. Retrying will
+        // not change it and acting on it would be worse.
+        this.#options.onError?.(error, ++consecutiveErrors);
         throw error;
       }
 
@@ -171,64 +233,39 @@ export class ProjectionWorker {
         // No sleep: there may be more authorised work waiting.
       } catch (error) {
         consecutiveErrors += 1;
+        const kind = this.#classify(error);
+        this.#options.onError?.(error, consecutiveErrors);
+
         if (consecutiveErrors > maxErrors) {
           // Whatever this is, retrying is not fixing it.
-          this.#options.onError?.(error, consecutiveErrors);
-          this.#running = false;
           throw error;
         }
-        if (error instanceof ConfirmedRollback) {
-          // The server told us it rolled back because a statement failed. That
-          // is deterministic: the same batch will fail the same way. Retrying
-          // would spin forever, so it is reported rather than absorbed.
+        if (kind === "fatal") {
+          // Reported with its own diagnostic rather than absorbed. Restart
+          // procedure: fix the cause, then start a new worker - the
+          // persistent cursor makes that safe.
           this.#stats.databaseErrors += 1;
-          this.#options.onError?.(error, consecutiveErrors);
-          this.#running = false;
           throw error;
         }
-        if (error instanceof UnknownCommitOutcome) {
-          // The batch may or may not have landed. Replaying it blindly could
-          // duplicate trades, so the PERSISTENT cursor decides what happens
-          // next - not this process's belief about what it did.
+        if (kind === "uncertain") {
           this.#stats.uncertainCommits += 1;
-          this.#options.onError?.(error, consecutiveErrors);
+          needsResync = true;
           await this.#sleep(backoff);
           backoff = Math.min(maxBackoff, backoff * 2);
-          try {
-            await this.#projector.resynchronise();
-          } catch (resyncError) {
-            // Still unreachable, or the history no longer verifies. The former
-            // is retried; the latter is fatal and must not be papered over.
-            if (resyncError instanceof ProjectionError) throw resyncError;
-            this.#options.onError?.(resyncError, consecutiveErrors);
-          }
           continue;
         }
-        if (error instanceof ProjectionError) {
-          // A cursor conflict is routine contention and is retried; anything
-          // else about history or consistency is not retry-able.
-          if (/moved the cursor|cursor moved/.test(error.message)) {
-            this.#options.onError?.(error, consecutiveErrors);
-            await this.#sleep(pollMs);
-            continue;
-          }
-          throw error;
-        }
-        if (error instanceof DatabaseFault) {
-          // Transient by assumption: the WAL keeps accumulating, lag grows,
-          // and nothing is buffered in memory while this waits.
-          this.#stats.databaseErrors += 1;
-          this.#options.onError?.(error, consecutiveErrors);
-          await this.#sleep(backoff);
-          backoff = Math.min(maxBackoff, backoff * 2);
-          try { await this.#projector.resynchronise(); } catch { /* still down */ }
+        if (kind === "contention") {
+          await this.#sleep(pollMs);
           continue;
         }
-        throw error;
+        // transient
+        this.#stats.databaseErrors += 1;
+        needsResync = true;
+        await this.#sleep(backoff);
+        backoff = Math.min(maxBackoff, backoff * 2);
       }
     }
 
-    this.#running = false;
     return this.stats;
   }
 

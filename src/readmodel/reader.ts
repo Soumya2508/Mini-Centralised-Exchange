@@ -22,6 +22,13 @@ export interface ReadRange {
   readonly fromDecisionSeq: number;
   /** The authorised durable boundary; nothing past it may be consumed. */
   readonly untilOffset: number;
+  /**
+   * The authorised decision SEQUENCE. Bounding by offset alone is not enough:
+   * an announced sequence that understates its offset would authorise records
+   * the sequence does not name, and consumption followed the offset without
+   * complaint.
+   */
+  readonly untilDecisionSeq: number;
   /** Stop once this many decisions, or this many bytes, have been gathered. */
   readonly maxDecisions: number;
   readonly maxBytes: number;
@@ -75,6 +82,13 @@ export function readDecisions(directory: string, market: Market, range: ReadRang
         + "the projection cursor does not describe this history",
       );
     }
+    if (decoded.decisionSeq > range.untilDecisionSeq) {
+      throw new ProjectionError(
+        `the authorised boundary names decision ${range.untilDecisionSeq} but its offset `
+        + `${range.untilOffset} covers decision ${decoded.decisionSeq}: the sequence and the offset `
+        + "describe different points in the log",
+      );
+    }
     chain = advanceChain(chain, record.payload);
     endDecisionSeq = decoded.decisionSeq;
     endOffset = record.endOffset;
@@ -90,12 +104,49 @@ export function readDecisions(directory: string, market: Market, range: ReadRang
   }, { fromOffset: range.fromOffset, untilOffset: range.untilOffset });
 
   if (outcome.kind === "corrupt") {
+    // Corruption or truncation inside an AUTHORISED range is never an
+    // ordinary repairable tail: the writer published these bytes.
     throw new ProjectionError(
       `the authorised WAL prefix is unusable at offset ${outcome.offset}: ${outcome.reason}. `
       + "The projector never repairs the log; this requires the writer's attention.",
     );
   }
+  // Having consumed the whole authorised range, the sequence reached must be
+  // exactly the one announced. Anything else means the pair was inconsistent.
+  if (endOffset === range.untilOffset && endDecisionSeq !== range.untilDecisionSeq) {
+    throw new ProjectionError(
+      `the authorised range ends at offset ${range.untilOffset} after decision ${endDecisionSeq}, `
+      + `but the boundary names decision ${range.untilDecisionSeq}: inconsistent sequence/offset pair`,
+    );
+  }
   return Object.freeze({ decisions, endOffset, endDecisionSeq, chain, bytes });
+}
+
+/**
+ * Confirm an announced boundary is consistent with the log on disk.
+ *
+ * A stale boundary file left behind by a REPLACED history is the case this
+ * catches. Recreating a log in the same directory with the same market and
+ * counters produces an identical genesis digest, so the digest alone cannot
+ * tell the difference - and a stale file claiming decision 6 at offset 5,293
+ * was accepted against a 928-byte log.
+ */
+export function assertBoundaryFitsLog(
+  directory: string, boundary: { decisionSeq: number; walOffset: number },
+): void {
+  if (!Number.isSafeInteger(boundary.decisionSeq) || boundary.decisionSeq < 0) {
+    throw new ProjectionError(`the announced decision sequence ${boundary.decisionSeq} is not valid`);
+  }
+  if (!Number.isSafeInteger(boundary.walOffset) || boundary.walOffset < 0) {
+    throw new ProjectionError(`the announced WAL offset ${boundary.walOffset} is not valid`);
+  }
+  const size = fs.statSync(logPath(directory)).size;
+  if (boundary.walOffset > size) {
+    throw new ProjectionError(
+      `the announced boundary covers ${boundary.walOffset} bytes but the log holds ${size}: `
+      + "it was left behind by a replaced or truncated history",
+    );
+  }
 }
 
 /**
@@ -128,6 +179,26 @@ export function verifyChain(directory: string, offset: number, expected: string)
       + `bytes chain to ${chain.slice(0, 16)}...; the read model belongs to a different history`,
     );
   }
+}
+
+/**
+ * The market the log's genesis record declares.
+ *
+ * The WAL is authoritative for what market a history belongs to. A projection
+ * must agree with it rather than with whatever a caller happens to pass, or
+ * recorded values get reinterpreted under the wrong decimal scale.
+ */
+export function genesisMarket(directory: string): Market {
+  let found: Market | null = null;
+  scanIncrementally(logPath(directory), (record) => {
+    // null: the market is what we are trying to LEARN, not something to
+    // check the record against.
+    const decoded = decodeRecord(null, record.payload, createMarket);
+    if (decoded.type === "genesis") found = decoded.market;
+    return false;
+  });
+  if (found === null) throw new ProjectionError(`the log at ${directory} has no genesis record`);
+  return found;
 }
 
 export { genesisDigest };

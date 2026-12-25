@@ -410,6 +410,12 @@ export class DurableExchange {
   public announceBoundaryTo(intervalMs = 50): void {
     this.#boundaryPublisher = new BoundaryPublisher(
       this.#journal.directory, genesisDigest(this.#journal.directory), intervalMs,
+      // The publisher reads the CURRENT boundary when its trailing timer
+      // fires, rather than republishing a boundary that was throttled earlier.
+      () => {
+        const marks = this.#bus.watermarks();
+        return { decisionSeq: marks.publishedSeq, walOffset: marks.publishedOffset };
+      },
     );
     this.#boundaryPublisher.publish(this.publishedBoundary(), true);
   }
@@ -421,7 +427,31 @@ export class DurableExchange {
    * notification, decides where it resumes. It simply stops learning that
    * there is new work and idles until announcements return.
    */
-  public stopAnnouncing(): void { this.#boundaryPublisher = null; }
+  public stopAnnouncing(): void {
+    this.#boundaryPublisher?.close();
+    this.#boundaryPublisher = null;
+  }
+
+  /** Announce the final boundary after a clean drain. Never throws. */
+  #publishFinalBoundary(): void {
+    if (this.#boundaryPublisher === null) return;
+    try {
+      this.#boundaryPublisher.publish(this.publishedBoundary(), true);
+    } catch { /* a notification failure never changes a committed outcome */ }
+  }
+
+  /** Clear the publisher's timer. Safe to call twice. */
+  #closeBoundaryPublisher(): void {
+    if (this.#boundaryPublisher === null) return;
+    try {
+      this.#boundaryPublisher.close();
+    } catch { /* as above */ }
+    this.#boundaryPublisher = null;
+  }
+
+  public get boundaryTrailingPending(): boolean {
+    return this.#boundaryPublisher?.trailingPending ?? false;
+  }
 
   public get boundaryWrites(): number { return this.#boundaryPublisher?.writes ?? 0; }
 
@@ -612,9 +642,15 @@ export class DurableExchange {
     this.#shutdown = (async () => {
       try {
         await this.#bus.shutdown();
+        // The writer has drained, so this is the FINAL boundary. Announcing
+        // it here is what lets a projector reach the writer's exact last
+        // decision after a clean stop, rather than stalling one batch short.
+        this.#publishFinalBoundary();
       } finally {
         // The journal and its lock are released even if draining threw;
         // leaving the directory owned would block every later startup.
+        // Timers are cleared here too, on the failure path as well.
+        this.#closeBoundaryPublisher();
         this.#journal.close();
         this.#closed = true;
       }
