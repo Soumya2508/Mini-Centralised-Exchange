@@ -216,10 +216,16 @@ export async function applyBatch(
     // not create and the database does not hold means the projection is
     // missing history, which is an inconsistency rather than something to
     // insert a partial row for.
+    // Every column is cast explicitly. Parameters inside a VALUES list carry
+    // no type, so PostgreSQL infers text and then refuses to assign text to a
+    // numeric column - which failed the whole transaction deterministically.
     const result = await client.query(
       `UPDATE readmodel.orders AS o SET
-         executed_qty = v.executed_qty, open_qty = v.open_qty,
-         cancelled_qty = v.cancelled_qty, status = v.status, decision_seq = v.decision_seq
+         executed_qty  = v.executed_qty::numeric(38,0),
+         open_qty      = v.open_qty::numeric(38,0),
+         cancelled_qty = v.cancelled_qty::numeric(38,0),
+         status        = v.status::text,
+         decision_seq  = v.decision_seq::bigint
        FROM (VALUES ${placeholders(rows.length, 6)}) AS
          v(order_id, executed_qty, open_qty, cancelled_qty, status, decision_seq)
        WHERE o.order_id = v.order_id::bigint`,

@@ -1,0 +1,255 @@
+/**
+ * The projection worker loop.
+ *
+ * Runs in its own process. It holds no ExchangeEngine, takes no ownership
+ * lock, and the writer never waits on it: if this process is killed, trading
+ * continues and projection lag grows until it comes back.
+ *
+ * ── Why the cursor, not the notification, drives resumption ──────
+ *
+ * The boundary file is a hint. A missed, stale or deleted notification costs
+ * the projector time, never work: on every iteration it asks the database
+ * where it got to and reads forward from there. Nothing is remembered only in
+ * this process that would be lost with it.
+ *
+ * ── Bounded memory ──────────────────────────────────────────────
+ *
+ * Decoded records exist only for the batch being applied, and batches are
+ * bounded by both record count and byte size. A PostgreSQL outage therefore
+ * does not accumulate a decoded backlog: the projector stops reading, and the
+ * unread remainder stays on disk in the WAL, which is where it already was.
+ */
+
+import type { Market } from "../domain/units.js";
+import type { Database } from "../postgres/db.js";
+import { ConfirmedRollback, DatabaseFault, UnknownCommitOutcome } from "../postgres/db.js";
+import { readBoundary, BoundaryError } from "./boundary.js";
+import { Projector, type BatchReport } from "./Projector.js";
+import { ProjectionError } from "./cursor.js";
+import { genesisDigest } from "../wal/scanner.js";
+
+export interface WorkerOptions {
+  readonly pollMs?: number;
+  readonly maxBackoffMs?: number;
+  /**
+   * Give up after this many consecutive failures.
+   *
+   * Without a bound a DETERMINISTIC failure - a malformed statement, a
+   * constraint the data will always violate - is retried forever, and the
+   * worker hangs instead of reporting. A transient outage recovers long before
+   * this many attempts.
+   */
+  readonly maxConsecutiveErrors?: number;
+  readonly maxDecisionsPerBatch?: number;
+  readonly maxBytesPerBatch?: number;
+  /** Stop once the projection reaches this decision. For tests and rebuilds. */
+  readonly stopAtDecisionSeq?: number;
+  /**
+   * Stop as soon as there is nothing authorised left to consume.
+   *
+   * For a catch-up run. Note what it does NOT mean: not "the projection is
+   * complete", only "it has consumed everything the writer had published when
+   * it last looked". The writer may publish more a moment later.
+   */
+  readonly stopWhenIdle?: boolean;
+  readonly onBatch?: (report: BatchReport) => void;
+  readonly onIdle?: () => void;
+  readonly onError?: (error: unknown, consecutive: number) => void;
+}
+
+export interface WorkerStats {
+  readonly batches: number;
+  readonly decisions: number;
+  readonly trades: number;
+  readonly polls: number;
+  readonly idleWaits: number;
+  readonly databaseErrors: number;
+  readonly uncertainCommits: number;
+  readonly lastDecisionSeq: number;
+  readonly lagDecisions: number;
+}
+
+const DEFAULT_POLL_MS = 25;
+const DEFAULT_MAX_BACKOFF_MS = 2_000;
+const DEFAULT_MAX_ERRORS = 20;
+
+export class ProjectionWorker {
+  readonly #directory: string;
+  readonly #options: WorkerOptions;
+  readonly #projector: Projector;
+  #running = false;
+  #stopping = false;
+  #stats = {
+    batches: 0, decisions: 0, trades: 0, polls: 0, idleWaits: 0,
+    databaseErrors: 0, uncertainCommits: 0, lastDecisionSeq: 0, lagDecisions: 0,
+  };
+
+  public constructor(db: Database, directory: string, market: Market, options: WorkerOptions = {}) {
+    this.#directory = directory;
+    this.#options = options;
+    this.#projector = new Projector(db, directory, market, {
+      ...(options.maxDecisionsPerBatch === undefined ? {} : { maxDecisionsPerBatch: options.maxDecisionsPerBatch }),
+      ...(options.maxBytesPerBatch === undefined ? {} : { maxBytesPerBatch: options.maxBytesPerBatch }),
+    });
+  }
+
+  public get stats(): WorkerStats { return Object.freeze({ ...this.#stats }); }
+  public get projector(): Projector { return this.#projector; }
+
+  public stop(): void { this.#stopping = true; }
+
+  /**
+   * Consume until stopped, or until `stopAtDecisionSeq` is reached.
+   *
+   * Errors are classified rather than uniformly retried. A database outage is
+   * transient and backs off; an uncertain COMMIT demands re-reading the
+   * persistent cursor before anything else; a history or consistency failure
+   * is not something retrying can fix and stops the worker.
+   */
+  public async run(): Promise<WorkerStats> {
+    if (this.#running) throw new Error("this worker is already running");
+    this.#running = true;
+    this.#stopping = false;
+
+    const pollMs = Math.max(1, this.#options.pollMs ?? DEFAULT_POLL_MS);
+    const maxBackoff = Math.max(pollMs, this.#options.maxBackoffMs ?? DEFAULT_MAX_BACKOFF_MS);
+    const maxErrors = Math.max(1, this.#options.maxConsecutiveErrors ?? DEFAULT_MAX_ERRORS);
+    const digest = genesisDigest(this.#directory);
+    await this.#projector.start();
+
+    let backoff = pollMs;
+    let consecutiveErrors = 0;
+
+    while (!this.#stopping) {
+      const target = this.#options.stopAtDecisionSeq;
+      const cursor = this.#projector.cursor;
+      if (target !== undefined && cursor !== null && cursor.decisionSeq >= target) break;
+
+      this.#stats.polls += 1;
+      let boundary;
+      try {
+        boundary = readBoundary(this.#directory, digest);
+      } catch (error) {
+        if (error instanceof BoundaryError) {
+          // A boundary belonging to another log, or malformed. Retrying will
+          // not change it and acting on it would be worse.
+          this.#options.onError?.(error, ++consecutiveErrors);
+          throw error;
+        }
+        throw error;
+      }
+
+      if (boundary === null) {
+        // The writer has published nothing. There is nothing AUTHORISED to
+        // read - and the log's own length is not a substitute, because a
+        // present frame is not a durable one.
+        this.#stats.idleWaits += 1;
+        this.#options.onIdle?.();
+        if (this.#options.stopWhenIdle === true) break;
+        await this.#sleep(pollMs);
+        continue;
+      }
+
+      this.#stats.lagDecisions = Math.max(0, boundary.decisionSeq - (cursor?.decisionSeq ?? 0));
+
+      try {
+        const report = await this.#projector.projectOnce(boundary);
+        consecutiveErrors = 0;
+        backoff = pollMs;
+        if (report === null) {
+          this.#stats.idleWaits += 1;
+          this.#options.onIdle?.();
+          if (this.#options.stopWhenIdle === true) break;
+          await this.#sleep(pollMs);
+          continue;
+        }
+        this.#stats.batches += 1;
+        this.#stats.decisions += report.decisions;
+        this.#stats.trades += report.trades;
+        this.#stats.lastDecisionSeq = report.toDecisionSeq;
+        this.#options.onBatch?.(report);
+        // No sleep: there may be more authorised work waiting.
+      } catch (error) {
+        consecutiveErrors += 1;
+        if (consecutiveErrors > maxErrors) {
+          // Whatever this is, retrying is not fixing it.
+          this.#options.onError?.(error, consecutiveErrors);
+          this.#running = false;
+          throw error;
+        }
+        if (error instanceof ConfirmedRollback) {
+          // The server told us it rolled back because a statement failed. That
+          // is deterministic: the same batch will fail the same way. Retrying
+          // would spin forever, so it is reported rather than absorbed.
+          this.#stats.databaseErrors += 1;
+          this.#options.onError?.(error, consecutiveErrors);
+          this.#running = false;
+          throw error;
+        }
+        if (error instanceof UnknownCommitOutcome) {
+          // The batch may or may not have landed. Replaying it blindly could
+          // duplicate trades, so the PERSISTENT cursor decides what happens
+          // next - not this process's belief about what it did.
+          this.#stats.uncertainCommits += 1;
+          this.#options.onError?.(error, consecutiveErrors);
+          await this.#sleep(backoff);
+          backoff = Math.min(maxBackoff, backoff * 2);
+          try {
+            await this.#projector.resynchronise();
+          } catch (resyncError) {
+            // Still unreachable, or the history no longer verifies. The former
+            // is retried; the latter is fatal and must not be papered over.
+            if (resyncError instanceof ProjectionError) throw resyncError;
+            this.#options.onError?.(resyncError, consecutiveErrors);
+          }
+          continue;
+        }
+        if (error instanceof ProjectionError) {
+          // A cursor conflict is routine contention and is retried; anything
+          // else about history or consistency is not retry-able.
+          if (/moved the cursor|cursor moved/.test(error.message)) {
+            this.#options.onError?.(error, consecutiveErrors);
+            await this.#sleep(pollMs);
+            continue;
+          }
+          throw error;
+        }
+        if (error instanceof DatabaseFault) {
+          // Transient by assumption: the WAL keeps accumulating, lag grows,
+          // and nothing is buffered in memory while this waits.
+          this.#stats.databaseErrors += 1;
+          this.#options.onError?.(error, consecutiveErrors);
+          await this.#sleep(backoff);
+          backoff = Math.min(maxBackoff, backoff * 2);
+          try { await this.#projector.resynchronise(); } catch { /* still down */ }
+          continue;
+        }
+        throw error;
+      }
+    }
+
+    this.#running = false;
+    return this.stats;
+  }
+
+  async #sleep(ms: number): Promise<void> {
+    await new Promise<void>((resolve) => { setTimeout(resolve, ms); });
+  }
+}
+
+/** Where the projection stands, for status queries and tests. */
+export async function projectionStatus(db: Database, directory: string): Promise<{
+  cursorDecisionSeq: number; cursorWalOffset: number;
+  boundaryDecisionSeq: number | null; lagDecisions: number | null;
+}> {
+  const { readCursor } = await import("./cursor.js");
+  const cursor = await readCursor(db);
+  let boundary = null;
+  try { boundary = readBoundary(directory, genesisDigest(directory)); } catch { boundary = null; }
+  return {
+    cursorDecisionSeq: cursor?.decisionSeq ?? 0,
+    cursorWalOffset: cursor?.walOffset ?? 0,
+    boundaryDecisionSeq: boundary?.decisionSeq ?? null,
+    lagDecisions: boundary === null ? null : Math.max(0, boundary.decisionSeq - (cursor?.decisionSeq ?? 0)),
+  };
+}

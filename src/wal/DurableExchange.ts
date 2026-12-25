@@ -19,11 +19,12 @@ import {
   type SubmissionOutcome, type SubmitRequest, type Watermarks,
 } from "../queue/CommandBus.js";
 import { scopeKey } from "../queue/identity.js";
+import { BoundaryPublisher } from "../readmodel/boundary.js";
 import type { BalanceView, UserId } from "../state/Accounts.js";
 import type { OrderRecord } from "../state/OrderStore.js";
 
 import { Journal, WalRecoveryError } from "./journal.js";
-import { logExists } from "./scanner.js";
+import { genesisDigest, logExists } from "./scanner.js";
 import { reachCrash } from "./crashpoints.js";
 import { checkRecordSemantics, checkRejectionSemantics } from "./semantics.js";
 import {
@@ -132,6 +133,7 @@ export class DurableExchange {
   #lastSnapshotSeq = 0;
   readonly #snapshotFailures: string[] = [];
   #snapshotInterval = 0;
+  #boundaryPublisher: BoundaryPublisher | null = null;
   #keepSnapshots = 2;
   #shutdown: Promise<void> | null = null;
 
@@ -376,8 +378,52 @@ export class DurableExchange {
   }
 
   // ── Submission ──
-  public submit(request: SubmitRequest): Promise<SubmissionOutcome> { return this.#bus.submit(request); }
-  public submitAdmin(request: SubmitRequest): Promise<SubmissionOutcome> { return this.#bus.submitAdmin(request); }
+  public async submit(request: SubmitRequest): Promise<SubmissionOutcome> {
+    const outcome = await this.#bus.submit(request);
+    this.#announceBoundary();
+    return outcome;
+  }
+
+  public async submitAdmin(request: SubmitRequest): Promise<SubmissionOutcome> {
+    const outcome = await this.#bus.submitAdmin(request);
+    this.#announceBoundary();
+    return outcome;
+  }
+
+  /**
+   * Tell a projector where the authorised boundary is, if one is configured.
+   *
+   * Coalesced inside the publisher, so this is a cheap no-op most of the time
+   * and never more than one small file write per interval. It cannot fail the
+   * submission: a projector that is not told simply lags.
+   */
+  #announceBoundary(): void {
+    if (this.#boundaryPublisher === null) return;
+    this.#boundaryPublisher.publish(this.publishedBoundary());
+  }
+
+  /**
+   * Start announcing the published boundary for a projector to poll.
+   *
+   * Opt-in: an exchange with no projector writes nothing.
+   */
+  public announceBoundaryTo(intervalMs = 50): void {
+    this.#boundaryPublisher = new BoundaryPublisher(
+      this.#journal.directory, genesisDigest(this.#journal.directory), intervalMs,
+    );
+    this.#boundaryPublisher.publish(this.publishedBoundary(), true);
+  }
+
+  /**
+   * Stop announcing the boundary.
+   *
+   * The projector is unaffected in correctness: its cursor, not any
+   * notification, decides where it resumes. It simply stops learning that
+   * there is new work and idles until announcements return.
+   */
+  public stopAnnouncing(): void { this.#boundaryPublisher = null; }
+
+  public get boundaryWrites(): number { return this.#boundaryPublisher?.writes ?? 0; }
 
   // ── Read-only delegation. No method returns the engine or the journal. ──
   public get stats(): BusStats { return this.#bus.stats; }

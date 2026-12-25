@@ -13,6 +13,9 @@
  * for investigation is the only safe response.
  */
 
+import { createHash } from "node:crypto";
+
+import { scanIncrementally } from "./incremental.js";
 import * as fs from "node:fs";
 import * as path from "node:path";
 
@@ -136,4 +139,23 @@ function describe(failure: FrameFailure, offset: number, fileBytes: number): str
     case "incomplete":
       return `the frame ${where} needs ${failure.needed} bytes but only ${failure.available} remain.`;
   }
+}
+
+/**
+ * SHA-256 of the log's genesis frame: which ORIGIN this log has.
+ *
+ * Note what this does and does not identify. Two logs created for the same
+ * market with the same initial counters have byte-identical genesis frames, so
+ * this does not identify a log INSTANCE - it identifies the market and
+ * counters it started from. Distinguishing histories that share an origin
+ * requires a digest over consumed records, not over genesis alone.
+ */
+export function genesisDigest(directory: string): string {
+  let digest: string | null = null;
+  scanIncrementally(logPath(directory), (record) => {
+    digest = createHash("sha256").update(record.payload).digest("hex");
+    return false;
+  });
+  if (digest === null) throw new Error(`the log at ${directory} has no genesis record`);
+  return digest;
 }

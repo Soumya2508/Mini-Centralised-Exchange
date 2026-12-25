@@ -498,6 +498,56 @@ describe("Stage G1: projecting recorded results into PostgreSQL", () => {
     assert.equal(manual, second?.historyChain, "and from the chain function alone");
   });
 
+  test("G1.14 an order created in one batch is updated correctly by a later batch", pgOpt(), async () => {
+    const r = await rig("crossbatch");
+    const x = r.exchange;
+    // Small batches, so the resting order is CREATED in one batch and then
+    // UPDATED by later ones. The single-batch tests above never reach that
+    // path: they fold creation and updates together and emit one INSERT.
+    const small = new Projector(r.harness.db, r.directory, MARKET, { maxDecisionsPerBatch: 3 });
+    await small.start();
+
+    await x.submitAdmin(credit(1, "USDT", usdt(10_000)));
+    await x.submitAdmin(credit(2, "BTC", btc(1_000)));
+    const resting = await x.submit(place(2, "sell", usdt(100), btc(500)));
+    assert.equal(resting.status, "accepted");
+    const restingId = resting.status === "accepted" ? resting.transaction.acceptedOrder?.orderId : 0;
+
+    let batches = 0;
+    const drainSmall = async (): Promise<void> => {
+      for (;;) {
+        const report = await small.projectOnce(x.publishedBoundary());
+        if (report === null) break;
+        batches += 1;
+        if (batches > 200) throw new Error("the projector did not converge");
+      }
+    };
+    await drainSmall();
+    const created = await r.harness.db.query(
+      "SELECT executed_qty, open_qty, status FROM readmodel.orders WHERE order_id = $1",
+      [String(restingId)]);
+    assert.equal((created.rows[0] as Record<string, unknown>)["status"], "OPEN",
+      "the resting order starts untouched");
+
+    // Now consume it across several later batches.
+    for (let i = 0; i < 6; i++) await x.submit(place(1, "buy", usdt(100), btc(0.01)));
+    await drainSmall();
+
+    const after = await r.harness.db.query(
+      "SELECT executed_qty, open_qty, status FROM readmodel.orders WHERE order_id = $1",
+      [String(restingId)]);
+    const row = after.rows[0] as Record<string, unknown>;
+    const live = x.allOrders().find((o) => o.orderId === restingId);
+    assert.equal(String(row["executed_qty"]), live?.executedQty.toString(),
+      "the cross-batch update wrote the writer's executed quantity");
+    assert.equal(String(row["open_qty"]), live?.openQty.toString());
+    assert.equal(String(row["status"]), live?.status);
+    const trades = await r.harness.db.query("SELECT count(*)::bigint AS n FROM readmodel.trades");
+    assert.equal(Number((trades.rows[0] as Record<string, unknown>)["n"]), 6, "every trade is present");
+    console.log(`#       G1.14 ${batches} small batches, resting order updated across them to `
+      + `${String(row["status"])} ${String(row["executed_qty"])}/${String(row["open_qty"])}`);
+  });
+
   test("G1.13 the read model coexists with Stage B without touching it", pgOpt(), async () => {
     const r = await rig("isolation");
     const x = r.exchange;

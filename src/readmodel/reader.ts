@@ -8,12 +8,11 @@
  */
 
 import * as fs from "node:fs";
-import { createHash } from "node:crypto";
 
 import { createMarket, type Market } from "../domain/units.js";
 import { decodeRecord } from "./../wal/codec.js";
 import { scanIncrementally } from "../wal/incremental.js";
-import { logPath } from "../wal/scanner.js";
+import { genesisDigest, logPath } from "../wal/scanner.js";
 import type { ProjectableDecision } from "./apply.js";
 import { ProjectionError, advanceChain } from "./cursor.js";
 
@@ -99,18 +98,6 @@ export function readDecisions(directory: string, market: Market, range: ReadRang
   return Object.freeze({ decisions, endOffset, endDecisionSeq, chain, bytes });
 }
 
-/** The digest of the log's genesis frame: which history this is. */
-export function genesisDigest(directory: string): string {
-  const file = logPath(directory);
-  let digest: string | null = null;
-  scanIncrementally(file, (record) => {
-    digest = createHash("sha256").update(record.payload).digest("hex");
-    return false;
-  });
-  if (digest === null) throw new ProjectionError(`the log at ${directory} has no genesis record`);
-  return digest;
-}
-
 /**
  * Recompute the chain from genesis to `offset` and compare it with `expected`.
  *
@@ -142,3 +129,5 @@ export function verifyChain(directory: string, offset: number, expected: string)
     );
   }
 }
+
+export { genesisDigest };
