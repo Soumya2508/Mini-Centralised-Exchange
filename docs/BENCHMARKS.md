@@ -947,19 +947,49 @@ workloads, starting state, runtime and storage, in the same process.
 
 ## Batch size sweep — mixed workload, pipelined
 
+**These figures replace an earlier run that was measured wrongly.** What
+changed is recorded below under "Methodology corrections"; the earlier numbers
+are preserved in `bench/results/groupcommit-191354c-*.json` and should not be
+quoted.
+
 | configuration | accepted txn/s | durable decisions/s | syncs/s | mean per sync | largest achieved | latency p50 | p95 |
 |---|---|---|---|---|---|---|---|
-| per-decision (baseline) | 1,815 | 2,069 | — | — | — | 199.3 ms | 361.4 ms |
-| group, max 1 | 1,963 (1.1×) | 2,237 | 2,282 | 1.0 | 1 | 157.8 ms | 333.6 ms |
-| group, max 4 | 3,724 (2.1×) | 4,244 | 1,146 | 3.8 | 4 | 105.9 ms | 178.2 ms |
-| group, max 8 | 4,132 (2.3×) | 4,709 | 695 | 6.9 | 8 | 70.0 ms | 156.7 ms |
-| group, max 16 | 8,842 (4.9×) | 10,076 | 869 | 11.8 | 16 | 45.7 ms | 74.4 ms |
-| group, max 32 | 13,122 (7.2×) | 14,954 | 804 | 19.0 | 32 | 25.0 ms | 51.1 ms |
-| group, max 64 | **16,052 (8.8×)** | 18,293 | 869 | 21.5 | 45 | 26.6 ms | 40.6 ms |
+| per-decision (baseline) | 2,305 | 2,720 | 2,720 | 1.0 | 1 | 313.8 ms | 569.2 ms |
+| group, max 1 | 1,970 (**0.85×**) | 2,322 | 2,322 | 1.0 | 1 | 330.9 ms | 637.5 ms |
+| group, max 4 | 5,105 (2.2×) | 6,010 | 1,502 | 4.0 | 4 | 125.1 ms | 242.3 ms |
+| group, max 8 | 7,111 (3.1×) | 8,376 | 1,050 | 8.0 | 8 | 97.0 ms | 173.1 ms |
+| group, max 16 | 10,018 (4.3×) | 11,804 | 740 | 16.0 | 16 | 72.7 ms | 123.9 ms |
+| group, max 32 | 11,641 (5.0×) | 13,705 | 489 | 28.0 | 32 | 61.3 ms | 101.5 ms |
+| group, max 64 | **12,185 (5.3×)** | 14,335 | 435 | 33.0 | 45 | 55.7 ms | 101.0 ms |
 
-A cap of 1 reaching parity with per-decision is the sanity check the design has
-to pass: with one decision per barrier, group commit *is* per-decision plus the
-batching machinery, and the 1.1× says that machinery costs nothing measurable.
+**A cap of 1 is slower than per-decision, not equal to it.** Both pay one
+barrier per decision; group commit additionally parks the outcome, tracks the
+phase and publishes. The earlier run put this at 1.1× and the top of the sweep
+at 8.8×, which was wrong in both directions — see below.
+
+## Methodology corrections
+
+Five defects in the previous harness, each of which moved a reported figure:
+
+1. **Cached retries were counted as fresh executions.** A duplicate returns the
+   original outcome, trades included, so both the accepted rate and the trade
+   rate were inflated by whatever duplicate rate the workload carried.
+2. **The duplicate workload measured no duplicates.** It varied the user and
+   the price under a shared key, so those submissions were idempotency
+   *conflicts*: the recorded run shows `duplicatesServed: 0` and 124 outcomes in
+   an unread "other" bucket. Corrected, it executes 200 commands and serves 600
+   retries, reported as separate rates (6,226/s executed against 18,677/s
+   served).
+3. **Setup funding was inside the batch statistics**, so sixteen credits
+   appeared as sixteen batches of one in every distribution.
+4. **The observer reported every parked decision as accepted**, so a batch of
+   rejections was telemetered as a batch of acceptances.
+5. **The per-decision mode reported zero barriers.** It performs exactly one per
+   decision, and now counts them through the same counters, which is what makes
+   `syncs/s` comparable across modes rather than absent for one.
+
+Unexpected internal or durability failures now **invalidate a run** rather than
+incrementing a counter nobody reads.
 
 **Latency falls as the cap rises** — 199 ms to 26.6 ms at p50 — because the
 pipelined backlog clears roughly nine times faster. This is a property of a

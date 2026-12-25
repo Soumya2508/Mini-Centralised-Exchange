@@ -244,8 +244,12 @@ export class WalWriter {
     const fd = this.#assertUsable();
     if (this.#appendedSinceSync === 0) return;
     try {
-      const fault = takeWalFault(["fsync-error"]);
+      const fault = takeWalFault(["fsync-error", "fsync-delay"]);
       if (fault?.kind === "fsync-error") throw new Error("injected fsync failure");
+      if (fault?.kind === "fsync-delay") {
+        fault.onEnter?.();
+        await new Promise<void>((resolve) => { setTimeout(resolve, fault.ms); });
+      }
       await new Promise<void>((resolve, reject) => {
         fs.fsync(fd, (error) => { if (error) reject(error); else resolve(); });
       });

@@ -297,6 +297,20 @@ export interface BusStats {
 
 // ---------------------------------------------------------------------------
 
+/**
+ * What one grouped decision produced.
+ *
+ * `settle` means the caller may be acknowledged now - a refusal that touched
+ * no log, or a fail-stop verdict. `parked` means the outcome exists but must
+ * not be acknowledged until its covering barrier returns; it is carried here
+ * so telemetry can report the decision's real status instead of assuming it
+ * was accepted.
+ */
+interface GroupedResult {
+  readonly settle?: SubmissionOutcome;
+  readonly parked?: CachedOutcome;
+}
+
 interface QueueEntry {
   readonly raw: Record<string, unknown>;
   readonly domain: AuthorityDomain;
@@ -425,6 +439,24 @@ export class CommandBus {
    * came out at three to five decisions with 38 of 41 flushes attributed to
    * age, which was an artefact of the clock rather than of the policy.
    */
+  /**
+   * Where the consumer is in the batch lifecycle.
+   *
+   * The read guard used to test `#parked.length > 0`, and `#flushBatch` moved
+   * that array aside BEFORE awaiting the barrier - so throughout the
+   * synchronisation the guard saw an empty array and permitted ordinary reads
+   * of privately applied state. Reproduced: mid-barrier a balance read
+   * returned 490,000,000 locked across five orders while the speculative
+   * metric reported zero, because that metric was derived from the same
+   * array.
+   *
+   * An empty acknowledgement array is not proof that working state is
+   * committed. The phase is maintained explicitly instead, and ordinary reads
+   * are unavailable in every phase but `idle`.
+   */
+  #phase: "idle" | "constructing" | "synchronising" | "publishing" = "idle";
+  /** The decision currently in flight on the per-decision path. */
+  #perDecisionSeq = 0;
   #batchStartedAt: bigint | null = null;
   #marks = {
     appendedSeq: 0, appendedOffset: 0, appliedSeq: 0,
@@ -540,6 +572,26 @@ export class CommandBus {
    * Called once, before any command is admitted, so a retry under a key the
    * log already decided returns that decision rather than executing again.
    */
+  /**
+   * Set every boundary to the recovered, validated and synchronised prefix.
+   *
+   * A recovered bus started all four at zero, which claimed a durable boundary
+   * of nothing for a log that had just been validated and fsynced - and a CQRS
+   * reader trusting that would have re-read history it had already consumed,
+   * or refused to read anything at all.
+   */
+  public seedRecoveredWatermarks(decisionSeq: number, offset: number): void {
+    if (this.#counters.submitted > 0) {
+      throw new Error("recovered watermarks must be seeded before the bus accepts commands");
+    }
+    this.#marks = {
+      appendedSeq: decisionSeq, appendedOffset: offset,
+      appliedSeq: decisionSeq,
+      durableSeq: decisionSeq, durableOffset: offset,
+      publishedSeq: decisionSeq,
+    };
+  }
+
   public seedRecoveredDecision(scoped: string, identity: string, outcome: CachedOutcome): void {
     if (this.#counters.submitted > 0) {
       throw new Error("recovered decisions must be seeded before the bus accepts commands");
@@ -799,17 +851,25 @@ export class CommandBus {
         // Group commit appends, applies privately and PARKS the outcome,
         // returning null because nothing may be acknowledged yet.
         let outcome: SubmissionOutcome | null;
+        let reported: SubmissionOutcome | null;
         if (this.#journal === null) {
           outcome = this.#executeOne(entry);
+          reported = outcome;
         } else if (this.#durability === "per-decision") {
           outcome = await this.#executeOneDurable(entry, this.#journal);
+          reported = outcome;
         } else {
-          outcome = await this.#executeOneGrouped(entry, this.#journal);
+          const result = await this.#executeOneGrouped(entry, this.#journal);
+          outcome = result.settle ?? null;
+          // Telemetry sees the decision's REAL status even when it is parked.
+          // It previously received "accepted" for every parked decision, so a
+          // batch of rejections was reported as a batch of accepted ones.
+          reported = result.settle ?? result.parked ?? null;
         }
         const finishedAt = this.#observer ? hrtime.bigint() : 0n;
         this.#counters.executed++;
         this.#executionLog?.pushEvicting(Object.freeze({
-          kind: String(entry.raw["kind"]), status: outcome?.status ?? "accepted",
+          kind: String(entry.raw["kind"]), status: reported?.status ?? "accepted",
         }));
 
         if (outcome !== null) {
@@ -837,8 +897,8 @@ export class CommandBus {
             // counts still match execution counts.
             this.#observer({
               admittedAt: entry.admittedAt, startedAt, finishedAt,
-              status: outcome?.status ?? "accepted",
-              trades: outcome !== null && outcome.status === "accepted" ? outcome.transaction.trades.length : 0,
+              status: reported?.status ?? "accepted",
+              trades: reported !== null && reported.status === "accepted" ? reported.transaction.trades.length : 0,
             });
           } catch {
             // Telemetry is not permitted to affect the exchange. Counted so a
@@ -854,17 +914,25 @@ export class CommandBus {
           await new Promise<void>((r) => setImmediate(r));
         }
       }
+      // ── Still the single consumer here ──
+      //
+      // Nothing may be left parked once the queue is drained: a parked
+      // decision is applied but unacknowledged, and waiting for the next
+      // submission to publish it would strand its caller. This used to run
+      // AFTER the finally block released `#draining`, so another drain or a
+      // shutdown could begin while this consumer was still synchronising -
+      // two writers on one journal, which is the thing single-consumer
+      // ownership exists to prevent.
+      if (this.#parked.length > 0 && this.#failStop === null) {
+        await this.#flushBatch("queue-empty");
+      }
     } finally {
+      // Ownership is released only once every drain and every required
+      // synchronisation has finished.
       this.#draining = false;
       // A command admitted while the loop was exiting would otherwise wait for
       // the next submission to start a drain.
       if (!this.#queue.isEmpty) this.#scheduleDrain();
-    }
-    // Nothing may be left parked once the queue is drained: a parked decision
-    // is applied but unacknowledged, and waiting for the next submission to
-    // publish it would strand its caller indefinitely.
-    if (this.#parked.length > 0 && this.#failStop === null) {
-      await this.#flushBatch("queue-empty");
     }
   }
 
@@ -923,7 +991,16 @@ export class CommandBus {
       // return a long message now and a clipped one after a restart.
       const message = boundMessage(decision.message);
       try {
-        await journal.recordRejected(id, decision.code, message);
+        const seq = await journal.recordRejected(id, decision.code, message);
+        this.#marks.appendedSeq = seq;
+        this.#marks.appendedOffset = journal.appendOffset;
+        this.#marks.durableSeq = seq;
+        this.#marks.durableOffset = journal.appendOffset;
+        this.#marks.appliedSeq = seq;               // a decided no-op
+        this.#marks.publishedSeq = seq;             // returned to the caller below
+        this.#batchCounters.flushes += 1;
+        this.#batchCounters.decisionsSynchronised += 1;
+        this.#sizeHistogram.set(1, (this.#sizeHistogram.get(1) ?? 0) + 1);
       } catch (error) {
         return this.#failStopOutcome(error, "recording a rejection failed");
       }
@@ -933,8 +1010,22 @@ export class CommandBus {
     }
 
     // ── 2. Durable BEFORE applied. ──
+    //
+    // The watermarks are maintained here too. They were group-commit-only,
+    // which left per-decision mode reporting zeroes and made the two modes
+    // incomparable for exactly the boundary a CQRS reader has to trust.
     try {
-      await journal.recordAccepted(id, decision.decision.transaction);
+      const seq = await journal.recordAccepted(id, decision.decision.transaction);
+      // This path appends and synchronises as one step, so both boundaries are
+      // crossed together; they are recorded together rather than guessed at.
+      this.#marks.appendedSeq = seq;
+      this.#marks.appendedOffset = journal.appendOffset;
+      this.#marks.durableSeq = seq;
+      this.#marks.durableOffset = journal.appendOffset;
+      this.#perDecisionSeq = seq;
+      this.#batchCounters.flushes += 1;
+      this.#batchCounters.decisionsSynchronised += 1;
+      this.#sizeHistogram.set(1, (this.#sizeHistogram.get(1) ?? 0) + 1);
     } catch (error) {
       // Append or fsync failed: the tail is uncertain. Nothing has been
       // applied, and no rollback is claimed because none was needed - but the
@@ -965,6 +1056,8 @@ export class CommandBus {
         message: this.#failStop.message, duplicate: false,
       });
     }
+    this.#marks.appliedSeq = this.#perDecisionSeq;
+    this.#marks.publishedSeq = this.#perDecisionSeq;
     reachCrash("afterApplyBeforeResponse");
     return Object.freeze({ status: "accepted" as const, transaction: applied.transaction, duplicate: false });
   }
@@ -983,7 +1076,7 @@ export class CommandBus {
    * a crash takes the memory with it and no caller was told; ACKNOWLEDGING
    * before fsync would not be, which is why nothing is settled here.
    */
-  async #executeOneGrouped(entry: QueueEntry, journal: Journal): Promise<SubmissionOutcome | null> {
+  async #executeOneGrouped(entry: QueueEntry, journal: Journal): Promise<GroupedResult> {
     const id: DecisionIdentity = {
       domain: entry.domain, identity: entry.identity,
       idempotencyKey: entry.key, userId: entry.userId,
@@ -995,7 +1088,7 @@ export class CommandBus {
         ? this.#engine.decideAdmin(entry.raw)
         : this.#engine.decide(entry.raw);
     } catch (error) {
-      return this.#failBatch(error, "the engine threw while planning");
+      return { settle: await this.#failBatch(error, "the engine threw while planning") };
     }
 
     if (!decision.ok) {
@@ -1003,22 +1096,28 @@ export class CommandBus {
         // Not a business decision; nothing is recorded and nothing was
         // applied, so it is settled immediately rather than parked. It does
         // not join the batch and cannot be lost with it.
-        return Object.freeze({
+        return { settle: Object.freeze({
           status: "internal" as const, code: decision.code, message: decision.message, duplicate: false,
-        });
+        }) };
       }
       const message = boundMessage(decision.message);
       let seq: number;
       try {
         seq = await journal.appendRejected(id, decision.code, message);
       } catch (error) {
-        return this.#failBatch(error, "appending a rejection failed");
+        return { settle: await this.#failBatch(error, "appending a rejection failed") };
       }
       this.#noteAppended(seq, journal.appendOffset);
-      this.#park(entry, Object.freeze({
+      // A rejection's state effect IS established - it is a no-op, decided and
+      // complete. Leaving appliedSeq behind made publication advance
+      // publishedSeq past appliedSeq, breaking the ordering outright: a batch
+      // ending in a rejection reported published 2 against applied 1.
+      this.#marks.appliedSeq = seq;
+      const rejected = Object.freeze({
         status: "rejected" as const, code: decision.code, message, duplicate: false,
-      }), seq);
-      return null;
+      });
+      this.#park(entry, rejected, seq);
+      return { parked: rejected };
     }
 
     // ── Append before any financial mutation ──
@@ -1026,7 +1125,7 @@ export class CommandBus {
     try {
       seq = await journal.appendAccepted(id, decision.decision.transaction);
     } catch (error) {
-      return this.#failBatch(error, "appending an accepted transaction failed");
+      return { settle: await this.#failBatch(error, "appending an accepted transaction failed") };
     }
     this.#noteAppended(seq, journal.appendOffset);
 
@@ -1036,19 +1135,20 @@ export class CommandBus {
     try {
       applied = this.#engine.applyPrepared(decision.decision);
     } catch (error) {
-      return this.#failBatch(error, "applying an appended transaction threw");
+      return { settle: await this.#failBatch(error, "applying an appended transaction threw") };
     }
     if (!applied.ok) {
-      return this.#failBatch(
+      return { settle: await this.#failBatch(
         new Error(`${applied.kind}/${"code" in applied ? applied.code : "poisoned"}`),
         `applying appended transaction ${decision.decision.transaction.transactionSeq} failed`,
-      );
+      ) };
     }
     this.#marks.appliedSeq = seq;
-    this.#park(entry, Object.freeze({
+    const accepted = Object.freeze({
       status: "accepted" as const, transaction: applied.transaction, duplicate: false,
-    }), seq);
-    return null;
+    });
+    this.#park(entry, accepted, seq);
+    return { parked: accepted };
   }
 
   #noteAppended(seq: number, offset: number): void {
@@ -1058,6 +1158,7 @@ export class CommandBus {
   }
 
   #park(entry: QueueEntry, outcome: CachedOutcome, decisionSeq: number): void {
+    this.#phase = "constructing";
     this.#parked.push({ entry, outcome, decisionSeq });
   }
 
@@ -1083,9 +1184,12 @@ export class CommandBus {
   async #flushBatch(reason: "size" | "queue-empty" | "age" | "shutdown"): Promise<void> {
     const journal = this.#journal;
     if (journal === null || this.#parked.length === 0) return;
+    // The array is NOT cleared here. It was, before the barrier, which left
+    // the read guard believing nothing was speculative for the whole
+    // synchronisation. It is cleared after publication instead.
     const covered = this.#parked;
-    this.#parked = [];
     this.#batchStartedAt = null;
+    this.#phase = "synchronising";
 
     try {
       await journal.sync();
@@ -1113,7 +1217,10 @@ export class CommandBus {
       reason === "size" ? "bySize" : reason === "queue-empty" ? "byQueueEmpty" : reason === "age" ? "byAge" : "byShutdown"
     ] += 1;
 
-    for (const parked of covered) {
+    this.#phase = "publishing";
+    const settling = [...covered];
+    covered.length = 0;                    // the batch is no longer speculative
+    for (const parked of settling) {
       // The idempotency entry becomes COMPLETE only now. Until this point a
       // retry attached to the pending completion instead of receiving a
       // finished decision.
@@ -1121,6 +1228,7 @@ export class CommandBus {
       parked.entry.settle(parked.outcome);
       reachCrash("afterResponse");
     }
+    this.#phase = "idle";                  // committed reads are available again
   }
 
   /**
@@ -1142,6 +1250,9 @@ export class CommandBus {
         + "from here, so no further command is accepted. State must be rebuilt from the log; no rollback is claimed.",
     });
 
+    // Uncertain state is not committed either, so the phase stays away from
+    // idle - the fail-stop guard below takes over from here.
+    this.#phase = "idle";
     const uncertain = covered ?? [];
     for (const parked of uncertain) {
       parked.entry.settle(Object.freeze({
@@ -1239,7 +1350,10 @@ export class CommandBus {
     if (this.#shutdownComplete !== null) return this.#shutdownComplete;
     this.#shuttingDown = true;
     this.#shutdownComplete = (async () => {
-      while (!this.#queue.isEmpty || this.#draining) {
+      // The full lifecycle: nothing queued, no drain in progress, and no
+      // batch left mid-flight. Waiting on the queue alone would return while
+      // a consumer was still synchronising its final batch.
+      while (!this.#queue.isEmpty || this.#draining || this.#phase !== "idle") {
         await new Promise<void>((r) => setImmediate(r));
       }
       // The final partial batch is synchronised before the journal closes, or
@@ -1319,17 +1433,18 @@ export class CommandBus {
   #assertReadable(): void {
     // ── Speculative state is not committed state ──
     //
-    // Under group commit, memory can be ahead of durable storage between an
-    // append and its covering barrier. A balance read from that window could
-    // be contradicted by a crash, so it is refused rather than returned with
-    // a caveat nobody would see. The window is bounded by the batch policy,
-    // and the alternative - a second full copy of exchange state purely to
-    // serve reads - costs far more than it is worth here.
-    if (this.#parked.length > 0) {
+    // Memory can be ahead of durable storage from the first append of a batch
+    // until the last caller it covers has been acknowledged. A balance read
+    // from that window could be contradicted by a crash, so it is refused
+    // rather than returned with a caveat nobody would see. The window is
+    // bounded by the batch policy, and the alternative - a second full copy of
+    // exchange state purely to serve reads - costs far more than it is worth.
+    if (this.#phase !== "idle") {
       this.#batchCounters.readsRefused += 1;
       throw new Error(
-        `a committed read is unavailable: ${this.#parked.length} decision(s) are applied but not yet covered by a `
-        + "successful synchronisation, so this state is speculative. Retry after the current batch publishes.",
+        `a committed read is unavailable: the consumer is ${this.#phase} a batch of `
+        + `${this.#parked.length} decision(s), so this state is speculative and not yet committed. `
+        + "Retry once the batch has published.",
       );
     }
     if (this.#failStop !== null) {

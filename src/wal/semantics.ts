@@ -26,7 +26,7 @@ import type { ResolvedTransaction } from "../engine/Planner.js";
 import type { OrderRecord } from "../state/OrderStore.js";
 import type { BalanceView, UserId } from "../state/Accounts.js";
 
-import type { AcceptedRecord } from "./codec.js";
+import type { AcceptedRecord, RejectedRecord } from "./codec.js";
 
 /** What recovery can read about the state a record is about to be applied to. */
 export interface StateView {
@@ -41,6 +41,34 @@ const SEP = "\u0000";
 /**
  * Returns null when the record is coherent, or the first discrepancy found.
  */
+/**
+ * Check a rejection record's namespace and identity.
+ *
+ * A rejection carries no transaction, so there is nothing to cross-check it
+ * against - but its scoped key is reconstructed from (domain, userId, key) at
+ * recovery, and a record whose identity names a different user or kind would
+ * restore the decision under the wrong key entirely.
+ */
+export function checkRejectionSemantics(record: RejectedRecord): string | null {
+  const parts = record.identity.split(SEP);
+  const kind = parts[0];
+  if (kind !== "place" && kind !== "cancel" && kind !== "credit") {
+    return `the rejection's identity names an unknown command kind ${JSON.stringify(String(kind))}`;
+  }
+  const expectedDomain = kind === "credit" ? "admin" : "trading";
+  if (record.domain !== expectedDomain) {
+    return `a rejected ${kind} belongs to the ${expectedDomain} domain, but the record claims ${record.domain}`;
+  }
+  if (parts[1] !== String(record.userId)) {
+    return `the rejection's identity names user ${String(parts[1])} but the record's user is ${record.userId}`;
+  }
+  const expectedFields = kind === "place" ? 5 : kind === "cancel" ? 3 : 4;
+  if (parts.length !== expectedFields) {
+    return `a rejected ${kind} identity has ${expectedFields} fields, not ${parts.length}`;
+  }
+  return null;
+}
+
 export function checkRecordSemantics(
   market: Market,
   record: AcceptedRecord,
@@ -73,7 +101,7 @@ export function checkRecordSemantics(
   switch (t.kind) {
     case "credit": return checkCredit(record, parts, state);
     case "place": return checkPlace(market, record, parts, state);
-    case "cancel": return checkCancel(record, parts, state);
+    case "cancel": return checkCancel(market, record, parts, state);
   }
 }
 
@@ -221,6 +249,22 @@ function checkPlace(market: Market, record: AcceptedRecord, parts: readonly stri
     reductions.set(trade.makerOrderId, (reductions.get(trade.makerOrderId) ?? 0n) + trade.quantity);
   }
 
+  // ── Every trade must respect the taker's own limit ──
+  //
+  // Execution happens at the maker's price, which is checked above. That the
+  // maker's price is ACCEPTABLE to the taker is a separate property: a buy must
+  // not execute above its limit, nor a sell below it. Without this a recorded
+  // fill could pay more than the taker ever agreed to while every other check
+  // passed.
+  for (const [i, trade] of t.trades.entries()) {
+    if (order.side === "buy" && trade.price > order.price) {
+      return `trade ${i} executed at ${trade.price}, above the buy order's limit of ${order.price}`;
+    }
+    if (order.side === "sell" && trade.price < order.price) {
+      return `trade ${i} executed at ${trade.price}, below the sell order's limit of ${order.price}`;
+    }
+  }
+
   // ── Each maker's recorded new state must be its old state minus the fills ──
   for (const update of t.orderUpdates) {
     const maker = state.orderOf(update.orderId);
@@ -242,17 +286,128 @@ function checkPlace(market: Market, record: AcceptedRecord, parts: readonly stri
       return `a fill must not cancel quantity: order ${update.orderId} went from ${maker.cancelledQty} to ${update.cancelledQty}`;
     }
   }
-  // Every maker that was filled must also have been updated.
+  // Every maker that was filled must also have been updated. A Set, not a
+  // repeated .some() over the update array: with a 64-maker sweep that was a
+  // quadratic scan for no reason.
+  const updated = new Set(t.orderUpdates.map((u) => u.orderId));
   for (const [orderId] of reductions) {
-    if (!t.orderUpdates.some((u) => u.orderId === orderId)) {
+    if (!updated.has(orderId)) {
       return `maker ${orderId} was filled but its resulting state was not recorded`;
+    }
+  }
+
+  // ── The recorded balances must equal what the recorded execution implies ──
+  return checkPlacementSettlement(market, t, order, state);
+}
+
+/** available and locked deltas for one (user, asset). */
+interface Delta { available: bigint; locked: bigint }
+
+/**
+ * Derive the expected balance changes from the recorded execution, and require
+ * the recorded absolute balances to match them exactly.
+ *
+ * Conservation is not enough. Moving part of a seller's proceeds to an
+ * unrelated account conserves every asset while being entirely wrong, and the
+ * engine's own conservation check would pass it. What makes a settlement
+ * correct is WHO was debited and credited, by how much - so the expectation is
+ * computed per affected account from the trades, the reservation and the
+ * refund, and anything the record touches beyond that set is unauthorised.
+ *
+ * Nothing here chooses makers or re-runs matching: the trades are taken as
+ * recorded, and only their monetary consequences are derived.
+ */
+function checkPlacementSettlement(
+  market: Market, t: ResolvedTransaction, order: OrderRecord, state: StateView,
+): string | null {
+  const expected = new Map<string, Delta>();
+  const key = (userId: UserId, asset: string): string => `${userId}|${asset}`;
+  const bump = (userId: UserId, asset: string, available: bigint, locked: bigint): void => {
+    const k = key(userId, asset);
+    const d = expected.get(k) ?? { available: 0n, locked: 0n };
+    d.available += available;
+    d.locked += locked;
+    expected.set(k, d);
+  };
+
+  const takerBuys = order.side === "buy";
+  const quote = market.quote;
+  const base = market.base;
+
+  // 1. Upfront reservation: available -> locked, at the taker's own limit.
+  const reserved = takerBuys ? settle(market, order.price, order.originalQty) : order.originalQty;
+  bump(order.userId, takerBuys ? quote : base, -reserved, reserved);
+
+  // 2. Each fill, at the maker's price. The buyer's quote leaves LOCKED and
+  //    the seller's base leaves LOCKED, because both were reserved; what each
+  //    receives arrives in AVAILABLE.
+  let executedQuote = 0n;
+  for (const trade of t.trades) {
+    executedQuote += trade.quoteAmount;
+    bump(trade.buyerUserId, quote, 0n, -trade.quoteAmount);
+    bump(trade.buyerUserId, base, trade.quantity, 0n);
+    bump(trade.sellerUserId, base, 0n, -trade.quantity);
+    bump(trade.sellerUserId, quote, trade.quoteAmount, 0n);
+  }
+
+  // 3. A buy taker that reserved at its limit and executed below it gets the
+  //    difference back: locked -> available. A sell taker has over-reserved
+  //    nothing, so no refund can be legitimate.
+  const expectedRefund = takerBuys
+    ? settle(market, order.price, t.executedQty) - executedQuote
+    : 0n;
+  if (t.overReservationRefund !== expectedRefund) {
+    return `the recorded refund ${t.overReservationRefund} does not equal the over-reservation `
+      + `${expectedRefund} implied by executing ${t.executedQty} at the recorded prices`;
+  }
+  if (expectedRefund !== 0n) bump(order.userId, quote, expectedRefund, -expectedRefund);
+
+  // ── Compare against what the record claims, account by account ──
+  const recorded = new Map<string, { availableAfter: bigint; lockedAfter: bigint }>();
+  for (const b of t.balanceUpdates) recorded.set(key(b.userId, b.asset), b);
+
+  for (const [k, delta] of expected) {
+    const parts = k.split("|");
+    const userId = Number(parts[0]) as UserId;
+    const asset = parts[1] as string;
+    const before = state.balanceOf(userId, asset);
+    const wantAvailable = before.available + delta.available;
+    const wantLocked = before.locked + delta.locked;
+
+    if (delta.available === 0n && delta.locked === 0n) continue;   // nets out; see below
+    const got = recorded.get(k);
+    if (got === undefined) {
+      return `the recorded result changes nothing for user ${userId}'s ${asset}, but the execution implies `
+        + `available ${delta.available >= 0n ? "+" : ""}${delta.available} and locked `
+        + `${delta.locked >= 0n ? "+" : ""}${delta.locked}`;
+    }
+    if (got.availableAfter !== wantAvailable || got.lockedAfter !== wantLocked) {
+      return `user ${userId}'s ${asset} is recorded as available ${got.availableAfter} / locked ${got.lockedAfter}, `
+        + `but the recorded execution implies ${wantAvailable} / ${wantLocked}`;
+    }
+  }
+
+  // Anything the record touches that the execution does not imply is an
+  // unauthorised balance change - this is the check that catches proceeds
+  // diverted to an unrelated account while conservation still holds.
+  for (const [k, got] of recorded) {
+    const delta = expected.get(k);
+    const parts = k.split("|");
+    const userId = Number(parts[0]) as UserId;
+    const asset = parts[1] as string;
+    const before = state.balanceOf(userId, asset);
+    if (delta === undefined) {
+      return `the recorded result changes user ${userId}'s ${asset}, which this execution does not affect`;
+    }
+    if (got.availableAfter !== before.available + delta.available || got.lockedAfter !== before.locked + delta.locked) {
+      return `user ${userId}'s ${asset} does not match the recorded execution`;
     }
   }
   return null;
 }
 
 /** identity: cancel \u0000 userId \u0000 orderId */
-function checkCancel(record: AcceptedRecord, parts: readonly string[], state: StateView): string | null {
+function checkCancel(market: Market, record: AcceptedRecord, parts: readonly string[], state: StateView): string | null {
   const t = record.transaction;
   if (parts.length !== 3) return `a cancel identity has three fields, not ${parts.length}`;
   const update = t.orderUpdates[0];
@@ -279,6 +434,34 @@ function checkCancel(record: AcceptedRecord, parts: readonly string[], state: St
   }
   if (update.executedQty !== target.executedQty) {
     return `a cancellation must not execute: order ${update.orderId} went from ${target.executedQty} to ${update.executedQty}`;
+  }
+
+  // ── The release goes to the owner, in the right asset and amount ──
+  const released = target.side === "buy"
+    ? settle(market, target.price, target.openQty)
+    : target.openQty;
+  const asset = target.side === "buy" ? market.quote : market.base;
+  if (released === 0n) {
+    if (t.balanceUpdates.length > 0) {
+      return `cancelling order ${update.orderId} releases nothing, but the record changes ${t.balanceUpdates.length} balance(s)`;
+    }
+    return null;
+  }
+  if (t.balanceUpdates.length !== 1) {
+    return `a cancellation releases one reservation, so it changes one balance, not ${t.balanceUpdates.length}`;
+  }
+  const b = t.balanceUpdates[0] as { userId: UserId; asset: string; availableAfter: bigint; lockedAfter: bigint };
+  if (b.userId !== target.userId) {
+    return `the release goes to user ${b.userId}, but order ${update.orderId} belongs to user ${target.userId}`;
+  }
+  if (b.asset !== asset) {
+    return `cancelling a ${target.side} releases ${asset}, not ${b.asset}`;
+  }
+  const before = state.balanceOf(target.userId, asset);
+  if (b.availableAfter !== before.available + released || b.lockedAfter !== before.locked - released) {
+    return `cancelling order ${update.orderId} must move ${released} ${asset} from locked to available `
+      + `(${before.available} / ${before.locked} -> ${before.available + released} / ${before.locked - released}), `
+      + `but the record says ${b.availableAfter} / ${b.lockedAfter}`;
   }
   return null;
 }

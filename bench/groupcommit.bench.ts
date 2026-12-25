@@ -111,10 +111,17 @@ function workload(name: WorkloadName, count: number, seed: number): Req[] {
       case "rejections":
         out.push(place(u, "buy", usdt(100), btc(500_000)));               // always unaffordable
         break;
-      case "duplicates":
-        // One in four is a retry of an earlier key, so cached lookups dominate.
-        out.push(place(u, "buy", usdt(10 + (i % 40)), btc(0.05), `dup-${Math.floor(i / 4)}`));
+      case "duplicates": {
+        // A retry must repeat the SAME scoped key AND the same canonical
+        // command. The first version varied both the user and the price under
+        // a shared key, so those submissions were idempotency CONFLICTS, not
+        // duplicates - the recorded run showed duplicatesServed at 0 and 124
+        // outcomes in an "other" bucket. The key is scoped by user, so the
+        // user is pinned too.
+        const group = Math.floor(i / 4);
+        out.push(place(1, "buy", usdt(10 + (group % 40)), btc(0.05), `dup-${group}`));
         break;
+      }
     }
   }
   return out;
@@ -143,12 +150,41 @@ export async function measure(
     samples.length = 0;
     const bytesBefore = x.walBytes;
     const before = x.stats;
+    // Funding ran through the same consumer, so its flushes are in the batch
+    // statistics. Subtracting the baseline keeps the reported distribution to
+    // the measured workload; without this, sixteen setup credits appeared as
+    // sixteen batches of one.
+    const batchBefore = x.batchStats();
 
-    const counts: Record<string, number> = { accepted: 0, rejected: 0, trades: 0, other: 0 };
+    const counts: Record<string, number> = {
+      accepted: 0, rejected: 0, trades: 0, duplicateAccepted: 0, duplicateRejected: 0, conflicts: 0,
+    };
     const tally = (r: SubmissionOutcome): void => {
-      if (r.status === "accepted") { counts["accepted"] = (counts["accepted"] ?? 0) + 1; counts["trades"] = (counts["trades"] ?? 0) + r.transaction.trades.length; }
-      else if (r.status === "rejected") counts["rejected"] = (counts["rejected"] ?? 0) + 1;
-      else counts["other"] = (counts["other"] ?? 0) + 1;
+      // A cached retry returns the ORIGINAL outcome, trades and all. Counting
+      // it as accepted inflated both the accepted rate and the trade rate by
+      // the duplicate rate of the workload - the retry executed nothing and
+      // appended nothing.
+      if (r.duplicate) {
+        counts[r.status === "accepted" ? "duplicateAccepted" : "duplicateRejected"] =
+          (counts[r.status === "accepted" ? "duplicateAccepted" : "duplicateRejected"] ?? 0) + 1;
+        return;
+      }
+      if (r.status === "accepted") {
+        counts["accepted"] = (counts["accepted"] ?? 0) + 1;
+        counts["trades"] = (counts["trades"] ?? 0) + r.transaction.trades.length;
+      } else if (r.status === "rejected") {
+        counts["rejected"] = (counts["rejected"] ?? 0) + 1;
+      } else if (r.status === "idempotency-conflict") {
+        counts["conflicts"] = (counts["conflicts"] ?? 0) + 1;
+      } else {
+        // An internal failure, a durability failure or a refusal is not a
+        // performance datum. It invalidates the run rather than quietly
+        // joining an "other" bucket that nobody reads.
+        throw new Error(
+          `${mode}/${workloadName}/${submission}: unexpected outcome ${r.status}`
+          + `${"code" in r ? ` (${String(r.code)})` : ""} - this run is invalid`,
+        );
+      }
     };
 
     let timerFirings = 0;
@@ -178,26 +214,48 @@ export async function measure(
     clearInterval(ticker);
 
     const after = x.stats;
-    const bs = x.batchStats();
+    const bsAfter = x.batchStats();
+    const bs = {
+      flushes: bsAfter.flushes - batchBefore.flushes,
+      decisionsSynchronised: bsAfter.decisionsSynchronised - batchBefore.decisionsSynchronised,
+      flushesBySizeTrigger: bsAfter.flushesBySizeTrigger - batchBefore.flushesBySizeTrigger,
+      flushesByQueueEmpty: bsAfter.flushesByQueueEmpty - batchBefore.flushesByQueueEmpty,
+      flushesByAge: bsAfter.flushesByAge - batchBefore.flushesByAge,
+      flushesByShutdown: bsAfter.flushesByShutdown - batchBefore.flushesByShutdown,
+      readsRefusedWhileSpeculative: bsAfter.readsRefusedWhileSpeculative - batchBefore.readsRefusedWhileSpeculative,
+      // The histogram is cumulative; the setup contribution is removed per size.
+      sizeHistogram: Object.fromEntries(
+        Object.entries(bsAfter.sizeHistogram)
+          .map(([size, count]) => [size, count - (batchBefore.sizeHistogram[size] ?? 0)])
+          .filter(([, count]) => (count as number) > 0),
+      ) as Readonly<Record<string, number>>,
+    };
     const bytes = x.walBytes - bytesBefore;
     const invariants = x.checkInvariants();
     if (invariants.length > 0) throw new Error(`${mode}/${workloadName}: invariants broken: ${invariants.join(", ")}`);
 
     const per = (n: number): number => (ms === 0 ? 0 : (n * 1000) / ms);
+    // Three distinct things, never conflated: commands the engine actually
+    // executed, decisions made durable, and retries served from the registry.
     const accepted = counts["accepted"] ?? 0;
     const rejected = counts["rejected"] ?? 0;
     const duplicates = after.duplicatesServed - before.duplicatesServed;
+    const durableDecisions = accepted + rejected;      // one record each; duplicates append none
     return {
       mode, maxBatchSize, workload: workloadName, submission,
       commands: work.length, wallClockMs: ms,
       acceptedTransactionsPerSecond: per(accepted),
       // Every accepted transaction and every business rejection is recorded.
-      // Cached duplicates are NOT: they append nothing.
-      durableDecisionsPerSecond: per(accepted + rejected - duplicates > 0 ? accepted + rejected - duplicates : 0),
+      // Cached duplicates are NOT: they append nothing, so they are reported
+      // on their own rate and never folded into this one.
+      durableDecisionsPerSecond: per(durableDecisions),
       rejectedDecisionsPerSecond: per(rejected),
       tradesPerSecond: per(counts["trades"] ?? 0),
       walBytesPerSecond: per(bytes),
       duplicatesServedPerSecond: per(duplicates),
+      // Measured, not assumed: the per-decision path records one barrier per
+      // decision through the same counters, so this is comparable across modes
+      // rather than being zero for one of them.
       synchronisationsPerSecond: per(bs.flushes),
       meanDecisionsPerSynchronisation: bs.flushes === 0 ? 0 : bs.decisionsSynchronised / bs.flushes,
       achievedBatchSizes: bs.sizeHistogram,

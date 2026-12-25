@@ -148,14 +148,17 @@ Full figures in `docs/BENCHMARKS.md` Part 7. On the mixed pipelined workload:
 
 | configuration | accepted txn/s | mean batch | latency p50 |
 |---|---|---|---|
-| per-decision (Stage D) | 1,815 | — | 199.3 ms |
-| group, max 1 | 1,963 (1.1×) | 1.0 | 157.8 ms |
-| group, max 8 | 4,132 (2.3×) | 6.9 | 70.0 ms |
-| group, max 32 | 13,122 (7.2×) | 19.0 | 25.0 ms |
-| group, max 64 | **16,052 (8.8×)** | 21.5 | 26.6 ms |
+| per-decision (Stage D) | 2,305 | 1.0 | 313.8 ms |
+| group, max 1 | 1,970 (**0.85×**) | 1.0 | 330.9 ms |
+| group, max 8 | 7,111 (3.1×) | 8.0 | 97.0 ms |
+| group, max 32 | 11,641 (5.0×) | 28.0 | 61.3 ms |
+| group, max 64 | **12,185 (5.3×)** | 33.0 | 55.7 ms |
 
-A batch cap of 1 reaches parity with per-decision, which is the sanity check
-this design has to pass.
+**A batch cap of 1 is slower than per-decision**, not equal to it: one barrier
+per decision either way, plus the parking, phase and publication machinery. An
+earlier run reported 1.1× here and 8.8× at the top, but that run counted cached
+retries as fresh executions and excluded the per-decision barrier count
+entirely; the figures above are from the corrected harness.
 
 **Submission shape decides whether batching helps at all.** Sequential
 submission is marginally *slower* under group commit (2,732 against 2,950),

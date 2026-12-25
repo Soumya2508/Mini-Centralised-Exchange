@@ -20,7 +20,15 @@ export type WalFault =
   /** Return 0 from the write - no progress, which must not loop forever. */
   | { readonly kind: "write-zero" }
   /** Throw from fsync, so durability is unknown. */
-  | { readonly kind: "fsync-error" };
+  | { readonly kind: "fsync-error" }
+  /**
+   * Hold fsync open for `ms`, then let it succeed.
+   *
+   * Not a failure: it exists to make the in-flight synchronisation window
+   * observable. The window is normally microseconds wide, which is long enough
+   * for a defect to matter and far too short for a test to reach reliably.
+   */
+  | { readonly kind: "fsync-delay"; readonly ms: number; readonly onEnter?: () => void };
 
 /**
  * One armed fault for the process.

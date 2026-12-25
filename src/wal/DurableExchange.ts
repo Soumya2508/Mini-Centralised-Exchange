@@ -21,7 +21,7 @@ import type { OrderRecord } from "../state/OrderStore.js";
 
 import { Journal, WalRecoveryError, type RecoveredLog } from "./journal.js";
 import { logExists } from "./scanner.js";
-import { checkRecordSemantics } from "./semantics.js";
+import { checkRecordSemantics, checkRejectionSemantics } from "./semantics.js";
 import type { WalRecord } from "./codec.js";
 
 export interface RecoveryReport {
@@ -84,6 +84,9 @@ export class DurableExchange {
       try {
         const engine = new ExchangeEngine(marketInput, initialCounters);
         const bus = CommandBus.adoptRecoveredEngine(engine, { ...options, journal });
+        // Genesis is decision 0 and is already durable, so the boundaries are
+        // its sequence and the offset after its frame - not zero bytes.
+        bus.seedRecoveredWatermarks(0, journal.appendOffset);
         return new DurableExchange(bus, journal, market, {
           created: true, decisionsReplayed: 0, acceptedReplayed: 0, rejectedReplayed: 0,
           idempotencyKeysRestored: 0, repairedTailBytes: 0,
@@ -120,6 +123,11 @@ export class DurableExchange {
       for (const [scoped, seeded] of replay.decisions) {
         bus.seedRecoveredDecision(scoped, seeded.identity, seeded.outcome);
       }
+      // Every boundary is the end of the retained, validated and synchronised
+      // prefix: these records are durable by definition, their effects are
+      // applied, and nothing about them is pending.
+      const lastRecord = recovered.records[recovered.records.length - 1];
+      bus.seedRecoveredWatermarks(lastRecord?.decisionSeq ?? 0, recovered.appendOffset);
 
       // Integrated invariants BEFORE admission: a log that replays without
       // error can still describe an inconsistent exchange, and finding that
@@ -241,6 +249,12 @@ function replayInto(engine: ExchangeEngine, recovered: RecoveredLog): {
       outcome = applyRecorded(engine, record.transaction, record.decisionSeq);
       accepted += 1;
     } else {
+      const problem = checkRejectionSemantics(record);
+      if (problem !== null) {
+        throw new WalRecoveryError(
+          `decision ${record.decisionSeq} is not a coherent recorded rejection: ${problem}`,
+        );
+      }
       // Deliberately NOT re-evaluated against current state: a previously
       // rejected underfunded order must stay rejected under its original key
       // even though later credits have since funded the account.
