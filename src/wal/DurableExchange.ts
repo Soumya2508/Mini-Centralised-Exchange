@@ -8,6 +8,7 @@
  */
 
 import * as fs from "node:fs";
+import { hrtime } from "node:process";
 import * as path from "node:path";
 
 import { createMarket, type Market } from "../domain/units.js";
@@ -32,6 +33,16 @@ import {
 } from "./snapshot.js";
 import type { WalRecord } from "./codec.js";
 
+export interface RecoveryTimings {
+  /** Reading, decoding and validating checkpoint contents, digest excluded. */
+  readonly snapshotLoadNs: number;
+  /** Re-reading the covered WAL prefix to verify the history binding. */
+  readonly digestVerifyNs: number;
+  /** Streaming and semantically validating the decisions after the checkpoint. */
+  readonly tailReplayNs: number;
+  readonly totalNs: number;
+}
+
 export interface RecoveryReport {
   /** True when the directory held no log and genesis was written. */
   readonly created: boolean;
@@ -43,10 +54,45 @@ export interface RecoveryReport {
   readonly countersAfterRecovery: Counters;
   readonly invariantFailures: readonly string[];
   readonly durationMs: number;
+  /**
+   * Where startup time went. Reported because recovery cost is NOT constant
+   * in total history: verifying the prefix digest reads every byte the
+   * checkpoint covers, so it grows with the log even when the number of
+   * replayed decisions does not.
+   */
+  readonly timings: RecoveryTimings;
   /** The snapshot generation used, or null for a full replay. */
   readonly snapshotUsed: number | null;
   /** Generations that were discovered but refused, with the reason. */
   readonly snapshotsRejected: readonly string[];
+}
+
+/**
+ * What one checkpoint cost, broken down by phase.
+ *
+ * The phases are reported separately because which one dominates is a
+ * measurement, not an assumption: capturing and serializing state scales with
+ * the number of accounts and resting orders, digesting the covered prefix
+ * scales with the length of history behind it, and the file work includes two
+ * fsyncs. `pauseNs` is the part during which no decision could execute.
+ */
+export interface SnapshotTimings {
+  readonly captureNs: number;
+  readonly digestNs: number;
+  readonly pauseNs: number;
+  readonly serializeAndWriteNs: number;
+  readonly pruneNs: number;
+  readonly totalNs: number;
+}
+
+export interface SnapshotOutcome {
+  readonly decisionSeq: number;
+  readonly bytes: number;
+  readonly pauseMs: number;
+  readonly timings: SnapshotTimings;
+  readonly accounts: number;
+  readonly orders: number;
+  readonly retainedDecisions: number;
 }
 
 export interface DurableOptions extends Omit<BusOptions, "journal"> {
@@ -101,6 +147,7 @@ export class DurableExchange {
    */
   public static open(directory: string, marketInput: unknown, options: DurableOptions = {}): DurableExchange {
     const startedAt = Date.now();
+    const startedNs = hrtime.bigint();
     const market = createMarket(marketInput);
     const initialCounters = options.initialCounters ?? GENESIS_COUNTERS;
     const snapshotInterval = options.snapshotInterval ?? 0;
@@ -119,6 +166,10 @@ export class DurableExchange {
           idempotencyKeysRestored: 0, repairedTailBytes: 0,
           countersAfterRecovery: initialCounters, invariantFailures: [],
           durationMs: Date.now() - startedAt,
+          timings: {
+            snapshotLoadNs: 0, digestVerifyNs: 0, tailReplayNs: 0,
+            totalNs: Number(hrtime.bigint() - startedNs),
+          },
           snapshotUsed: null, snapshotsRejected: [],
         });
         fresh.#snapshotInterval = snapshotInterval;
@@ -137,31 +188,49 @@ export class DurableExchange {
     const rejectedSnapshots: string[] = [];
     let accepted = 0;
     let rejected = 0;
+    let usedOffset = 0;
+    let snapshotLoadNs = 0n;
+    let digestVerifyNs = 0n;
+    let replayStartedAt = 0n;
+    let replayNs = 0n;
 
     const opened = Journal.openStreaming(directory, market, () => {
       // Try each completed generation, newest first. An unusable one falls
       // back to an older snapshot and finally to full replay, because the WAL
       // is authoritative and a checkpoint is only an optimisation.
       for (const candidate of listSnapshots(directory)) {
+        const loadStarted = hrtime.bigint();
         try {
           const contents = decodeSnapshot(fs.readFileSync(candidate.path));
+          // Verifying the covered prefix reads history back, so it is timed
+          // apart from loading and validating the checkpoint itself.
+          const digestStarted = hrtime.bigint();
           assertSnapshotUsable(directory, contents, market, candidate);
+          const digestEnded = hrtime.bigint();
+          digestVerifyNs += digestEnded - digestStarted;
           engine = ExchangeEngine.restore(marketInput, contents.state);
           seeded = seedFromSnapshot(contents);
           usedSnapshot = candidate;
+          usedOffset = contents.walOffset;
+          // Everything but the digest: read, decode, validate, restore.
+          snapshotLoadNs += (hrtime.bigint() - loadStarted) - (digestEnded - digestStarted);
           break;
         } catch (error) {
           // A bad checkpoint is not a bad log. It is recorded and skipped.
+          snapshotLoadNs += hrtime.bigint() - loadStarted;
           rejectedSnapshots.push(`${path.basename(candidate.path)}: ${error instanceof Error ? error.message : String(error)}`);
         }
       }
       if (engine === null) {
         engine = new ExchangeEngine(marketInput, GENESIS_COUNTERS);
       }
+      // The offset was read when the checkpoint was validated; re-reading and
+      // re-decoding the file to recover one field would do the work twice.
       const from = usedSnapshot === null ? { fromOffset: 0, fromDecisionSeq: 1 } : {
-        fromOffset: (decodeSnapshot(fs.readFileSync((usedSnapshot as { path: string }).path))).walOffset,
+        fromOffset: usedOffset,
         fromDecisionSeq: (usedSnapshot as { decisionSeq: number }).decisionSeq + 1,
       };
+      replayStartedAt = hrtime.bigint();
       return {
         ...from,
         visit: (record): void => {
@@ -196,6 +265,10 @@ export class DurableExchange {
         },
       };
     });
+
+    // Streaming happened inside openStreaming; replayStartedAt was taken just
+    // before the visitor was handed over.
+    replayNs = replayStartedAt === 0n ? 0n : hrtime.bigint() - replayStartedAt;
 
     const journal = opened.journal;
     try {
@@ -233,6 +306,12 @@ export class DurableExchange {
         countersAfterRecovery: built.counters,
         invariantFailures,
         durationMs: Date.now() - startedAt,
+        timings: {
+          snapshotLoadNs: Number(snapshotLoadNs),
+          digestVerifyNs: Number(digestVerifyNs),
+          tailReplayNs: Number(replayNs),
+          totalNs: Number(hrtime.bigint() - startedNs),
+        },
         snapshotUsed: usedSnapshot === null ? null : (usedSnapshot as { decisionSeq: number }).decisionSeq,
         snapshotsRejected: rejectedSnapshots,
       });
@@ -287,7 +366,7 @@ export class DurableExchange {
    * pause, and is deliberately not built - the pause is measured instead, and
    * only evidence that it matters would justify the complexity.
    */
-  public async snapshot(): Promise<{ decisionSeq: number; bytes: number; pauseMs: number } | null> {
+  public async snapshot(): Promise<SnapshotOutcome | null> {
     if (this.#closed || this.#shutdown !== null) return null;
     if (this.#bus.poisoned) return null;
 
@@ -303,7 +382,9 @@ export class DurableExchange {
       return null;
     }
 
-    const startedAt = Date.now();
+    const startedAt = hrtime.bigint();
+    let captureNs = 0n;
+    let digestNs = 0n;
     let contents: SnapshotContents;
     try {
       // One coherent read, not independently timed reads while mutations
@@ -321,12 +402,23 @@ export class DurableExchange {
         const total = this.#bus.supplyOf(asset);
         if (total !== 0n) supply.push({ asset, supply: total });
       }
+      const orders = this.#bus.allOrders();
+      const counters = this.#bus.counters();
+      const decisions = this.#bus.retainedDecisions();
+      captureNs = hrtime.bigint() - startedAt;
+
+      // Digesting the covered prefix reads the log back, so it is measured
+      // separately rather than folded into "writing the snapshot".
+      const digestStarted = hrtime.bigint();
+      const digest = walPrefixDigest(this.#journal.directory, marks.durableOffset);
+      digestNs = hrtime.bigint() - digestStarted;
+
       contents = {
         schema: 1, market: this.market,
         decisionSeq: marks.durableSeq, walOffset: marks.durableOffset,
-        walPrefixDigest: walPrefixDigest(this.#journal.directory, marks.durableOffset),
-        state: { accounts, supply, orders: this.#bus.allOrders(), counters: this.#bus.counters() },
-        decisions: this.#bus.retainedDecisions(),
+        walPrefixDigest: digest,
+        state: { accounts, supply, orders, counters },
+        decisions,
       };
     } catch (error) {
       // An optional checkpoint failure. The exchange is untouched.
@@ -334,13 +426,34 @@ export class DurableExchange {
       return null;
     }
     reachCrash("snapshotCaptured");
-    const pauseMs = Date.now() - startedAt;
+    // The mutation pause ends here: everything after this point is file work
+    // on an already-captured value, during which the consumer could run.
+    const pauseNs = hrtime.bigint() - startedAt;
 
     try {
+      const publishStarted = hrtime.bigint();
       const published = publishSnapshot(this.#journal.directory, contents);
+      const publishNs = hrtime.bigint() - publishStarted;
       this.#lastSnapshotSeq = contents.decisionSeq;
+      const pruneStarted = hrtime.bigint();
       pruneSnapshots(this.#journal.directory, this.#keepSnapshots);
-      return { decisionSeq: contents.decisionSeq, bytes: published.bytes, pauseMs };
+      const pruneNs = hrtime.bigint() - pruneStarted;
+      return {
+        decisionSeq: contents.decisionSeq,
+        bytes: published.bytes,
+        pauseMs: Number(pauseNs / 1_000_000n),
+        timings: {
+          captureNs: Number(captureNs),
+          digestNs: Number(digestNs),
+          pauseNs: Number(pauseNs),
+          serializeAndWriteNs: Number(publishNs),
+          pruneNs: Number(pruneNs),
+          totalNs: Number(hrtime.bigint() - startedAt),
+        },
+        accounts: contents.state.accounts.length,
+        orders: contents.state.orders.length,
+        retainedDecisions: contents.decisions.length,
+      };
     } catch (error) {
       this.#snapshotFailures.push(error instanceof Error ? error.message : String(error));
       return null;
@@ -358,7 +471,7 @@ export class DurableExchange {
    * committed boundary, so reaching the threshold is necessary but not
    * sufficient.
    */
-  public async maybeSnapshot(): Promise<{ decisionSeq: number; bytes: number; pauseMs: number } | null> {
+  public async maybeSnapshot(): Promise<SnapshotOutcome | null> {
     if (this.#snapshotInterval <= 0) return null;
     const published = this.#bus.watermarks().publishedSeq;
     if (published - this.#lastSnapshotSeq < this.#snapshotInterval) return null;

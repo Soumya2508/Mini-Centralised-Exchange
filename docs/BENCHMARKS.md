@@ -1079,3 +1079,123 @@ clock. With a monotonic clock the same workload reaches 10.6 at 1 ms and 26.8 at
 - The proposal's predicted 8,000–20,000 transactions/s was a hypothesis stated
   before measuring, not an acceptance condition. The measured 13,122 at a cap of
   32 falls inside it; had it not, the figure would stand as measured.
+
+---
+
+# Part 8 — Stage F: what a checkpoint costs and what it saves
+
+Commit `a62df30`, Node v22.23.5, 2 vCPU. Raw results in
+`bench/results/snapshot-a62df30-*.json`. Reproduce with `npm run bench:snap`.
+
+Storage, stated before any figure is interpreted:
+`/dev/vda / ext4 rw,relatime,discard,nobarrier,...`, kernel `6.18.44-fc-v5705`.
+**`nobarrier` means fsync issues no device cache flush**, so every fsync cost
+below is a floor, not a power-loss-safe figure. Nothing here demonstrates
+durability against power loss.
+
+## 8.1 Where the time in one checkpoint goes
+
+History padded to a comparable length so that resting-order count is the
+variable under test.
+
+| resting orders | history | WAL | snapshot | capture | digest | write+fsync | mutation pause | total |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 0 | 501 | 137 KiB | 0.4 KiB | 44 µs | 192 µs | 1,521 µs | 245 µs | 1,839 µs |
+| 100 | 601 | 223 KiB | 15 KiB | 116 µs | 385 µs | 1,549 µs | 510 µs | 2,139 µs |
+| 1,000 | 1,501 | 1,002 KiB | 151 KiB | 246 µs | 799 µs | 3,469 µs | 1,057 µs | 4,667 µs |
+| 5,000 | 5,501 | 4,491 KiB | 756 KiB | 1,266 µs | 2,416 µs | 9,701 µs | 3,695 µs | 13,549 µs |
+| 20,000 | 20,501 | 17,695 KiB | 3,047 KiB | 9,000 µs | 15,946 µs | 58,565 µs | 24,953 µs | 83,630 µs |
+
+**The file work is not fsync-dominated.** The empty-state row isolates the
+fixed cost: a 0.4 KiB checkpoint still costs 1,521 µs of write-plus-fsync,
+which is the two-fsync floor. At 20,000 resting orders the same phase costs
+58,565 µs for a 3 MiB file — 38× the floor. So the phase is dominated by
+**volume**, not by synchronisation, and the fsync count being constant is
+exactly why it stops mattering as state grows. The reported `write+fsync`
+figure bundles serialization with both fsyncs and does not separate them; the
+floor row is what licenses the claim, not a decomposition.
+
+**The mutation pause grows with state.** It reaches **25 ms at 20,000 resting
+orders**, during which no decision executes. At the state sizes this exchange
+is built for that is acceptable; at ten times the state it would not be, and
+background copy-on-write capture would be the answer. That is explicitly out of
+scope for this stage.
+
+## 8.2 Recovery against history length
+
+The checkpoint is taken a **fixed 200 decisions from the end**, so the replayed
+tail is constant and anything that still grows is growing with total history.
+
+| history | WAL | checkpoint | replayed | load | digest check | tail replay | startup |
+|---:|---:|:--|---:|---:|---:|---:|---:|
+| 2,001 | 666 KiB | no | 2,001 | — | — | 43,950 µs | 47.7 ms |
+| 2,201 | 721 KiB | yes | 200 | 3,123 µs | 520 µs | 2,236 µs | **8.6 ms** |
+| 8,001 | 2,313 KiB | no | 8,001 | — | — | 61,095 µs | 63.1 ms |
+| 8,201 | 2,368 KiB | yes | 200 | 2,657 µs | 1,427 µs | 2,707 µs | **9.7 ms** |
+| 20,001 | 5,615 KiB | no | 20,001 | — | — | 132,462 µs | 134.4 ms |
+| 20,201 | 5,670 KiB | yes | 200 | 2,651 µs | 3,361 µs | 5,479 µs | **14.5 ms** |
+
+**Recovery is NOT constant in total history.** With the replayed tail pinned at
+200 decisions, digest verification still grows 520 → 1,427 → 3,361 µs as
+history grows 2k → 8k → 20k, because verifying the history binding re-reads
+every byte the checkpoint covers. Total startup grows with it: 8.6 → 9.7 →
+14.5 ms. The checkpoint converts recovery from *replaying* all history to
+*reading* all history, which is far cheaper per byte but still linear.
+
+Speedup against full replay: **5.5× at 2k, 6.5× at 8k, 9.3× at 20k** — the
+benefit grows with history, as expected, and would keep growing until digest
+verification dominates.
+
+No figure here is extrapolated. Nothing in this document claims a
+decisions-per-million-recovery rate; the largest history measured is 20,201
+decisions.
+
+## 8.3 Steady state with and without checkpointing
+
+20,000 commands per run, 3 repeats, interleaved so a mid-run change in machine
+speed does not land on one configuration. Median, with the observed range.
+
+| checkpointing | accepted/s | observed range | p50 | p99 | taken |
+|:--|---:|:--|---:|---:|---:|
+| off | 10,237 | 10,194–11,289 | 11,731 µs | 37,588 µs | 0 |
+| every 5,000 decisions | 10,249 | 9,386–11,575 | 12,102 µs | 32,366 µs | 3 |
+| every 2,000 decisions | 9,802 | 9,559–9,831 | 11,720 µs | 35,100 µs | 9 |
+| every 1,000 decisions | 8,276 | 8,243–8,343 | 12,649 µs | 34,810 µs | 19 |
+
+**Steady state is not unchanged, but only one row demonstrates it.** The ranges
+for *off* and *every 5,000* overlap almost completely, so at that interval this
+measurement shows **no demonstrable effect** — it would be wrong to read 10,249
+versus 10,237 as either a cost or a gain. The *every 1,000* row is different:
+8,243–8,343 does not overlap 10,194–11,289, so the **≈19% throughput cost** at
+that interval is a real effect and not noise. *Every 2,000* sits in between and
+is suggestive rather than established.
+
+An earlier single-run version of this table appeared to show a cost at every
+interval, including one configuration that took **zero** snapshots. That row is
+what exposed the noise floor and is why repeats and ranges are reported here.
+
+## 8.4 Memory during recovery
+
+Peak RSS from the kernel's own high-water mark (`VmHWM` in `/proc/self/status`)
+in a dedicated child process, not a sampled guess. History: 30,001 decisions,
+20,000 resting orders.
+
+| mode | decisions replayed | peak RSS | heap used | scanner buffer |
+|:--|---:|---:|---:|---:|
+| full replay | 30,001 | 128.3 MiB | 28.6 MiB | 8.3 MiB |
+| with checkpoint | 0 | 110.8 MiB | 33.6 MiB | 8.3 MiB |
+
+Two different quantities, deliberately not added together:
+
+- **The scanner buffer is bounded** at one chunk plus one maximum frame
+  (8.3 MiB), independent of log length. A log a thousand times longer scans in
+  the same buffer.
+- **The reconstructed state is not bounded.** It holds every account and
+  resting order the history produced, and it is what the heap figures above
+  mostly are. A checkpoint does not reduce it — note the heap is *higher* with
+  a checkpoint, because restore builds the full state eagerly from the file
+  rather than accumulating it.
+
+So a checkpoint reduces recovery *time* and modestly reduces peak RSS; it does
+**not** reduce the memory the running exchange needs, and nothing in Stage F
+bounds that.

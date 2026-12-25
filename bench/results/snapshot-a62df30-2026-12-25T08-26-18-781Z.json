@@ -1,0 +1,313 @@
+{
+  "stage": "F",
+  "environment": {
+    "commit": "a62df30",
+    "nodeVersion": "v22.23.5",
+    "v8Version": "12.4.254.21-node.57",
+    "platform": "linux",
+    "arch": "x64",
+    "cpuModel": "Intel(R) Xeon(R) Processor @ 2.60GHz",
+    "cpuCount": 2,
+    "totalMemoryGiB": "7.8",
+    "osRelease": "6.18.44-fc-v5705",
+    "capturedAt": "2026-12-25T08:25:43.670Z"
+  },
+  "wallClockSeconds": 35.111,
+  "snapshotCost": [
+    {
+      "restingOrders": 0,
+      "historyDecisions": 501,
+      "walBytes": 140831,
+      "snapshotBytes": 443,
+      "snapshotSeq": 501,
+      "accounts": 1,
+      "retainedDecisions": 0,
+      "captureUs": 43.669,
+      "digestUs": 192.131,
+      "serializeAndWriteUs": 1520.73,
+      "mutationPauseUs": 245.182,
+      "totalUs": 1839.083,
+      "writeShare": 0.8268957953501826
+    },
+    {
+      "restingOrders": 100,
+      "historyDecisions": 601,
+      "walBytes": 228587,
+      "snapshotBytes": 15743,
+      "snapshotSeq": 601,
+      "accounts": 1,
+      "retainedDecisions": 0,
+      "captureUs": 116.43,
+      "digestUs": 384.606,
+      "serializeAndWriteUs": 1548.857,
+      "mutationPauseUs": 509.942,
+      "totalUs": 2138.834,
+      "writeShare": 0.7241595186910251
+    },
+    {
+      "restingOrders": 1000,
+      "historyDecisions": 1501,
+      "walBytes": 1025867,
+      "snapshotBytes": 154351,
+      "snapshotSeq": 1501,
+      "accounts": 1,
+      "retainedDecisions": 0,
+      "captureUs": 246.028,
+      "digestUs": 799.394,
+      "serializeAndWriteUs": 3469.457,
+      "mutationPauseUs": 1056.873,
+      "totalUs": 4667.144,
+      "writeShare": 0.7433790343730555
+    },
+    {
+      "restingOrders": 5000,
+      "historyDecisions": 5501,
+      "walBytes": 4599285,
+      "snapshotBytes": 774352,
+      "snapshotSeq": 5501,
+      "accounts": 1,
+      "retainedDecisions": 0,
+      "captureUs": 1266.121,
+      "digestUs": 2416.113,
+      "serializeAndWriteUs": 9701.467,
+      "mutationPauseUs": 3694.532,
+      "totalUs": 13548.565,
+      "writeShare": 0.7160512570888504
+    },
+    {
+      "restingOrders": 20000,
+      "historyDecisions": 20501,
+      "walBytes": 18119620,
+      "snapshotBytes": 3120358,
+      "snapshotSeq": 20501,
+      "accounts": 1,
+      "retainedDecisions": 0,
+      "captureUs": 8999.622,
+      "digestUs": 15946.341,
+      "serializeAndWriteUs": 58564.998,
+      "mutationPauseUs": 24952.606,
+      "totalUs": 83630.11,
+      "writeShare": 0.7002860333437323
+    }
+  ],
+  "recovery": [
+    {
+      "historyDecisions": 2001,
+      "walBytes": 682089,
+      "withSnapshot": false,
+      "decisionsReplayed": 2001,
+      "snapshotLoadUs": 0,
+      "digestVerifyUs": 0,
+      "tailReplayUs": 43949.751,
+      "totalStartupUs": 47743.286
+    },
+    {
+      "historyDecisions": 2201,
+      "walBytes": 738289,
+      "withSnapshot": true,
+      "decisionsReplayed": 200,
+      "snapshotLoadUs": 3122.886,
+      "digestVerifyUs": 520.068,
+      "tailReplayUs": 2236.096,
+      "totalStartupUs": 8574.938
+    },
+    {
+      "historyDecisions": 8001,
+      "walBytes": 2368089,
+      "withSnapshot": false,
+      "decisionsReplayed": 8001,
+      "snapshotLoadUs": 0,
+      "digestVerifyUs": 0,
+      "tailReplayUs": 61095.109,
+      "totalStartupUs": 63111.734
+    },
+    {
+      "historyDecisions": 8201,
+      "walBytes": 2424289,
+      "withSnapshot": true,
+      "decisionsReplayed": 200,
+      "snapshotLoadUs": 2657.099,
+      "digestVerifyUs": 1427.489,
+      "tailReplayUs": 2706.527,
+      "totalStartupUs": 9713.855
+    },
+    {
+      "historyDecisions": 20001,
+      "walBytes": 5750091,
+      "withSnapshot": false,
+      "decisionsReplayed": 20001,
+      "snapshotLoadUs": 0,
+      "digestVerifyUs": 0,
+      "tailReplayUs": 132461.59,
+      "totalStartupUs": 134350.556
+    },
+    {
+      "historyDecisions": 20201,
+      "walBytes": 5806491,
+      "withSnapshot": true,
+      "decisionsReplayed": 200,
+      "snapshotLoadUs": 2651.332,
+      "digestVerifyUs": 3360.879,
+      "tailReplayUs": 5478.725,
+      "totalStartupUs": 14474.71
+    }
+  ],
+  "steadyState": [
+    {
+      "snapshotEvery": null,
+      "commands": 20000,
+      "acceptedPerSecond": 10193.557933462427,
+      "p50Us": 12045.02,
+      "p99Us": 37588.223,
+      "maxUs": 44177.2,
+      "snapshotsTaken": 0,
+      "walBytes": 17978620,
+      "snapshotBytes": 0
+    },
+    {
+      "snapshotEvery": 5000,
+      "commands": 20000,
+      "acceptedPerSecond": 10248.956075027641,
+      "p50Us": 12101.581,
+      "p99Us": 32365.747,
+      "maxUs": 36953.198,
+      "snapshotsTaken": 3,
+      "walBytes": 17978620,
+      "snapshotBytes": 3979914
+    },
+    {
+      "snapshotEvery": 2000,
+      "commands": 20000,
+      "acceptedPerSecond": 9830.57862341927,
+      "p50Us": 11719.701,
+      "p99Us": 38288.172,
+      "maxUs": 46690.977,
+      "snapshotsTaken": 9,
+      "walBytes": 17978620,
+      "snapshotBytes": 5426826
+    },
+    {
+      "snapshotEvery": 1000,
+      "commands": 20000,
+      "acceptedPerSecond": 8342.855023342907,
+      "p50Us": 11780.821,
+      "p99Us": 36138.714,
+      "maxUs": 42506.118,
+      "snapshotsTaken": 19,
+      "walBytes": 17978620,
+      "snapshotBytes": 5909132
+    },
+    {
+      "snapshotEvery": null,
+      "commands": 20000,
+      "acceptedPerSecond": 11289.47407651975,
+      "p50Us": 11338.64,
+      "p99Us": 32665.423,
+      "maxUs": 49492.451,
+      "snapshotsTaken": 0,
+      "walBytes": 17978620,
+      "snapshotBytes": 0
+    },
+    {
+      "snapshotEvery": 5000,
+      "commands": 20000,
+      "acceptedPerSecond": 9385.89895279348,
+      "p50Us": 12667.861,
+      "p99Us": 52253.08,
+      "maxUs": 86521.812,
+      "snapshotsTaken": 3,
+      "walBytes": 17978620,
+      "snapshotBytes": 3979914
+    },
+    {
+      "snapshotEvery": 2000,
+      "commands": 20000,
+      "acceptedPerSecond": 9559.06449620734,
+      "p50Us": 11835.967,
+      "p99Us": 35100.107,
+      "maxUs": 41851.992,
+      "snapshotsTaken": 9,
+      "walBytes": 17978620,
+      "snapshotBytes": 5426826
+    },
+    {
+      "snapshotEvery": 1000,
+      "commands": 20000,
+      "acceptedPerSecond": 8243.04772617144,
+      "p50Us": 12651.898,
+      "p99Us": 32705.848,
+      "maxUs": 44977.632,
+      "snapshotsTaken": 19,
+      "walBytes": 17978620,
+      "snapshotBytes": 5909132
+    },
+    {
+      "snapshotEvery": null,
+      "commands": 20000,
+      "acceptedPerSecond": 10237.006315424685,
+      "p50Us": 11730.923,
+      "p99Us": 63720.354,
+      "maxUs": 101024.564,
+      "snapshotsTaken": 0,
+      "walBytes": 17978620,
+      "snapshotBytes": 0
+    },
+    {
+      "snapshotEvery": 5000,
+      "commands": 20000,
+      "acceptedPerSecond": 11575.428258506712,
+      "p50Us": 10691.237,
+      "p99Us": 29282.679,
+      "maxUs": 35861.17,
+      "snapshotsTaken": 3,
+      "walBytes": 17978620,
+      "snapshotBytes": 3979914
+    },
+    {
+      "snapshotEvery": 2000,
+      "commands": 20000,
+      "acceptedPerSecond": 9802.263448494703,
+      "p50Us": 11370.311,
+      "p99Us": 31743.266,
+      "maxUs": 39792.961,
+      "snapshotsTaken": 9,
+      "walBytes": 17978620,
+      "snapshotBytes": 5426826
+    },
+    {
+      "snapshotEvery": 1000,
+      "commands": 20000,
+      "acceptedPerSecond": 8276.452561320746,
+      "p50Us": 12648.975,
+      "p99Us": 34810.081,
+      "maxUs": 43998.798,
+      "snapshotsTaken": 19,
+      "walBytes": 17978620,
+      "snapshotBytes": 5909132
+    }
+  ],
+  "memory": {
+    "fullReplay": {
+      "decisionsReplayed": 30001,
+      "snapshotUsed": null,
+      "idempotencyKeysRestored": 0,
+      "peakRssBytes": 134483968,
+      "heapUsedBytes": 29950056,
+      "scannerBufferBytes": 8650772,
+      "startupMs": 1438
+    },
+    "withSnapshot": {
+      "decisionsReplayed": 0,
+      "snapshotUsed": 30001,
+      "idempotencyKeysRestored": 0,
+      "peakRssBytes": 116187136,
+      "heapUsedBytes": 35238840,
+      "scannerBufferBytes": 8650772,
+      "startupMs": 331
+    }
+  },
+  "storage": {
+    "mount": "/dev/vda / ext4 rw,relatime,discard,nobarrier,no_prefetch_block_bitmaps,resv_strict,resuid=65534,resgid=65534 0 0",
+    "kernel": "6.18.44-fc-v5705"
+  }
+}
