@@ -17,7 +17,8 @@ import type { AuthorityDomain } from "../queue/identity.js";
 import { decodeRecord, encodeRecord, type WalRecord } from "./codec.js";
 import { MAX_PAYLOAD_BYTES } from "./format.js";
 import { WalLock } from "./lock.js";
-import { scanLog, logExists, type ScanOutcome } from "./scanner.js";
+import { scanLog, logExists, logPath, type ScanOutcome } from "./scanner.js";
+import { scanIncrementally } from "./incremental.js";
 import { reachCrash } from "./crashpoints.js";
 import { WalWriter } from "./writer.js";
 
@@ -118,6 +119,44 @@ export class Journal {
    * caller replays `records` into an engine. Separating the two keeps "the log
    * is readable" distinct from "the state is reconstructable".
    */
+  /**
+   * Take ownership and stream the log, applying each record as it is read.
+   *
+   * `fromOffset` and `fromDecisionSeq` come from a snapshot when one is being
+   * used; 0 and 1 mean a full replay from genesis.
+   */
+  public static openStreaming(
+    directory: string, expectedMarket: Market,
+    /**
+     * Chooses where to start, under the lock.
+     *
+     * Ownership is acquired before anything else, so snapshot discovery and
+     * validation happen while this process is the established owner rather
+     * than racing another startup for the same directory.
+     */
+    selectStart: () => { fromOffset: number; fromDecisionSeq: number; visit: (record: WalRecord) => void },
+  ): { journal: Journal; lastDecisionSeq: number; appendOffset: number; repairedTailBytes: number; records: number } {
+    const lock = WalLock.acquire(directory);
+    let writer: WalWriter | null = null;
+    try {
+      if (!logExists(directory)) {
+        throw new WalRecoveryError(`no log at ${directory}; use Journal.create to start one`);
+      }
+      const { fromOffset, fromDecisionSeq, visit } = selectStart();
+      const result = streamLog(directory, expectedMarket, fromOffset, visit, fromDecisionSeq);
+      // Opening synchronises the retained prefix, so a durability failure here
+      // refuses startup rather than exposing state that may not survive.
+      writer = WalWriter.open(directory, result.appendOffset);
+      const journal = new Journal(directory, lock, writer, expectedMarket, result.lastDecisionSeq + 1);
+      writer = null;
+      return { journal, ...result };
+    } catch (error) {
+      if (writer !== null) writer.close();
+      lock.release();
+      throw error;
+    }
+  }
+
   public static open(directory: string, expectedMarket: Market): { journal: Journal; recovered: RecoveredLog } {
     const lock = WalLock.acquire(directory);
     let writer: WalWriter | null = null;
@@ -265,9 +304,86 @@ export class Journal {
 }
 
 /**
+ * Stream a log's records, applying each as it is decoded.
+ *
+ * This is the normal recovery path. Nothing accumulates: each record is handed
+ * to `visit` and dropped, so peak memory is the reconstructed state plus one
+ * chunk plus at most one frame, independent of how long the log is.
+ *
+ * `fromOffset` is a frame boundary - 0 for a full replay, or a snapshot's
+ * recorded offset. When it is non-zero the genesis record is NOT re-read, so
+ * the caller must already know the market from the snapshot it loaded.
+ */
+export function streamLog(
+  directory: string,
+  expectedMarket: Market,
+  fromOffset: number,
+  visit: (record: WalRecord) => void,
+  expectedFirstDecisionSeq: number,
+): { lastDecisionSeq: number; appendOffset: number; repairedTailBytes: number; records: number } {
+  const file = logPath(directory);
+  let market: Market | null = fromOffset === 0 ? null : expectedMarket;
+  let expectedSeq = expectedFirstDecisionSeq;
+  let lastDecisionSeq = expectedFirstDecisionSeq - 1;
+
+  const outcome = scanIncrementally(file, (frame) => {
+    const record = decodeRecord(market, frame.payload, createMarket);
+    if (record.type === "genesis") {
+      if (frame.offset !== 0) {
+        throw new WalRecoveryError(`a second genesis record appears at byte ${frame.offset}`);
+      }
+      assertSameMarket(record.market, expectedMarket, directory);
+      market = record.market;
+      expectedSeq = 1;
+      lastDecisionSeq = 0;
+      visit(record);
+      return;
+    }
+    if (market === null) {
+      throw new WalRecoveryError(`a ${record.type} record appears before the genesis market is known`);
+    }
+    if (record.decisionSeq !== expectedSeq) {
+      throw new WalRecoveryError(
+        `decision sequence is not contiguous: expected ${expectedSeq} at byte ${frame.offset}, found ${record.decisionSeq}`,
+      );
+    }
+    expectedSeq += 1;
+    lastDecisionSeq = record.decisionSeq;
+    visit(record);
+  }, { fromOffset });
+
+  if (outcome.kind === "corrupt") {
+    throw new WalRecoveryError(
+      `the write-ahead log at ${directory} is corrupt and will not be repaired automatically. ${outcome.reason} `
+      + `${outcome.frames} intact record(s) were read before it. The log has NOT been modified.`,
+    );
+  }
+  if (outcome.kind === "stopped") {
+    throw new WalRecoveryError(`the scan stopped unexpectedly at byte ${outcome.offset}`);
+  }
+  // A full replay must have established the market from a genesis record. The
+  // whole-file scanner refused an empty log explicitly; the streaming path saw
+  // zero frames and a clean scan, so this has to be stated rather than implied.
+  if (fromOffset === 0 && market === null) {
+    throw new WalRecoveryError(
+      `the log at ${directory} holds no complete record, not even genesis, so its market is unknown`,
+    );
+  }
+  return {
+    lastDecisionSeq,
+    appendOffset: outcome.appendOffset,
+    repairedTailBytes: outcome.kind === "torn-tail" ? outcome.discardableBytes : 0,
+    records: outcome.frames,
+  };
+}
+
+/**
  * Scan, decode and sequence-check a log without taking ownership.
  *
- * Exported for tooling and tests; `Journal.open` uses it under the lock.
+ * **Tooling and tests only.** This materialises every record in memory, which
+ * is exactly the problem incremental scanning exists to solve, so the normal
+ * recovery path uses `streamLog` instead. It is kept because inspecting a
+ * whole log is genuinely useful when something has gone wrong.
  */
 export function readLog(directory: string, expectedMarket: Market): RecoveredLog {
   const scan = scanLog(directory);

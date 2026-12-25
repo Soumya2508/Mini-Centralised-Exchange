@@ -559,6 +559,75 @@ export class Accounts {
   // ── Inspection ───────────────────────────────────────────────
 
   /** Every account known to exist, sorted. A frozen copy. */
+  /**
+   * Restore balances and supply from a checkpoint. **Empty instance only.**
+   *
+   * A distinct, validated path rather than a replay of credits: replaying
+   * credits would re-issue supply, and setting fields directly from untrusted
+   * input would bypass every bound the class exists to enforce. Each value is
+   * checked here exactly as a staged one would be, and the method refuses to
+   * run over existing state so it can never be used to overwrite a live
+   * exchange.
+   */
+  public restore(
+    accounts: ReadonlyArray<{ readonly userId: UserId; readonly asset: AssetId; readonly available: bigint; readonly locked: bigint }>,
+    supply: ReadonlyArray<{ readonly asset: AssetId; readonly supply: bigint }>,
+  ): void {
+    if (this.#balances.size > 0 || this.#supply.size > 0 || this.#accounts.size > 0) {
+      throw new Error("Accounts.restore may only be called on an empty instance");
+    }
+    const totals = new Map<AssetId, bigint>();
+    for (const row of accounts) {
+      if (!Number.isSafeInteger(row.userId) || row.userId < 1) {
+        throw new Error(`restore: invalid user id ${String(row.userId)}`);
+      }
+      if (row.asset !== this.#market.base && row.asset !== this.#market.quote) {
+        throw new Error(`restore: ${row.asset} is not an asset of this market`);
+      }
+      if (row.available < 0n || row.locked < 0n) {
+        throw new Error(`restore: user ${row.userId} has a negative ${row.asset} balance`);
+      }
+      // A zero row is not a balance. The class never stores one - invariant I1
+      // rejects it - so accepting one here would restore a state the engine
+      // itself considers malformed.
+      if (row.available === 0n && row.locked === 0n) {
+        throw new Error(`restore: user ${row.userId} has a zero ${row.asset} row; zero balances are not stored`);
+      }
+      if (row.available + row.locked > this.#limits.maxBalance) {
+        throw new Error(`restore: user ${row.userId}'s ${row.asset} exceeds the balance ceiling`);
+      }
+      const k = key(row.userId, row.asset);
+      if (this.#balances.has(k)) throw new Error(`restore: user ${row.userId} has two ${row.asset} rows`);
+      // Existence is tracked separately from balances, and the invariants
+      // check both: a balance held by an account the class does not know
+      // about fails I1, and the restore must therefore register it.
+      this.#accounts.add(row.userId);
+      this.#balances.set(k, { available: row.available, locked: row.locked });
+      totals.set(row.asset, (totals.get(row.asset) ?? 0n) + row.available + row.locked);
+    }
+    for (const row of supply) {
+      if (row.asset !== this.#market.base && row.asset !== this.#market.quote) {
+        throw new Error(`restore: ${row.asset} is not an asset of this market`);
+      }
+      if (row.supply < 0n || row.supply > this.#limits.maxSupply) {
+        throw new Error(`restore: ${row.asset} supply ${row.supply} is out of range`);
+      }
+      if (this.#supply.has(row.asset)) throw new Error(`restore: two supply rows for ${row.asset}`);
+      // Conservation at the door: the sum of balances must BE the supply.
+      const held = totals.get(row.asset) ?? 0n;
+      if (held !== row.supply) {
+        throw new Error(`restore: ${row.asset} balances total ${held} but supply is ${row.supply}`);
+      }
+      this.#supply.set(row.asset, row.supply);
+    }
+    for (const [asset, held] of totals) {
+      if (!this.#supply.has(asset)) {
+        throw new Error(`restore: ${asset} balances total ${held} with no supply row`);
+      }
+    }
+    this.#revision++;
+  }
+
   public knownAccounts(): readonly UserId[] {
     return Object.freeze([...this.#accounts].sort((a, b) => a - b));
   }

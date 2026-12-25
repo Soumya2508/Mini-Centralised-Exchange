@@ -565,6 +565,35 @@ export class OrderBook {
    * the same as "cannot fail". The Engine fail-stops on an unexpected error
    * after application begins. No rollback is attempted or claimed.
    */
+  /**
+   * Rebuild the resting book from the store's own order records.
+   *
+   * No separate persistent book representation exists, and none should: the
+   * order records already hold the authoritative price and open quantity, so
+   * a second copy could only disagree with them. Priority is reconstructed
+   * from the order id, which IS the arrival sequence - one counter serves
+   * both, so ascending id is exact price-time order within a level.
+   */
+  public restore(): void {
+    if (this.#nodes.size > 0) {
+      throw new Error("OrderBook.restore may only be called on an empty instance");
+    }
+    const resting = this.#store.all()
+      .filter((o) => o.openQty > 0n)
+      .slice()
+      .sort((a, b) => (a.orderId < b.orderId ? -1 : a.orderId > b.orderId ? 1 : 0));
+    for (const order of resting) {
+      if (order.status !== "OPEN" && order.status !== "PARTIALLY_FILLED") {
+        throw new Error(`restore: order ${order.orderId} is ${order.status} yet has ${order.openQty} open`);
+      }
+      this.#append({
+        kind: "insert", orderId: order.orderId, side: order.side, price: order.price,
+        openBefore: 0n, openAfter: order.openQty,
+      });
+    }
+    this.#revision++;
+  }
+
   public commit(staged: StagedBook): void {
     const internals = stagedInternals.get(staged);
     if (internals === undefined) throw new StaleStagedBookError("not a staged batch produced by this module");

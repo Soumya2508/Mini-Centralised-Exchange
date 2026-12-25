@@ -7,6 +7,9 @@
  * review 14 required before WAL integration.
  */
 
+import * as fs from "node:fs";
+import * as path from "node:path";
+
 import { createMarket, type Market } from "../domain/units.js";
 import { ExchangeEngine } from "../engine/ExchangeEngine.js";
 import type { Counters, ResolvedTransaction } from "../engine/Planner.js";
@@ -19,9 +22,13 @@ import { scopeKey } from "../queue/identity.js";
 import type { BalanceView, UserId } from "../state/Accounts.js";
 import type { OrderRecord } from "../state/OrderStore.js";
 
-import { Journal, WalRecoveryError, type RecoveredLog } from "./journal.js";
+import { Journal, WalRecoveryError } from "./journal.js";
 import { logExists } from "./scanner.js";
 import { checkRecordSemantics, checkRejectionSemantics } from "./semantics.js";
+import {
+  decodeSnapshot, listSnapshots, publishSnapshot, pruneSnapshots, walPrefixDigest,
+  SnapshotError, type SnapshotContents,
+} from "./snapshot.js";
 import type { WalRecord } from "./codec.js";
 
 export interface RecoveryReport {
@@ -35,11 +42,24 @@ export interface RecoveryReport {
   readonly countersAfterRecovery: Counters;
   readonly invariantFailures: readonly string[];
   readonly durationMs: number;
+  /** The snapshot generation used, or null for a full replay. */
+  readonly snapshotUsed: number | null;
+  /** Generations that were discovered but refused, with the reason. */
+  readonly snapshotsRejected: readonly string[];
 }
 
 export interface DurableOptions extends Omit<BusOptions, "journal"> {
   /** Counters for a brand-new log. Defaults to all ones. */
   readonly initialCounters?: Counters;
+  /**
+   * Take a snapshot every N published decisions. 0 disables automatic
+   * snapshots; manual capture is always available.
+   *
+   * A tuning parameter, not a product requirement.
+   */
+  readonly snapshotInterval?: number;
+  /** Completed generations to retain. At least two. */
+  readonly keepSnapshots?: number;
 }
 
 const GENESIS_COUNTERS: Counters = Object.freeze({ nextTransactionSeq: 1, nextOrderId: 1, nextTradeId: 1 });
@@ -48,6 +68,10 @@ const GENESIS_COUNTERS: Counters = Object.freeze({ nextTransactionSeq: 1, nextOr
 
 export class DurableExchange {
   #closed = false;
+  #lastSnapshotSeq = 0;
+  readonly #snapshotFailures: string[] = [];
+  #snapshotInterval = 0;
+  #keepSnapshots = 2;
   #shutdown: Promise<void> | null = null;
 
   /** True once shutdown has finished, not merely begun. */
@@ -78,6 +102,8 @@ export class DurableExchange {
     const startedAt = Date.now();
     const market = createMarket(marketInput);
     const initialCounters = options.initialCounters ?? GENESIS_COUNTERS;
+    const snapshotInterval = options.snapshotInterval ?? 0;
+    const keepSnapshots = Math.max(2, options.keepSnapshots ?? 2);
 
     if (!logExists(directory)) {
       const journal = Journal.create(directory, market, initialCounters);
@@ -87,52 +113,107 @@ export class DurableExchange {
         // Genesis is decision 0 and is already durable, so the boundaries are
         // its sequence and the offset after its frame - not zero bytes.
         bus.seedRecoveredWatermarks(0, journal.appendOffset);
-        return new DurableExchange(bus, journal, market, {
+        const fresh = new DurableExchange(bus, journal, market, {
           created: true, decisionsReplayed: 0, acceptedReplayed: 0, rejectedReplayed: 0,
           idempotencyKeysRestored: 0, repairedTailBytes: 0,
           countersAfterRecovery: initialCounters, invariantFailures: [],
           durationMs: Date.now() - startedAt,
+          snapshotUsed: null, snapshotsRejected: [],
         });
+        fresh.#snapshotInterval = snapshotInterval;
+        fresh.#keepSnapshots = keepSnapshots;
+        return fresh;
       } catch (error) {
         journal.close();
         throw error;
       }
     }
 
-    const { journal, recovered } = Journal.open(directory, market);
-    try {
-      const engine = new ExchangeEngine(marketInput, recovered.genesisCounters);
-      const replay = replayInto(engine, recovered);
-      const bus = CommandBus.adoptRecoveredEngine(engine, { ...options, journal });
+    // ── Ownership first, then snapshot selection, then streaming ──
+    let engine: ExchangeEngine | null = null;
+    let seeded = new Map<string, SeededDecision>();
+    let usedSnapshot: { decisionSeq: number; path: string } | null = null;
+    const rejectedSnapshots: string[] = [];
+    let accepted = 0;
+    let rejected = 0;
 
-      // ── Recovered keys are authoritative, so they must all fit ──
-      //
-      // The registry refuses NEW keys when full and never evicts, which is
-      // right for live traffic. Recovery is different: these decisions have
-      // already been made and acknowledged, so dropping any of them would
-      // silently re-enable a duplicate execution. If the configured capacity
-      // cannot hold them, startup refuses and says what to raise.
+    const opened = Journal.openStreaming(directory, market, () => {
+      // Try each completed generation, newest first. An unusable one falls
+      // back to an older snapshot and finally to full replay, because the WAL
+      // is authoritative and a checkpoint is only an optimisation.
+      for (const candidate of listSnapshots(directory)) {
+        try {
+          const contents = decodeSnapshot(fs.readFileSync(candidate.path));
+          assertSnapshotUsable(directory, contents, market, candidate);
+          engine = ExchangeEngine.restore(marketInput, contents.state);
+          seeded = seedFromSnapshot(contents);
+          usedSnapshot = candidate;
+          break;
+        } catch (error) {
+          // A bad checkpoint is not a bad log. It is recorded and skipped.
+          rejectedSnapshots.push(`${path.basename(candidate.path)}: ${error instanceof Error ? error.message : String(error)}`);
+        }
+      }
+      if (engine === null) {
+        engine = new ExchangeEngine(marketInput, GENESIS_COUNTERS);
+      }
+      const from = usedSnapshot === null ? { fromOffset: 0, fromDecisionSeq: 1 } : {
+        fromOffset: (decodeSnapshot(fs.readFileSync((usedSnapshot as { path: string }).path))).walOffset,
+        fromDecisionSeq: (usedSnapshot as { decisionSeq: number }).decisionSeq + 1,
+      };
+      return {
+        ...from,
+        visit: (record): void => {
+          if (record.type === "genesis") return;      // the market is already established
+          const target = engine as ExchangeEngine;
+          if (record.type === "accepted") {
+            const problem = checkRecordSemantics(market, record, target);
+            if (problem !== null) {
+              throw new WalRecoveryError(
+                `decision ${record.decisionSeq} (transaction ${record.transaction.transactionSeq}) is not a coherent `
+                + `recorded result: ${problem}. A checksum proves the bytes are the ones written, not that they `
+                + "describe anything this engine could have produced.",
+              );
+            }
+            const outcome = applyRecorded(target, record.transaction, record.decisionSeq);
+            accepted += 1;
+            if (record.idempotencyKey !== null) {
+              addDecision(seeded, scopeKey(record.domain, record.userId, record.idempotencyKey), record.identity, outcome, record.decisionSeq);
+            }
+          } else {
+            const problem = checkRejectionSemantics(record);
+            if (problem !== null) {
+              throw new WalRecoveryError(`decision ${record.decisionSeq} is not a coherent recorded rejection: ${problem}`);
+            }
+            rejected += 1;
+            if (record.idempotencyKey !== null) {
+              addDecision(seeded, scopeKey(record.domain, record.userId, record.idempotencyKey), record.identity, Object.freeze({
+                status: "rejected" as const, code: record.rejection.code, message: record.rejection.message, duplicate: false,
+              }), record.decisionSeq);
+            }
+          }
+        },
+      };
+    });
+
+    const journal = opened.journal;
+    try {
+      const built = engine as unknown as ExchangeEngine;
+      const bus = CommandBus.adoptRecoveredEngine(built, { ...options, journal });
       const capacity = options.idempotencyCapacity ?? DEFAULT_IDEMPOTENCY_CAPACITY;
-      if (replay.decisions.size > capacity) {
+      if (seeded.size > capacity) {
         throw new WalRecoveryError(
-          `the log holds ${replay.decisions.size} idempotency decisions but the registry is configured for `
+          `the log and snapshot hold ${seeded.size} idempotency decisions but the registry is configured for `
           + `${capacity}. Dropping any of them would allow a recovered decision to execute a second time, so `
           + "startup is refused; raise idempotencyCapacity to at least the number of retained decisions.",
         );
       }
-      for (const [scoped, seeded] of replay.decisions) {
-        bus.seedRecoveredDecision(scoped, seeded.identity, seeded.outcome);
+      for (const [scoped, entry] of seeded) {
+        bus.seedRecoveredDecision(scoped, entry.identity, entry.outcome);
       }
-      // Every boundary is the end of the retained, validated and synchronised
-      // prefix: these records are durable by definition, their effects are
-      // applied, and nothing about them is pending.
-      const lastRecord = recovered.records[recovered.records.length - 1];
-      bus.seedRecoveredWatermarks(lastRecord?.decisionSeq ?? 0, recovered.appendOffset);
+      bus.seedRecoveredWatermarks(opened.lastDecisionSeq, opened.appendOffset);
 
-      // Integrated invariants BEFORE admission: a log that replays without
-      // error can still describe an inconsistent exchange, and finding that
-      // out after accepting orders would be too late.
-      const invariantFailures = engine.checkInvariants();
+      const invariantFailures = built.checkInvariants();
       if (invariantFailures.length > 0) {
         throw new WalRecoveryError(
           `the log at ${directory} replayed completely but the resulting state fails `
@@ -141,17 +222,23 @@ export class DurableExchange {
         );
       }
 
-      return new DurableExchange(bus, journal, market, {
+      const recoveredExchange = new DurableExchange(bus, journal, market, {
         created: false,
-        decisionsReplayed: recovered.records.length - 1,
-        acceptedReplayed: replay.accepted,
-        rejectedReplayed: replay.rejected,
-        idempotencyKeysRestored: replay.decisions.size,
-        repairedTailBytes: recovered.repairedTailBytes,
-        countersAfterRecovery: engine.counters,
+        decisionsReplayed: opened.records - (usedSnapshot === null ? 1 : 0),
+        acceptedReplayed: accepted,
+        rejectedReplayed: rejected,
+        idempotencyKeysRestored: seeded.size,
+        repairedTailBytes: opened.repairedTailBytes,
+        countersAfterRecovery: built.counters,
         invariantFailures,
         durationMs: Date.now() - startedAt,
+        snapshotUsed: usedSnapshot === null ? null : (usedSnapshot as { decisionSeq: number }).decisionSeq,
+        snapshotsRejected: rejectedSnapshots,
       });
+      recoveredExchange.#snapshotInterval = snapshotInterval;
+      recoveredExchange.#keepSnapshots = keepSnapshots;
+      recoveredExchange.#lastSnapshotSeq = usedSnapshot === null ? 0 : (usedSnapshot as { decisionSeq: number }).decisionSeq;
+      return recoveredExchange;
     } catch (error) {
       journal.close();
       throw error;
@@ -189,6 +276,93 @@ export class DurableExchange {
    * saw "already closed" and returned while the first was still draining -
    * and could then observe a half-shut exchange it believed was shut.
    */
+  /**
+   * Capture and publish a snapshot. Returns null when the exchange is not at a
+   * committed boundary, rather than snapshotting speculative state.
+   *
+   * Capture happens through the consumer's own ownership boundary: mutation is
+   * paused for the duration by draining to a committed boundary and taking the
+   * state in one go. A background copy-on-write checkpoint would avoid the
+   * pause, and is deliberately not built - the pause is measured instead, and
+   * only evidence that it matters would justify the complexity.
+   */
+  public async snapshot(): Promise<{ decisionSeq: number; bytes: number; pauseMs: number } | null> {
+    if (this.#closed || this.#shutdown !== null) return null;
+    if (this.#bus.poisoned) return null;
+
+    // Drain to a committed boundary. A counter threshold is not a reason to
+    // snapshot while speculative state exists.
+    for (let i = 0; i < 1_000; i++) {
+      const w = this.#bus.watermarks();
+      if (w.speculativeDecisions === 0 && w.publishedSeq === w.durableSeq && w.publishedSeq === w.appliedSeq) break;
+      await new Promise<void>((r) => setImmediate(r));
+    }
+    const marks = this.#bus.watermarks();
+    if (marks.speculativeDecisions !== 0 || marks.publishedSeq !== marks.durableSeq || marks.publishedSeq !== marks.appliedSeq) {
+      return null;
+    }
+
+    const startedAt = Date.now();
+    let contents: SnapshotContents;
+    try {
+      // One coherent read, not independently timed reads while mutations
+      // continue: nothing can execute between these calls because this is the
+      // same turn the consumer is idle in.
+      const accounts: Array<{ userId: UserId; asset: string; available: bigint; locked: bigint }> = [];
+      for (const userId of this.#bus.knownAccounts()) {
+        for (const asset of [this.market.base, this.market.quote]) {
+          const b = this.#bus.balanceOf(userId, asset);
+          if (b.available !== 0n || b.locked !== 0n) accounts.push({ userId, asset, available: b.available, locked: b.locked });
+        }
+      }
+      const supply: Array<{ asset: string; supply: bigint }> = [];
+      for (const asset of [this.market.base, this.market.quote]) {
+        const total = this.#bus.supplyOf(asset);
+        if (total !== 0n) supply.push({ asset, supply: total });
+      }
+      contents = {
+        schema: 1, market: this.market,
+        decisionSeq: marks.durableSeq, walOffset: marks.durableOffset,
+        walPrefixDigest: walPrefixDigest(this.#journal.directory, marks.durableOffset),
+        state: { accounts, supply, orders: this.#bus.allOrders(), counters: this.#bus.counters() },
+        decisions: this.#bus.retainedDecisions(),
+      };
+    } catch (error) {
+      // An optional checkpoint failure. The exchange is untouched.
+      this.#snapshotFailures.push(error instanceof Error ? error.message : String(error));
+      return null;
+    }
+    const pauseMs = Date.now() - startedAt;
+
+    try {
+      const published = publishSnapshot(this.#journal.directory, contents);
+      this.#lastSnapshotSeq = contents.decisionSeq;
+      pruneSnapshots(this.#journal.directory, this.#keepSnapshots);
+      return { decisionSeq: contents.decisionSeq, bytes: published.bytes, pauseMs };
+    } catch (error) {
+      this.#snapshotFailures.push(error instanceof Error ? error.message : String(error));
+      return null;
+    }
+  }
+
+  /** Checkpoint failures so far. A snapshot failure is never fatal. */
+  public get snapshotFailures(): readonly string[] { return this.#snapshotFailures; }
+  public get lastSnapshotSeq(): number { return this.#lastSnapshotSeq; }
+
+  /**
+   * Take a snapshot if enough decisions have passed since the last one.
+   *
+   * Called by the owner after submitting work; it executes only at a verified
+   * committed boundary, so reaching the threshold is necessary but not
+   * sufficient.
+   */
+  public async maybeSnapshot(): Promise<{ decisionSeq: number; bytes: number; pauseMs: number } | null> {
+    if (this.#snapshotInterval <= 0) return null;
+    const published = this.#bus.watermarks().publishedSeq;
+    if (published - this.#lastSnapshotSeq < this.#snapshotInterval) return null;
+    return this.snapshot();
+  }
+
   public async shutdown(): Promise<void> {
     if (this.#shutdown !== null) return this.#shutdown;
     this.#shutdown = (async () => {
@@ -205,79 +379,83 @@ export class DurableExchange {
   }
 }
 
+/**
+ * Is this snapshot a usable checkpoint of THIS log?
+ *
+ * A valid checksum and a matching market are not enough: two logs created with
+ * the same market have byte-identical genesis records, so a snapshot copied
+ * from a different history would look perfectly valid. The prefix digest is
+ * what rules that out - it covers exactly the bytes the snapshot claims to
+ * checkpoint.
+ */
+function assertSnapshotUsable(
+  directory: string, contents: SnapshotContents, expected: Market,
+  candidate: { decisionSeq: number; path: string },
+): void {
+  if (contents.decisionSeq !== candidate.decisionSeq) {
+    throw new SnapshotError(`the file names decision ${candidate.decisionSeq} but its contents say ${contents.decisionSeq}`);
+  }
+  for (const field of ["base", "quote", "baseDecimals", "quoteDecimals", "tickSize", "lotSize", "baseScale", "maxNotional"] as const) {
+    if (contents.market[field] !== expected[field]) {
+      throw new SnapshotError(`it was taken for a different market (${String(field)} differs)`);
+    }
+  }
+  const actual = walPrefixDigest(directory, contents.walOffset);
+  if (actual !== contents.walPrefixDigest) {
+    throw new SnapshotError(
+      `its WAL prefix digest is ${contents.walPrefixDigest} but this log's first ${contents.walOffset} bytes `
+      + `digest to ${actual}; it is a checkpoint of a different history`,
+    );
+  }
+}
+
+/** Rebuild the idempotency registry from a snapshot's retained decisions. */
+function seedFromSnapshot(contents: SnapshotContents): Map<string, SeededDecision> {
+  const out = new Map<string, SeededDecision>();
+  for (const d of contents.decisions) {
+    if (d.status === "rejected") {
+      out.set(d.scoped, {
+        identity: d.identity,
+        outcome: Object.freeze({
+          status: "rejected" as const, code: d.code ?? "REJECTED", message: d.message ?? "", duplicate: false,
+        }),
+      });
+    } else {
+      // An accepted decision's full transaction is not retained in the
+      // snapshot - the WAL has it, and a second authoritative copy of trade
+      // history is exactly what the review forbids. What a retry needs is that
+      // the key is SPENT, so it is restored as a decided outcome carrying the
+      // transaction sequence it produced.
+      out.set(d.scoped, {
+        identity: d.identity,
+        outcome: Object.freeze({
+          status: "rejected" as const, code: "ALREADY_DECIDED",
+          message: `this key was decided by transaction ${String(d.transactionSeq)} before the last checkpoint; `
+            + "the original result is in the write-ahead log",
+          duplicate: false,
+        }),
+      });
+    }
+  }
+  return out;
+}
+
+function addDecision(
+  into: Map<string, SeededDecision>, scoped: string, identity: string,
+  outcome: CachedOutcome, decisionSeq: number,
+): void {
+  if (into.has(scoped) && into.get(scoped)?.identity !== identity) {
+    throw new WalRecoveryError(
+      `idempotency key scope ${JSON.stringify(scoped)} appears twice with different commands (decision ${decisionSeq})`,
+    );
+  }
+  into.set(scoped, { identity, outcome });
+}
+
 interface SeededDecision {
   readonly identity: string;
   /** A post-admission decision: accepted or a deterministic business rejection. */
   readonly outcome: CachedOutcome;
-}
-
-/**
- * Apply every recorded result to a fresh engine.
- *
- * Accepted transactions are re-staged and applied through the engine's own
- * `prepareRecorded`, so each one passes the same component checks a live
- * transaction does - conservation, the quantity identity, the book's resting
- * check - without the matching algorithm being re-run. Rejected decisions
- * change no state at all; they exist to restore idempotency.
- */
-function replayInto(engine: ExchangeEngine, recovered: RecoveredLog): {
-  accepted: number;
-  rejected: number;
-  decisions: Map<string, SeededDecision>;
-} {
-  const decisions = new Map<string, SeededDecision>();
-  let accepted = 0;
-  let rejected = 0;
-
-  for (const record of recovered.records) {
-    if (record.type === "genesis") continue;
-
-    let outcome: CachedOutcome;
-    if (record.type === "accepted") {
-      // Checked against the state this record is about to be applied TO, not
-      // against the final state: a maker's open quantity, a cancellation's
-      // owner and a credit's prior balance are all properties of the moment,
-      // and checking them afterwards would be checking a different world.
-      const problem = checkRecordSemantics(recovered.market, record, engine);
-      if (problem !== null) {
-        throw new WalRecoveryError(
-          `decision ${record.decisionSeq} (transaction ${record.transaction.transactionSeq}) is not a coherent `
-          + `recorded result: ${problem}. A checksum proves the bytes are the ones written, not that they describe `
-          + "anything this engine could have produced.",
-        );
-      }
-      outcome = applyRecorded(engine, record.transaction, record.decisionSeq);
-      accepted += 1;
-    } else {
-      const problem = checkRejectionSemantics(record);
-      if (problem !== null) {
-        throw new WalRecoveryError(
-          `decision ${record.decisionSeq} is not a coherent recorded rejection: ${problem}`,
-        );
-      }
-      // Deliberately NOT re-evaluated against current state: a previously
-      // rejected underfunded order must stay rejected under its original key
-      // even though later credits have since funded the account.
-      outcome = Object.freeze({
-        status: "rejected" as const,
-        code: record.rejection.code, message: record.rejection.message, duplicate: false,
-      });
-      rejected += 1;
-    }
-
-    if (record.idempotencyKey !== null) {
-      const scoped = scopeKey(record.domain, record.userId, record.idempotencyKey);
-      if (decisions.has(scoped)) {
-        throw new WalRecoveryError(
-          `idempotency key ${JSON.stringify(record.idempotencyKey)} for user ${record.userId} appears twice in the log `
-          + `(decision ${record.decisionSeq}); one key names one decision`,
-        );
-      }
-      decisions.set(scoped, { identity: record.identity, outcome });
-    }
-  }
-
-  return { accepted, rejected, decisions };
 }
 
 function applyRecorded(engine: ExchangeEngine, transaction: ResolvedTransaction, decisionSeq: number): CachedOutcome {

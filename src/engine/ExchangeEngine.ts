@@ -109,6 +109,18 @@ export interface PreparedDecision {
   readonly transaction: ResolvedTransaction;
 }
 
+/** Everything a checkpoint has to carry to rebuild an engine. */
+export interface RestoredState {
+  readonly accounts: ReadonlyArray<{
+    readonly userId: UserId; readonly asset: string;
+    readonly available: bigint; readonly locked: bigint;
+  }>;
+  readonly supply: ReadonlyArray<{ readonly asset: string; readonly supply: bigint }>;
+  /** Every order ever created, terminal ones included. */
+  readonly orders: readonly OrderRecord[];
+  readonly counters: Counters;
+}
+
 export type DecisionOutcome =
   | { readonly ok: true; readonly decision: PreparedDecision }
   | { readonly ok: false; readonly kind: "rejected"; readonly code: string; readonly message: string }
@@ -453,7 +465,35 @@ export class ExchangeEngine {
    * staged tokens, which are runtime objects and are deliberately NOT part of
    * the persistent record: the log stores the transaction, never a token.
    */
-  public decide(raw: unknown): DecisionOutcome {
+  /**
+   * Build an engine from a checkpoint. **Not** a replay.
+   *
+   * `initialCounters` sets where identifiers resume and nothing else - using it
+   * as if it restored an engine would produce an exchange with the right
+   * counters and no accounts, orders or book at all. This restores each
+   * component through its own validated path and then rebuilds the resting
+   * book from the order records, which already hold the authoritative price
+   * and open quantity.
+   *
+   * The integrated invariants are checked before the engine is handed back, so
+   * a checkpoint that restores without error but describes an inconsistent
+   * exchange is refused here rather than discovered later.
+   */
+  public static restore(marketInput: unknown, state: RestoredState): ExchangeEngine {
+    const engine = new ExchangeEngine(marketInput, state.counters);
+    engine.#accounts.restore(state.accounts, state.supply);
+    engine.#store.restore(state.orders);
+    engine.#book.restore();
+    const failures = engine.checkInvariants();
+    if (failures.length > 0) {
+      throw new Error(
+        `the restored state fails ${failures.length} invariant(s): ${failures.join("; ")}`,
+      );
+    }
+    return engine;
+  }
+
+    public decide(raw: unknown): DecisionOutcome {
     this.#requireUsable("decide");
     const validated = validateTradingCommand(this.#market, raw);
     if (!validated.ok) return { ok: false, kind: "rejected", code: validated.code, message: validated.message };

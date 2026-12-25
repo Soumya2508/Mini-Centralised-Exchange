@@ -39,7 +39,7 @@
  * See docs/STAGE_A_LLD.md sections A.4, A.5 and F.
  */
 
-import { MAX_PRICE, MAX_QUANTITY } from "../domain/units.js";
+import { isPriceAligned, isQuantityAligned, MAX_PRICE, MAX_QUANTITY } from "../domain/units.js";
 import type { Market, Side } from "../domain/units.js";
 import type { UserId } from "./Accounts.js";
 
@@ -522,6 +522,36 @@ export class OrderStore {
   // ── Inspection ───────────────────────────────────────────────
 
   /** Frozen copies of every record, ordered by order id. */
+  /**
+   * Restore historical order records from a checkpoint. **Empty instance only.**
+   *
+   * Terminal orders are included deliberately: a later WAL record may update or
+   * reference an order that is already filled or cancelled, and a store that
+   * had forgotten it would reject that record as unknown.
+   */
+  public restore(records: readonly OrderRecord[]): void {
+    if (this.#orders.size > 0) {
+      throw new Error("OrderStore.restore may only be called on an empty instance");
+    }
+    for (const r of records) {
+      if (this.#orders.has(r.orderId)) throw new Error(`restore: duplicate order ${r.orderId}`);
+      if (!Number.isSafeInteger(r.orderId) || r.orderId < 1) throw new Error(`restore: invalid order id ${String(r.orderId)}`);
+      if (r.originalQty !== r.executedQty + r.cancelledQty + r.openQty) {
+        throw new Error(`restore: order ${r.orderId} breaks the quantity identity`);
+      }
+      const agrees =
+        r.status === "OPEN" ? r.openQty === r.originalQty && r.executedQty === 0n && r.cancelledQty === 0n
+        : r.status === "PARTIALLY_FILLED" ? r.openQty > 0n && r.executedQty > 0n && r.cancelledQty === 0n
+        : r.status === "FILLED" ? r.openQty === 0n && r.executedQty === r.originalQty && r.cancelledQty === 0n
+        : r.openQty === 0n && r.cancelledQty > 0n;
+      if (!agrees) throw new Error(`restore: order ${r.orderId} status ${r.status} contradicts its quantities`);
+      if (!isPriceAligned(this.#market, r.price)) throw new Error(`restore: order ${r.orderId} price is misaligned`);
+      if (!isQuantityAligned(this.#market, r.originalQty)) throw new Error(`restore: order ${r.orderId} quantity is misaligned`);
+      this.#orders.set(r.orderId, Object.freeze({ ...r }));
+    }
+    this.#revision++;
+  }
+
   public all(): readonly OrderRecord[] {
     return Object.freeze(
       [...this.#orders.values()]

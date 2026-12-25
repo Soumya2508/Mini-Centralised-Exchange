@@ -1393,6 +1393,36 @@ export class CommandBus {
     });
   }
 
+  /**
+   * The retained idempotency decisions, for a checkpoint.
+   *
+   * Only COMPLETED durable decisions: an in-flight entry has no outcome yet,
+   * and an internal failure is cached live but never persisted, so neither
+   * belongs in a snapshot. Runtime promises and staging tokens are not
+   * exposed here at all - a checkpoint carries persistent data only.
+   */
+  public retainedDecisions(): ReadonlyArray<{
+    readonly scoped: string; readonly identity: string;
+    readonly status: "accepted" | "rejected";
+    readonly transactionSeq?: number; readonly code?: string; readonly message?: string;
+  }> {
+    const out: Array<{
+      scoped: string; identity: string; status: "accepted" | "rejected";
+      transactionSeq?: number; code?: string; message?: string;
+    }> = [];
+    for (const [scoped, entry] of this.#registry) {
+      const outcome = entry.outcome;
+      if (outcome === null) continue;                       // still in flight
+      if (outcome.status === "accepted") {
+        out.push({ scoped, identity: entry.identity, status: "accepted", transactionSeq: outcome.transaction.transactionSeq });
+      } else if (outcome.status === "rejected") {
+        out.push({ scoped, identity: entry.identity, status: "rejected", code: outcome.code, message: outcome.message });
+      }
+      // internal and poisoned outcomes are deliberately not persisted.
+    }
+    return Object.freeze(out);
+  }
+
   public batchStats(): BatchStats {
     const histogram: Record<string, number> = {};
     for (const [size, count] of [...this.#sizeHistogram].sort((a, b) => a[0] - b[0])) {
