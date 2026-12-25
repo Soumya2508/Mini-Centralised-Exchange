@@ -52,8 +52,13 @@ import { Accounts, type BalanceView, type UserId } from "../state/Accounts.js";
 import { OrderStore, type OrderId, type OrderRecord } from "../state/OrderStore.js";
 import { OrderBook, type LevelView } from "../state/OrderBook.js";
 import {
-  plan, planCredit, prepare,
-  type Counters, type ResolvedTransaction,
+  plan,
+  planCredit,
+  prepare,
+  type Counters,
+  type ResolvedTransaction,
+  PlanContext,
+  type PreparedTransaction,
 } from "./Planner.js";
 import { checkApplyFault } from "./faults.js";
 
@@ -89,6 +94,27 @@ export interface ExecutionRefused {
   readonly code: "ENGINE_POISONED";
   readonly message: string;
 }
+
+/**
+ * A decision that has been planned, validated and staged but NOT applied.
+ *
+ * Opaque by design: it exposes the transaction (which a caller must log) and
+ * nothing else. The staged tokens live in a module-private map keyed by this
+ * handle, so a caller cannot reach into them, hand them to another engine, or
+ * serialize them by accident. Runtime tokens must never become part of the
+ * persistent record.
+ */
+export interface PreparedDecision {
+  readonly transaction: ResolvedTransaction;
+}
+
+export type DecisionOutcome =
+  | { readonly ok: true; readonly decision: PreparedDecision }
+  | { readonly ok: false; readonly kind: "rejected"; readonly code: string; readonly message: string }
+  | { readonly ok: false; readonly kind: "internal"; readonly code: string; readonly message: string };
+
+/** Handle -> staged work. Private to this module; single use. */
+const PREPARED = new WeakMap<PreparedDecision, { engine: ExchangeEngine; prepared: PreparedTransaction }>();
 
 export type ExecutionOutcome =
   | ExecutionAccepted | ExecutionRejected | ExecutionInternalFailure | ExecutionRefused;
@@ -328,6 +354,109 @@ export class ExchangeEngine {
    * Plan, prepare, then apply. The split between the reversible part and the
    * irreversible part is the whole design of this method.
    */
+  /**
+   * Plan and prepare, WITHOUT applying anything.
+   *
+   * This is the durability boundary: everything here is reversible, so a
+   * write-ahead log can record the decision before any authoritative state
+   * moves. The split is not new machinery - Stage A already separated planning
+   * from application for exactly this purpose; D2 only exposes the seam.
+   *
+   * The returned handle is opaque and bound to this engine. It holds the
+   * staged tokens, which are runtime objects and are deliberately NOT part of
+   * the persistent record: the log stores the transaction, never a token.
+   */
+  public decide(raw: unknown): DecisionOutcome {
+    this.#requireUsable("decide");
+    const validated = validateTradingCommand(this.#market, raw);
+    if (!validated.ok) return { ok: false, kind: "rejected", code: validated.code, message: validated.message };
+    return this.#decide((counters) => plan(this.#market, this.#state(), validated.value, counters));
+  }
+
+  public decideAdmin(raw: unknown): DecisionOutcome {
+    this.#requireUsable("decideAdmin");
+    const validated = validateAdminCommand(this.#market, raw);
+    if (!validated.ok) return { ok: false, kind: "rejected", code: validated.code, message: validated.message };
+    return this.#decide((counters) => planCredit(this.#state(), validated.value, counters));
+  }
+
+  /**
+   * Prepare a transaction that was already decided and recorded.
+   *
+   * Recovery's entry point. The recorded result is RE-STAGED through the same
+   * `prepare` the live path uses, so every component check applies - balance
+   * conservation, the order quantity identity, the book's two-directional
+   * resting check - but the matching algorithm is never re-run. Which matters:
+   * were matching re-run, a later change to the matching rules would silently
+   * rewrite acknowledged history.
+   *
+   * Counter progression is checked for free, because `prepare` refuses a
+   * transaction whose counters do not match the engine's current ones.
+   */
+  public prepareRecorded(transaction: ResolvedTransaction): DecisionOutcome {
+    this.#requireUsable("prepareRecorded");
+    const counters = this.#counters;
+    if (transaction.transactionSeq !== counters.nextTransactionSeq) {
+      return {
+        ok: false, kind: "internal", code: "RECOVERY_SEQUENCE_MISMATCH",
+        message: `recorded transaction ${transaction.transactionSeq} does not follow the engine's next sequence ${counters.nextTransactionSeq}`,
+      };
+    }
+    const state = this.#state();
+    const context = new PlanContext(
+      transaction, state.accounts, state.store, state.book,
+      state.accounts.revision, state.store.revision, state.book.revision, counters,
+    );
+    return this.#decide(() => ({ ok: true, transaction, context }));
+  }
+
+  #decide(planner: (counters: Counters) => ReturnType<typeof plan>): DecisionOutcome {
+    const counters = this.#counters;
+    try {
+      checkApplyFault(this, "planning");
+      const planned = planner(counters);
+      if (!planned.ok) {
+        return planned.fault
+          ? { ok: false, kind: "internal", code: planned.code, message: planned.message }
+          : { ok: false, kind: "rejected", code: planned.code, message: planned.message };
+      }
+      checkApplyFault(this, "preparation");
+      const p = prepare(this.#state(), planned, counters);
+      if (!p.ok) {
+        return { ok: false, kind: "internal", code: `${p.stage}/${p.code}`, message: p.message };
+      }
+      const handle: PreparedDecision = Object.freeze({ transaction: p.prepared.transaction });
+      PREPARED.set(handle, { engine: this, prepared: p.prepared });
+      return { ok: true, decision: handle };
+    } catch (error) {
+      return {
+        ok: false, kind: "internal", code: "PLANNING_THREW",
+        message: error instanceof Error ? error.message : String(error),
+      };
+    }
+  }
+
+  /**
+   * Apply a prepared decision. **Irreversible from the first commit.**
+   *
+   * A handle may be applied once, by the engine that produced it. Both are
+   * enforced: a replayed handle would re-apply absolute balances that are no
+   * longer correct, and a foreign handle would commit another engine's staged
+   * tokens into this one.
+   */
+  public applyPrepared(decision: PreparedDecision): ExecutionOutcome {
+    const entry = PREPARED.get(decision);
+    if (entry === undefined) {
+      return { ok: false, kind: "internal", code: "UNKNOWN_DECISION", message: "this decision handle is not recognised, or has already been applied" };
+    }
+    if (entry.engine !== this) {
+      return { ok: false, kind: "internal", code: "FOREIGN_DECISION", message: "this decision was prepared by a different engine" };
+    }
+    PREPARED.delete(decision);                 // single use
+    if (this.#poison !== null) return this.#refuse();
+    return this.#apply(entry.prepared);
+  }
+
   #run(planner: (counters: Counters) => ReturnType<typeof plan>): ExecutionOutcome {
     const counters = this.#counters;
 
@@ -357,6 +486,10 @@ export class ExchangeEngine {
       };
     }
 
+    return this.#apply(prepared);
+  }
+
+  #apply(prepared: PreparedTransaction): ExecutionOutcome {
     // ── Irreversible: from the first commit, any throw poisons ──
     const seq = prepared.transaction.transactionSeq;
     const completed: ApplyStep[] = [];

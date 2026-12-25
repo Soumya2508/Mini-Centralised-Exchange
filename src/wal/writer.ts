@@ -202,6 +202,36 @@ export class WalWriter {
     this.#appendedSinceSync = 0;
   }
 
+  /**
+   * Make every appended frame durable, without blocking the event loop.
+   *
+   * `fsyncSync` holds the loop for the whole barrier - measured at 121 us on
+   * this container and commonly milliseconds on real hardware with a true
+   * device barrier - which is exactly the starvation Stage C's scheduling work
+   * removed. The asynchronous form hands the wait to the threadpool so timers
+   * and I/O still run. The consumer keeps exclusive writer ownership across
+   * the await because it is the only drain, so further submissions queue
+   * rather than executing.
+   */
+  public async syncAsync(): Promise<void> {
+    const fd = this.#assertUsable();
+    if (this.#appendedSinceSync === 0) return;
+    try {
+      const fault = takeWalFault(this, ["fsync-error"]);
+      if (fault?.kind === "fsync-error") throw new Error("injected fsync failure");
+      await new Promise<void>((resolve, reject) => {
+        fs.fsync(fd, (error) => { if (error) reject(error); else resolve(); });
+      });
+    } catch (error) {
+      this.#failure = new WalWriteError(
+        "fsync failed; whether the appended frames reached the device is unknown and a retry cannot establish it",
+        "sync", null, error,
+      );
+      throw this.#failure;
+    }
+    this.#appendedSinceSync = 0;
+  }
+
   /** Append then sync, as one durability boundary. */
   public appendDurable(payload: Buffer): number {
     const at = this.append(payload);

@@ -51,6 +51,7 @@ import type { BalanceView, UserId } from "../state/Accounts.js";
 import type { OrderRecord } from "../state/OrderStore.js";
 import type { LevelView } from "../state/OrderBook.js";
 import { snapshotPlainObject, type Market, type Side } from "../domain/units.js";
+import type { Journal, DecisionIdentity } from "../wal/journal.js";
 import { RingQueue } from "./RingQueue.js";
 import {
   canonicalIdentity, rebuildRaw, scopeKey, IdempotencyKeyError,
@@ -150,7 +151,8 @@ export type SubmissionOutcome =
   | SubmissionShuttingDown;
 
 /** Outcomes that are cached against an idempotency key. */
-type CachedOutcome = SubmissionAccepted | SubmissionRejected | SubmissionInternal | SubmissionPoisoned;
+/** The four post-admission outcomes - the only ones worth replaying. */
+export type CachedOutcome = SubmissionAccepted | SubmissionRejected | SubmissionInternal | SubmissionPoisoned;
 
 export interface SubmitRequest {
   readonly command: unknown;
@@ -181,6 +183,15 @@ export interface ExecutionLogEntry {
 }
 
 export interface BusOptions {
+  /**
+   * Make every decision durable before it is applied or acknowledged.
+   *
+   * With a journal the consumer follows the Stage D pipeline: decide, prepare
+   * without mutating, append, fsync, apply, then acknowledge. Without one the
+   * Stage C path is unchanged - no await is added per command, so the
+   * non-durable benchmarks stay comparable.
+   */
+  readonly journal?: Journal;
   /**
    * Keep the most recent N executions for diagnostic comparison. 0 (the
    * default) keeps none. Bounded and opt-in because an unbounded log grows by
@@ -233,6 +244,13 @@ interface QueueEntry {
   readonly settle: (outcome: SubmissionOutcome) => void;
   /** Zero when the bus has no observer, in which case no clock was read. */
   readonly admittedAt: bigint;
+  /**
+   * What the journal records alongside the decision. Computed at admission
+   * from the VALIDATED command, so it describes what will actually execute.
+   */
+  readonly identity: string;
+  readonly key: string | null;
+  readonly userId: UserId;
 }
 
 /**
@@ -311,6 +329,7 @@ export class CommandBus {
   readonly #registryCapacity: number;
   readonly #yieldEvery: number;
   readonly #observer: ((sample: ExecutionSample) => void) | null;
+  readonly #journal: Journal | null;
 
   /**
    * Set when the engine threw instead of returning an outcome.
@@ -373,6 +392,7 @@ export class CommandBus {
     if (!Number.isSafeInteger(y) || y < 1) throw new RangeError("yieldEvery must be a positive safe integer");
     this.#yieldEvery = y;
     this.#observer = options.observer ?? null;
+    this.#journal = options.journal ?? null;
     const logCap = options.executionLogCapacity ?? 0;
     if (!Number.isSafeInteger(logCap) || logCap < 0) throw new RangeError("executionLogCapacity must be a non-negative safe integer");
     this.#executionLog = logCap > 0 ? new RingQueue<ExecutionLogEntry>(logCap) : null;
@@ -385,6 +405,36 @@ export class CommandBus {
    * and the production path gives out no engine reference. The ownership guard
    * still applies, so this cannot be used to point two buses at one engine.
    */
+  /**
+   * Adopt an engine rebuilt by durable recovery.
+   *
+   * The only production caller is `DurableExchange`, which replays the log into
+   * a fresh engine and then hands it over. The ownership contract is intact:
+   * `DurableExchange` never exposes the engine either, and the adoption guard
+   * still refuses a second bus over the same instance.
+   */
+  public static adoptRecoveredEngine(engine: ExchangeEngine, options: BusOptions = {}): CommandBus {
+    ADOPTING = engine;
+    try {
+      return new CommandBus(undefined, options);
+    } finally {
+      ADOPTING = null;
+    }
+  }
+
+  /**
+   * Seed the idempotency registry from recovered decisions.
+   *
+   * Called once, before any command is admitted, so a retry under a key the
+   * log already decided returns that decision rather than executing again.
+   */
+  public seedRecoveredDecision(scoped: string, identity: string, outcome: CachedOutcome): void {
+    if (this.#counters.submitted > 0) {
+      throw new Error("recovered decisions must be seeded before the bus accepts commands");
+    }
+    this.#registry.set(scoped, { identity, outcome, completion: null, settleCompletion: null });
+  }
+
   public static unsafeWithEngineForTests(engine: ExchangeEngine, options: BusOptions = {}): CommandBus {
     ADOPTING = engine;
     try {
@@ -565,6 +615,8 @@ export class CommandBus {
       const admitted = this.#queue.push({
         raw, domain, scoped, settle,
         admittedAt: this.#observer ? hrtime.bigint() : 0n,
+        identity, key: typeof submittedKey === "string" ? submittedKey : null,
+        userId: command.userId,
       });
       if (!admitted) {
         // Queue full. The registry entry is removed by settle, so the key is
@@ -628,9 +680,12 @@ export class CommandBus {
           continue;
         }
 
-        // ── One synchronous engine call. Nothing is awaited inside it. ──
         const startedAt = this.#observer ? hrtime.bigint() : 0n;
-        const outcome = this.#executeOne(entry);
+        // Durable mode awaits an fsync per decision; the Stage C path does not
+        // await at all, so its measured cost is unchanged.
+        const outcome = this.#journal === null
+          ? this.#executeOne(entry)
+          : await this.#executeOneDurable(entry, this.#journal);
         const finishedAt = this.#observer ? hrtime.bigint() : 0n;
         this.#counters.executed++;
         this.#executionLog?.pushEvicting(Object.freeze({
@@ -671,6 +726,107 @@ export class CommandBus {
       // the next submission to start a drain.
       if (!this.#queue.isEmpty) this.#scheduleDrain();
     }
+  }
+
+  /**
+   * The Stage D pipeline for one admitted command.
+   *
+   *   decide and prepare (no mutation) -> encode -> append -> fsync
+   *     -> apply -> complete idempotency -> resolve
+   *
+   * Nothing authoritative moves before the durability boundary, and no caller
+   * is acknowledged before the decision is both durable and applied.
+   *
+   * Exclusive writer ownership is held across the await because this is the
+   * only consumer: further submissions queue, and none of them executes
+   * against authoritative state while this one is in flight.
+   */
+  async #executeOneDurable(entry: QueueEntry, journal: Journal): Promise<SubmissionOutcome> {
+    const id: DecisionIdentity = {
+      domain: entry.domain,
+      identity: entry.identity,
+      idempotencyKey: entry.key,
+      userId: entry.userId,
+    };
+
+    // ── 1. Decide and prepare. Reversible; nothing has moved. ──
+    let decision;
+    try {
+      decision = entry.domain === "admin"
+        ? this.#engine.decideAdmin(entry.raw)
+        : this.#engine.decide(entry.raw);
+    } catch (error) {
+      return this.#failStopOutcome(error, "the engine threw while planning");
+    }
+
+    if (!decision.ok) {
+      if (decision.kind === "internal") {
+        // Nothing was applied and nothing is recorded: an internal failure is
+        // not a business decision and must not be written as though it were.
+        return Object.freeze({
+          status: "internal" as const, code: decision.code, message: decision.message, duplicate: false,
+        });
+      }
+      // ── A deterministic business rejection IS a decision. It must be
+      // durable before it is returned, or a restart would lose it and a retry
+      // under the same key could succeed against later state. ──
+      try {
+        await journal.recordRejected(id, decision.code, decision.message);
+      } catch (error) {
+        return this.#failStopOutcome(error, "recording a rejection failed");
+      }
+      return Object.freeze({
+        status: "rejected" as const, code: decision.code, message: decision.message, duplicate: false,
+      });
+    }
+
+    // ── 2. Durable BEFORE applied. ──
+    try {
+      await journal.recordAccepted(id, decision.decision.transaction);
+    } catch (error) {
+      // Append or fsync failed: the tail is uncertain. Nothing has been
+      // applied, and no rollback is claimed because none was needed - but the
+      // log can no longer be appended to, so the bus stops.
+      return this.#failStopOutcome(error, "recording an accepted transaction failed");
+    }
+
+    // ── 3. Apply. A durable record now exists. ──
+    let applied;
+    try {
+      applied = this.#engine.applyPrepared(decision.decision);
+    } catch (error) {
+      return this.#failStopOutcome(error, "applying a durably recorded transaction threw");
+    }
+    if (!applied.ok) {
+      // The decision is durable but memory does not reflect it. Recovery must
+      // rebuild from the log; this process must not continue on half-applied
+      // state.
+      this.#failStop = Object.freeze({
+        code: "APPLY_AFTER_DURABLE_FAILED",
+        message: `transaction ${decision.decision.transaction.transactionSeq} is durable in the log but could not be applied `
+          + `(${applied.kind}/${"code" in applied ? applied.code : "poisoned"}). State must be rebuilt from the log; `
+          + "no rollback is claimed.",
+      });
+      return Object.freeze({
+        status: "poisoned" as const, code: "ENGINE_THREW" as const,
+        message: this.#failStop.message, duplicate: false,
+      });
+    }
+    return Object.freeze({ status: "accepted" as const, transaction: applied.transaction, duplicate: false });
+  }
+
+  /** Latch the bus shut and describe why, without claiming a rollback. */
+  #failStopOutcome(error: unknown, what: string): SubmissionOutcome {
+    const message = error instanceof Error ? error.message : String(error);
+    this.#failStop = Object.freeze({
+      code: "DURABILITY_FAILED",
+      message: `${what}: ${message}. The consistency of the log tail and of in-memory state cannot be `
+        + "established from here, so no further command is accepted. No rollback is claimed.",
+    });
+    return Object.freeze({
+      status: "poisoned" as const, code: "ENGINE_THREW" as const,
+      message: this.#failStop.message, duplicate: false,
+    });
   }
 
   #executeOne(entry: QueueEntry): SubmissionOutcome {
