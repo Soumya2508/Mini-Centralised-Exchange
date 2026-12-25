@@ -382,7 +382,7 @@ describe("D1: writer and scanner", () => {
     const w = WalWriter.create(dir);
     w.appendDurable(Buffer.from("first"));
     // The next write transfers 7 bytes and reports it; the loop must finish.
-    armWalFault(w, { kind: "short-write", bytes: 7 });
+    armWalFault({ kind: "short-write", bytes: 7 });
     w.appendDurable(Buffer.from("a longer second payload"));
     w.close();
 
@@ -399,7 +399,7 @@ describe("D1: writer and scanner", () => {
     w.appendDurable(Buffer.from("durable record"));
     const goodOffset = w.offset;
 
-    armWalFault(w, { kind: "write-error", bytes: 9 });
+    armWalFault({ kind: "write-error", bytes: 9 });
     assert.throws(() => w.append(Buffer.from("this frame will be torn")), WalWriteError);
     assert.notEqual(w.failed, null);
     assert.equal(w.failed?.phase, "append");
@@ -422,7 +422,7 @@ describe("D1: writer and scanner", () => {
   test("W4. a write making no progress fails instead of spinning", () => {
     const dir = tmpdir("zero");
     const w = WalWriter.create(dir);
-    armWalFault(w, { kind: "write-zero" });
+    armWalFault({ kind: "write-zero" });
     assert.throws(() => w.append(Buffer.from("payload")), /accepted 0 bytes/);
     assert.equal(w.failed?.phase, "append");
     w.close();
@@ -433,7 +433,7 @@ describe("D1: writer and scanner", () => {
     const w = WalWriter.create(dir);
     w.appendDurable(Buffer.from("durable"));
     w.append(Buffer.from("appended but not yet durable"));
-    armWalFault(w, { kind: "fsync-error" });
+    armWalFault({ kind: "fsync-error" });
     assert.throws(() => w.sync(), (e: unknown) =>
       e instanceof WalWriteError && e.phase === "sync" && /unknown and a retry cannot establish it/.test(e.message));
     // Not retried: a failed fsync may have discarded the dirty pages, so a

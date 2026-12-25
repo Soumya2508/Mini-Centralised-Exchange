@@ -10,13 +10,17 @@
 import { createMarket, type Market } from "../domain/units.js";
 import { ExchangeEngine } from "../engine/ExchangeEngine.js";
 import type { Counters, ResolvedTransaction } from "../engine/Planner.js";
-import { CommandBus, type BusOptions, type BusStats, type CachedOutcome, type SubmissionOutcome, type SubmitRequest } from "../queue/CommandBus.js";
+import {
+  CommandBus, DEFAULT_IDEMPOTENCY_CAPACITY,
+  type BusOptions, type BusStats, type CachedOutcome, type SubmissionOutcome, type SubmitRequest,
+} from "../queue/CommandBus.js";
 import { scopeKey } from "../queue/identity.js";
 import type { BalanceView, UserId } from "../state/Accounts.js";
 import type { OrderRecord } from "../state/OrderStore.js";
 
 import { Journal, WalRecoveryError, type RecoveredLog } from "./journal.js";
 import { logExists } from "./scanner.js";
+import { checkRecordSemantics } from "./semantics.js";
 import type { WalRecord } from "./codec.js";
 
 export interface RecoveryReport {
@@ -39,8 +43,14 @@ export interface DurableOptions extends Omit<BusOptions, "journal"> {
 
 const GENESIS_COUNTERS: Counters = Object.freeze({ nextTransactionSeq: 1, nextOrderId: 1, nextTradeId: 1 });
 
+
+
 export class DurableExchange {
   #closed = false;
+  #shutdown: Promise<void> | null = null;
+
+  /** True once shutdown has finished, not merely begun. */
+  public get closed(): boolean { return this.#closed; }
 
   readonly #bus: CommandBus;
   readonly #journal: Journal;
@@ -91,8 +101,21 @@ export class DurableExchange {
       const replay = replayInto(engine, recovered);
       const bus = CommandBus.adoptRecoveredEngine(engine, { ...options, journal });
 
-      // The registry is seeded before the bus can accept anything, so a retry
-      // of a key the log already decided never reaches the engine.
+      // ── Recovered keys are authoritative, so they must all fit ──
+      //
+      // The registry refuses NEW keys when full and never evicts, which is
+      // right for live traffic. Recovery is different: these decisions have
+      // already been made and acknowledged, so dropping any of them would
+      // silently re-enable a duplicate execution. If the configured capacity
+      // cannot hold them, startup refuses and says what to raise.
+      const capacity = options.idempotencyCapacity ?? DEFAULT_IDEMPOTENCY_CAPACITY;
+      if (replay.decisions.size > capacity) {
+        throw new WalRecoveryError(
+          `the log holds ${replay.decisions.size} idempotency decisions but the registry is configured for `
+          + `${capacity}. Dropping any of them would allow a recovered decision to execute a second time, so `
+          + "startup is refused; raise idempotencyCapacity to at least the number of retained decisions.",
+        );
+      }
       for (const [scoped, seeded] of replay.decisions) {
         bus.seedRecoveredDecision(scoped, seeded.identity, seeded.outcome);
       }
@@ -145,11 +168,27 @@ export class DurableExchange {
   public bestAsk(): bigint | null { return this.#bus.bestAsk(); }
   public checkInvariants(): readonly string[] { return this.#bus.checkInvariants(); }
 
+  /**
+   * Finish admitted work, then close the journal and release ownership.
+   *
+   * A second caller awaits the SAME completion rather than returning
+   * immediately: previously the flag was set first, so a concurrent caller
+   * saw "already closed" and returned while the first was still draining -
+   * and could then observe a half-shut exchange it believed was shut.
+   */
   public async shutdown(): Promise<void> {
-    if (this.#closed) return;
-    this.#closed = true;
-    await this.#bus.shutdown();
-    this.#journal.close();
+    if (this.#shutdown !== null) return this.#shutdown;
+    this.#shutdown = (async () => {
+      try {
+        await this.#bus.shutdown();
+      } finally {
+        // The journal and its lock are released even if draining threw;
+        // leaving the directory owned would block every later startup.
+        this.#journal.close();
+        this.#closed = true;
+      }
+    })();
+    return this.#shutdown;
   }
 }
 
@@ -182,6 +221,18 @@ function replayInto(engine: ExchangeEngine, recovered: RecoveredLog): {
 
     let outcome: CachedOutcome;
     if (record.type === "accepted") {
+      // Checked against the state this record is about to be applied TO, not
+      // against the final state: a maker's open quantity, a cancellation's
+      // owner and a credit's prior balance are all properties of the moment,
+      // and checking them afterwards would be checking a different world.
+      const problem = checkRecordSemantics(recovered.market, record, engine);
+      if (problem !== null) {
+        throw new WalRecoveryError(
+          `decision ${record.decisionSeq} (transaction ${record.transaction.transactionSeq}) is not a coherent `
+          + `recorded result: ${problem}. A checksum proves the bytes are the ones written, not that they describe `
+          + "anything this engine could have produced.",
+        );
+      }
       outcome = applyRecorded(engine, record.transaction, record.decisionSeq);
       accepted += 1;
     } else {

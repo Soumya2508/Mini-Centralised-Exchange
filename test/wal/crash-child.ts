@@ -22,7 +22,7 @@ const MARKET_INPUT = {
 
 const [directory, point, phase] = process.argv.slice(2);
 if (directory === undefined || point === undefined || phase === undefined) {
-  process.stderr.write("usage: crash-child <dir> <point|none> <setup|decide>\n");
+  process.stderr.write("usage: crash-child <dir> <point|none> <setup|decide|observe>\n");
   process.exit(2);
 }
 
@@ -60,6 +60,23 @@ async function main(): Promise<void> {
     command: { kind: "place", userId: 1, side: "buy", price: "100000000", quantity: "100000000" },
     idempotencyKey: "crash-key",
   });
+
+  // "observe": the caller has the successful outcome in hand and has written
+  // it out, so the parent can see what was promised before the process dies.
+  // This is stronger than a hook immediately after settlement: there the
+  // result existed but nobody had received it, so nothing had been promised.
+  if (phase === "observe") {
+    say({
+      observed: outcome.status,
+      transactionSeq: outcome.status === "accepted" ? outcome.transaction.transactionSeq : null,
+      trades: outcome.status === "accepted" ? outcome.transaction.trades.length : 0,
+      buyerBtc: x.balanceOf(1, "BTC"),
+    });
+    process.kill(process.pid, "SIGKILL");
+    const until = Date.now() + 5_000;
+    while (Date.now() < until) { /* spin until the kernel stops us */ }
+  }
+
   say({
     phase: "decide", status: outcome.status,
     transactionSeq: outcome.status === "accepted" ? outcome.transaction.transactionSeq : null,

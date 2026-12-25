@@ -26,7 +26,7 @@ interface ChildRun {
   readonly lines: readonly Record<string, unknown>[];
 }
 
-function runChild(directory: string, point: CrashPoint | "none", phase: "setup" | "decide"): ChildRun {
+function runChild(directory: string, point: CrashPoint | "none", phase: "setup" | "decide" | "observe"): ChildRun {
   const r = spawnSync(process.execPath, [CHILD, directory, point, phase], { encoding: "utf8", timeout: 60_000 });
   const lines = (r.stdout ?? "").split("\n").filter((l) => l.trim().length > 0)
     .map((l) => JSON.parse(l) as Record<string, unknown>);
@@ -117,6 +117,26 @@ describe("D3: process-crash recovery at every pipeline boundary", () => {
           `recovered state must reflect the log exactly: applied=${applied} recorded=${decisionRecorded}`,
         );
 
+        // ── What each boundary REQUIRES, not merely what it permits ──
+        //
+        // Asserting only "state agrees with the log" is necessary but not
+        // sufficient: at a boundary past the barrier it would also be
+        // satisfied by the decision having vanished entirely, which would be
+        // a durability failure. Each boundary therefore states its own
+        // requirement.
+        if (point === "beforeAppend") {
+          assert.equal(decisionRecorded, false, "nothing may be recorded before the append begins");
+        } else if (point === "afterAppendBeforeFsync") {
+          // Either is correct: the bytes were with the kernel but no barrier
+          // had returned, and no caller had been acknowledged.
+          assert.ok(true, "absent or complete are both permitted here");
+        } else {
+          // afterFsyncBeforeApply, the three application boundaries, and
+          // everything after them are all PAST a returned fsync.
+          assert.equal(decisionRecorded, true,
+            `a decision whose fsync had already returned must survive a crash at ${point}`);
+        }
+
         if (decisionRecorded) {
           // Everything the record promised is now in memory, including the
           // trade and both sides of the settlement.
@@ -178,6 +198,36 @@ describe("D3: process-crash recovery at every pipeline boundary", () => {
       }
     });
   }
+
+  test("X8. a result the caller actually observed survives", () => {
+    // The strongest case: the child awaited the outcome, printed it, and only
+    // then died. Something was genuinely promised to someone, so losing it
+    // would be a durability failure rather than an unacknowledged decision.
+    const dir = tmp("observed");
+    try {
+      assert.equal(runChild(dir, "none", "setup").status, 0);
+      const crash = runChild(dir, "none", "observe");
+      assert.equal(crash.signal, "SIGKILL", "the child must die after reporting, not exit");
+      const reported = crash.lines.find((l) => "observed" in l) as
+        { observed: string; transactionSeq: number; trades: number; buyerBtc: { available: string } } | undefined;
+      assert.notEqual(reported, undefined, "the child must have reported an observed outcome");
+      if (reported === undefined) return;
+      assert.equal(reported.observed, "accepted");
+      assert.equal(reported.trades, 1);
+
+      manualLockRecovery(dir);
+      const x = DurableExchange.open(dir, MARKET_INPUT);
+      assert.deepEqual(x.checkInvariants(), []);
+      assert.equal(x.counters().nextTransactionSeq, reported.transactionSeq + 1,
+        "the observed transaction is present after recovery");
+      assert.equal(J(x.balanceOf(1, "BTC")), J({ available: BigInt(reported.buyerBtc.available), locked: 0n }),
+        "and the balance the caller was shown is the balance that survived");
+      assert.equal(x.allOrders().filter((o) => o.status === "FILLED").length, 2);
+      void x.shutdown();
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 
   test("X9. a crash leaves at most one incomplete frame, and never a corrupt one", () => {
     // Across every boundary, the log must always scan as clean or torn-tail.

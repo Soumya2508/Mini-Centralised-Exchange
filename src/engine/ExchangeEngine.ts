@@ -114,6 +114,92 @@ export type DecisionOutcome =
   | { readonly ok: false; readonly kind: "rejected"; readonly code: string; readonly message: string }
   | { readonly ok: false; readonly kind: "internal"; readonly code: string; readonly message: string };
 
+/**
+ * Does this recorded transaction allocate identifiers exactly where the engine
+ * is now?
+ *
+ * The codec checks relationships WITHIN a record. That is not enough: review
+ * 15 reproduced a checksummed credit whose `countersAfter` advanced
+ * `nextOrderId` from 1 to 500 and `nextTradeId` from 1 to 900. Every
+ * row-local rule held, every final invariant passed, and recovery accepted
+ * it - the next order placed then received id 500, with 499 identifiers
+ * silently skipped. Nothing about a credit constrains those counters inside
+ * its own record, so the constraint has to come from the engine's current
+ * state.
+ *
+ * Returns null when the progression is correct, or a message describing the
+ * first discrepancy.
+ */
+function checkIdentifierProgression(transaction: ResolvedTransaction, counters: Counters): string | null {
+  const after = transaction.countersAfter;
+
+  // ── Transaction sequence ──
+  if (transaction.transactionSeq !== counters.nextTransactionSeq) {
+    return `recorded transaction ${transaction.transactionSeq} does not follow the engine's next sequence ${counters.nextTransactionSeq}`;
+  }
+  if (transaction.expectedPredecessorSeq !== counters.nextTransactionSeq - 1) {
+    return `recorded predecessor ${transaction.expectedPredecessorSeq} does not match the applied sequence ${counters.nextTransactionSeq - 1}`;
+  }
+  if (after.nextTransactionSeq !== counters.nextTransactionSeq + 1) {
+    return `countersAfter.nextTransactionSeq ${after.nextTransactionSeq} must advance by exactly one from ${counters.nextTransactionSeq}`;
+  }
+
+  // ── Order identifiers ──
+  //
+  // A placement consumes exactly one, at the current value. Anything else -
+  // a credit, a cancellation - consumes none, so the counter must be
+  // untouched.
+  if (transaction.acceptedOrder !== null) {
+    if (transaction.acceptedOrder.orderId !== counters.nextOrderId) {
+      return `recorded order id ${transaction.acceptedOrder.orderId} is not the engine's next order id ${counters.nextOrderId}`;
+    }
+    if (after.nextOrderId !== counters.nextOrderId + 1) {
+      return `countersAfter.nextOrderId ${after.nextOrderId} must advance by exactly one from ${counters.nextOrderId}`;
+    }
+  } else if (after.nextOrderId !== counters.nextOrderId) {
+    return `a ${transaction.kind} transaction allocates no order id, but countersAfter.nextOrderId moved from ${counters.nextOrderId} to ${after.nextOrderId}`;
+  }
+
+  // ── Trade identifiers ──
+  //
+  // One per fill, starting at the current value and contiguous. A
+  // transaction with no fills must leave the counter alone.
+  if (transaction.trades.length > 0) {
+    const first = transaction.trades[0] as { tradeId: number };
+    if (first.tradeId !== counters.nextTradeId) {
+      return `recorded first trade id ${first.tradeId} is not the engine's next trade id ${counters.nextTradeId}`;
+    }
+    for (let i = 0; i < transaction.trades.length; i++) {
+      const t = transaction.trades[i] as { tradeId: number };
+      if (t.tradeId !== counters.nextTradeId + i) {
+        return `recorded trade ids are not contiguous from ${counters.nextTradeId}: entry ${i} is ${t.tradeId}`;
+      }
+    }
+    if (after.nextTradeId !== counters.nextTradeId + transaction.trades.length) {
+      return `countersAfter.nextTradeId ${after.nextTradeId} does not account for ${transaction.trades.length} trade(s) from ${counters.nextTradeId}`;
+    }
+  } else if (after.nextTradeId !== counters.nextTradeId) {
+    return `a transaction with no trades must not move countersAfter.nextTradeId, but it went from ${counters.nextTradeId} to ${after.nextTradeId}`;
+  }
+
+  // ── Headroom ──
+  //
+  // Every counter is a JS number used as an integer. Past 2^53 an increment
+  // can silently fail to change the value, so the exchange must stop long
+  // before that rather than discover it mid-transaction.
+  for (const [name, value] of [
+    ["nextTransactionSeq", after.nextTransactionSeq],
+    ["nextOrderId", after.nextOrderId],
+    ["nextTradeId", after.nextTradeId],
+  ] as const) {
+    if (!Number.isSafeInteger(value) || value >= Number.MAX_SAFE_INTEGER) {
+      return `countersAfter.${name} is ${value}, at or beyond the safe-integer limit; identifiers can no longer be allocated reliably`;
+    }
+  }
+
+  return null;
+}
+
 /** Handle -> staged work. Private to this module; single use. */
 const PREPARED = new WeakMap<PreparedDecision, { engine: ExchangeEngine; prepared: PreparedTransaction }>();
 
@@ -397,11 +483,9 @@ export class ExchangeEngine {
   public prepareRecorded(transaction: ResolvedTransaction): DecisionOutcome {
     this.#requireUsable("prepareRecorded");
     const counters = this.#counters;
-    if (transaction.transactionSeq !== counters.nextTransactionSeq) {
-      return {
-        ok: false, kind: "internal", code: "RECOVERY_SEQUENCE_MISMATCH",
-        message: `recorded transaction ${transaction.transactionSeq} does not follow the engine's next sequence ${counters.nextTransactionSeq}`,
-      };
+    const progression = checkIdentifierProgression(transaction, counters);
+    if (progression !== null) {
+      return { ok: false, kind: "internal", code: "RECOVERY_IDENTIFIER_PROGRESSION", message: progression };
     }
     const state = this.#state();
     const context = new PlanContext(

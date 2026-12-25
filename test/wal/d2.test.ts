@@ -384,10 +384,14 @@ describe("D2: recovery refusals", () => {
     w.appendDurable(Buffer.from(JSON.stringify(body), "utf8"));
     w.close();
 
+    // Refused by whichever check catches it first: the semantic contract, the
+    // identifier progression, the components during re-staging, or the
+    // integrated invariants. Any of those is a correct refusal; the assertion
+    // names them all rather than pinning the test to one message.
     assert.throws(() => DurableExchange.open(d, MARKET_INPUT), (e: unknown) =>
       e instanceof WalRecoveryError
-      && /(could not be prepared|fails \d+ invariant)/.test((e as Error).message),
-      "a forged transaction must be refused, by the components or by the invariants");
+      && /(not a coherent recorded result|could not be prepared|fails \d+ invariant)/.test((e as Error).message),
+      "a forged transaction must be refused");
     fs.rmSync(d, { recursive: true, force: true });
   });
 
@@ -412,7 +416,9 @@ describe("D2: recovery refusals", () => {
     w.close();
 
     assert.throws(() => DurableExchange.open(d, MARKET_INPUT), (e: unknown) =>
-      e instanceof WalRecoveryError && /appears twice in the log|one key names one decision|could not be prepared/.test((e as Error).message));
+      e instanceof WalRecoveryError
+      && /appears twice in the log|one key names one decision|could not be prepared|not a coherent recorded result/
+        .test((e as Error).message));
     fs.rmSync(d, { recursive: true, force: true });
   });
 });

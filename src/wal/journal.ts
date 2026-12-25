@@ -15,10 +15,26 @@ import type { UserId } from "../state/Accounts.js";
 import type { AuthorityDomain } from "../queue/identity.js";
 
 import { decodeRecord, encodeRecord, type WalRecord } from "./codec.js";
+import { MAX_PAYLOAD_BYTES } from "./format.js";
 import { WalLock } from "./lock.js";
 import { scanLog, logExists, type ScanOutcome } from "./scanner.js";
 import { reachCrash } from "./crashpoints.js";
 import { WalWriter } from "./writer.js";
+
+/**
+ * The longest rejection message a record carries.
+ *
+ * Applied to the LIVE outcome as well as the persisted one. Previously only
+ * the record was truncated, so a long message came back in full before a
+ * restart and clipped afterwards - the same key returning two different
+ * answers, which is exactly what an idempotency guarantee is supposed to
+ * rule out.
+ */
+export const MAX_REJECTION_MESSAGE = 1024;
+
+export function boundMessage(message: string): string {
+  return message.length <= MAX_REJECTION_MESSAGE ? message : message.slice(0, MAX_REJECTION_MESSAGE);
+}
 
 export interface DecisionIdentity {
   readonly domain: AuthorityDomain;
@@ -74,19 +90,22 @@ export class Journal {
    */
   public static create(directory: string, market: Market, counters: Counters): Journal {
     const lock = WalLock.acquire(directory);
+    let writer: WalWriter | null = null;
     try {
       if (logExists(directory)) {
         throw new WalRecoveryError(`a log already exists at ${directory}; use Journal.open to recover it`);
       }
-      const writer = WalWriter.create(directory);
-      try {
-        writer.appendDurable(encodeRecord({ type: "genesis", decisionSeq: 0, market, counters }));
-      } catch (error) {
-        writer.close();
-        throw error;
-      }
-      return new Journal(directory, lock, writer, market, 1);
+      writer = WalWriter.create(directory);
+      writer.appendDurable(encodeRecord({ type: "genesis", decisionSeq: 0, market, counters }));
+      const journal = new Journal(directory, lock, writer, market, 1);
+      writer = null;                 // ownership transferred; do not close it below
+      return journal;
     } catch (error) {
+      // Both the descriptor and the lock are released on every failure path.
+      // Leaking the descriptor would hold the file open for the life of the
+      // process, and leaving the lock would block every later startup with a
+      // message telling an operator to remove it by hand.
+      if (writer !== null) writer.close();
       lock.release();
       throw error;
     }
@@ -101,19 +120,22 @@ export class Journal {
    */
   public static open(directory: string, expectedMarket: Market): { journal: Journal; recovered: RecoveredLog } {
     const lock = WalLock.acquire(directory);
+    let writer: WalWriter | null = null;
     try {
       if (!logExists(directory)) {
         throw new WalRecoveryError(`no log at ${directory}; use Journal.create to start one`);
       }
       const recovered = readLog(directory, expectedMarket);
-      const writer = WalWriter.open(directory, recovered.appendOffset);
+      // Opening synchronises the retained prefix, so a durability failure here
+      // refuses startup rather than exposing state that may not survive.
+      writer = WalWriter.open(directory, recovered.appendOffset);
       const last = recovered.records[recovered.records.length - 1];
       const nextDecisionSeq = last === undefined ? 1 : last.decisionSeq + 1;
-      return {
-        journal: new Journal(directory, lock, writer, recovered.market, nextDecisionSeq),
-        recovered,
-      };
+      const journal = new Journal(directory, lock, writer, recovered.market, nextDecisionSeq);
+      writer = null;
+      return { journal, recovered };
     } catch (error) {
+      if (writer !== null) writer.close();
       lock.release();
       throw error;
     }
@@ -126,17 +148,11 @@ export class Journal {
    * afterwards and not before: nothing authoritative may move ahead of this.
    */
   public async recordAccepted(id: DecisionIdentity, transaction: ResolvedTransaction): Promise<number> {
-    const decisionSeq = this.#take();
-    const frame = encodeRecord({
+    return this.#record((decisionSeq) => encodeRecord({
       type: "accepted", decisionSeq,
       domain: id.domain, identity: id.identity, idempotencyKey: id.idempotencyKey,
       userId: id.userId, transaction,
-    });
-    reachCrash("beforeAppend");
-    this.#writer.append(frame);
-    reachCrash("afterAppendBeforeFsync");
-    await this.#writer.syncAsync();
-    return decisionSeq;
+    }));
   }
 
   /**
@@ -149,25 +165,58 @@ export class Journal {
    * this exists at all.
    */
   public async recordRejected(id: DecisionIdentity, code: string, message: string): Promise<number> {
-    const decisionSeq = this.#take();
-    const frame = encodeRecord({
+    return this.#record((decisionSeq) => encodeRecord({
       type: "rejected", decisionSeq,
       domain: id.domain, identity: id.identity, idempotencyKey: id.idempotencyKey,
       userId: id.userId,
-      rejection: { code, message: message.slice(0, 1024) },
-    });
+      rejection: { code, message: boundMessage(message) },
+    }));
+  }
+
+  /**
+   * Append one decision durably, advancing the sequence only once it is there.
+   *
+   * The sequence used to be consumed before the append. Any failure after
+   * that - an oversized frame, a write error - left the number spent with no
+   * record carrying it, so the next successful record would sit one past the
+   * log's last and recovery would refuse the whole log for a sequence gap
+   * that no crash had caused.
+   *
+   * The candidate is therefore encoded, size-checked and appended first, and
+   * `#decisionSeq` moves only afterwards. A refused oversized frame now costs
+   * nothing at all: no sequence, no bytes, no financial mutation.
+   */
+  async #record(encode: (decisionSeq: number) => Buffer): Promise<number> {
+    if (this.#closed) throw new WalRecoveryError("the journal is closed");
+
+    // Headroom first: past the safe-integer range an increment can silently
+    // fail to change the value, which would reuse a decision sequence.
+    const candidate = this.#decisionSeq;
+    if (!Number.isSafeInteger(candidate) || candidate >= Number.MAX_SAFE_INTEGER) {
+      throw new WalRecoveryError(
+        `the decision sequence has reached ${candidate}, the safe-integer limit; no further decision can be `
+        + "recorded without risking a reused sequence",
+      );
+    }
+
+    const frame = encode(candidate);
+    if (frame.length > MAX_PAYLOAD_BYTES) {
+      // Refused before anything is spent. A transaction this large would be a
+      // sweep across an implausible number of makers; the limit exists so one
+      // corrupt length cannot drive a huge allocation, and the same bound has
+      // to be enforced on the way out.
+      throw new WalRecoveryError(
+        `this decision encodes to ${frame.length} bytes, above the ${MAX_PAYLOAD_BYTES}-byte frame limit; `
+        + "it has not been recorded and no decision sequence was consumed",
+      );
+    }
+
     reachCrash("beforeAppend");
     this.#writer.append(frame);
     reachCrash("afterAppendBeforeFsync");
     await this.#writer.syncAsync();
-    return decisionSeq;
-  }
-
-  #take(): number {
-    if (this.#closed) throw new WalRecoveryError("the journal is closed");
-    const seq = this.#decisionSeq;
-    this.#decisionSeq += 1;
-    return seq;
+    this.#decisionSeq = candidate + 1;      // durable, so the number is spent
+    return candidate;
   }
 
   public close(): void {

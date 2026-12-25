@@ -51,7 +51,7 @@ import type { BalanceView, UserId } from "../state/Accounts.js";
 import type { OrderRecord } from "../state/OrderStore.js";
 import type { LevelView } from "../state/OrderBook.js";
 import { snapshotPlainObject, type Market, type Side } from "../domain/units.js";
-import type { Journal, DecisionIdentity } from "../wal/journal.js";
+import { boundMessage, type Journal, type DecisionIdentity } from "../wal/journal.js";
 import { reachCrash } from "../wal/crashpoints.js";
 import { RingQueue } from "./RingQueue.js";
 import {
@@ -283,6 +283,15 @@ interface RegistryEntry {
 /** `command` and `idempotencyKey`; a couple spare for forward compatibility. */
 const MAX_ENVELOPE_KEYS = 4;
 
+/**
+ * Default number of idempotency keys retained.
+ *
+ * Exported because durable recovery has to compare the number of decisions in
+ * the log against this exact value. It was duplicated there, which would have
+ * made the comparison wrong the moment either copy changed.
+ */
+export const DEFAULT_IDEMPOTENCY_CAPACITY = 10_000;
+
 const OWNED = new WeakSet<ExchangeEngine>();
 
 /**
@@ -386,7 +395,7 @@ export class CommandBus {
     // would THROW once poisoned instead of returning a poisoned outcome.
     this.#market = engine.market;
     this.#queue = new RingQueue<QueueEntry>(options.queueCapacity ?? 1024);
-    const cap = options.idempotencyCapacity ?? 10_000;
+    const cap = options.idempotencyCapacity ?? DEFAULT_IDEMPOTENCY_CAPACITY;
     if (!Number.isSafeInteger(cap) || cap < 1) throw new RangeError("idempotencyCapacity must be a positive safe integer");
     this.#registryCapacity = cap;
     const y = options.yieldEvery ?? 32;
@@ -765,6 +774,15 @@ export class CommandBus {
       if (decision.kind === "internal") {
         // Nothing was applied and nothing is recorded: an internal failure is
         // not a business decision and must not be written as though it were.
+        //
+        // RESTART SEMANTICS, stated because it is a real difference in
+        // behaviour: this outcome is cached in the live registry but never
+        // reaches the log, so after a restart the key is unknown and a retry
+        // executes as a first attempt. That is safe precisely because an
+        // internal failure proves nothing was applied - there is no financial
+        // effect for the retry to duplicate. The guarantee a caller gets is
+        // therefore narrower than for accepted and rejected decisions, and is
+        // documented as such rather than implied to be the same.
         return Object.freeze({
           status: "internal" as const, code: decision.code, message: decision.message, duplicate: false,
         });
@@ -772,13 +790,16 @@ export class CommandBus {
       // ── A deterministic business rejection IS a decision. It must be
       // durable before it is returned, or a restart would lose it and a retry
       // under the same key could succeed against later state. ──
+      // Bounded identically to what is persisted, so the same key cannot
+      // return a long message now and a clipped one after a restart.
+      const message = boundMessage(decision.message);
       try {
-        await journal.recordRejected(id, decision.code, decision.message);
+        await journal.recordRejected(id, decision.code, message);
       } catch (error) {
         return this.#failStopOutcome(error, "recording a rejection failed");
       }
       return Object.freeze({
-        status: "rejected" as const, code: decision.code, message: decision.message, duplicate: false,
+        status: "rejected" as const, code: decision.code, message, duplicate: false,
       });
     }
 

@@ -67,9 +67,36 @@ export class WalWriter {
       }
       // Truncate a repaired tail, then make the truncation itself durable
       // before anything is appended over it.
-      if (offset < size) {
-        fs.ftruncateSync(fd, offset);
+      if (offset < size) fs.ftruncateSync(fd, offset);
+
+      // ── Synchronise the RETAINED prefix, clean scan or not ──
+      //
+      // Previously this fsync happened only when a tail was truncated. A
+      // complete frame can survive process termination without ever having
+      // been fsynced - its bytes sit in the page cache, which does not die
+      // with the process - so a clean scan proved only that the record was
+      // READABLE, not that it was durable. Recovery then applied it and
+      // served a retry as a successful duplicate, acknowledging a decision
+      // whose record had never been made durable at all.
+      //
+      // Reading a complete valid frame does not establish durability. This
+      // does, and it must happen before any recovered state or completed
+      // idempotency outcome is exposed.
+      //
+      // Routed through the same fault hook as every other barrier, so the
+      // boundary can actually be tested rather than assumed: a bare
+      // fs.fsyncSync here would have been untestable and indistinguishable
+      // from not syncing at all.
+      try {
+        const fault = takeWalFault(["fsync-error"]);
+        if (fault?.kind === "fsync-error") throw new Error("injected fsync failure");
         fs.fsyncSync(fd);
+      } catch (error) {
+        throw new WalWriteError(
+          "synchronising the retained write-ahead log failed during recovery; its durability cannot be "
+          + "established, so startup is refused rather than exposing state that may not survive",
+          "sync", null, error,
+        );
       }
     } catch (error) {
       fs.closeSync(fd);
@@ -158,7 +185,7 @@ export class WalWriter {
    */
   #write(fd: number, frame: Buffer, written: number, startedAt: number): number {
     const remaining = frame.length - written;
-    const fault = takeWalFault(this, ["short-write", "write-error", "write-zero"]);
+    const fault = takeWalFault(["short-write", "write-error", "write-zero"]);
     switch (fault?.kind) {
       case "short-write": {
         const n = Math.max(0, Math.min(fault.bytes, remaining));
@@ -189,7 +216,7 @@ export class WalWriter {
     const fd = this.#assertUsable();
     if (this.#appendedSinceSync === 0) return;
     try {
-      const fault = takeWalFault(this, ["fsync-error"]);
+      const fault = takeWalFault(["fsync-error"]);
       if (fault?.kind === "fsync-error") throw new Error("injected fsync failure");
       fs.fsyncSync(fd);
     } catch (error) {
@@ -217,7 +244,7 @@ export class WalWriter {
     const fd = this.#assertUsable();
     if (this.#appendedSinceSync === 0) return;
     try {
-      const fault = takeWalFault(this, ["fsync-error"]);
+      const fault = takeWalFault(["fsync-error"]);
       if (fault?.kind === "fsync-error") throw new Error("injected fsync failure");
       await new Promise<void>((resolve, reject) => {
         fs.fsync(fd, (error) => { if (error) reject(error); else resolve(); });

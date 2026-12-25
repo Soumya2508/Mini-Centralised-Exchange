@@ -22,15 +22,24 @@ export type WalFault =
   /** Throw from fsync, so durability is unknown. */
   | { readonly kind: "fsync-error" };
 
-const armed = new WeakMap<object, WalFault>();
+/**
+ * One armed fault for the process.
+ *
+ * Keyed by target originally, which worked only for a writer the test
+ * constructed itself. A `Journal` owns its writer privately - deliberately, so
+ * nothing can append behind its back - so a journal-level test could not reach
+ * it and the fault silently never fired. A module-level slot reaches every
+ * writer without any of them having to be exposed.
+ */
+let armedFault: WalFault | null = null;
 
-/** Arm `target` to misbehave once. Tests only. */
-export function armWalFault(target: object, fault: WalFault): void {
-  armed.set(target, fault);
+/** Arm the next matching operation to misbehave once. Tests only. */
+export function armWalFault(fault: WalFault): void {
+  armedFault = fault;
 }
 
-export function disarmWalFault(target: object): void {
-  armed.delete(target);
+export function disarmWalFault(): void {
+  armedFault = null;
 }
 
 /**
@@ -41,9 +50,9 @@ export function disarmWalFault(target: object): void {
  * and proceed normally, so the fsync never saw it and the test silently
  * exercised nothing.
  */
-export function takeWalFault(target: object, kinds: readonly WalFault["kind"][]): WalFault | undefined {
-  const fault = armed.get(target);
-  if (fault === undefined || !kinds.includes(fault.kind)) return undefined;
-  armed.delete(target);
+export function takeWalFault(kinds: readonly WalFault["kind"][]): WalFault | undefined {
+  const fault = armedFault;
+  if (fault === null || !kinds.includes(fault.kind)) return undefined;
+  armedFault = null;
   return fault;
 }

@@ -138,8 +138,38 @@ export function syncDirectory(directory: string): void {
     fs.fsyncSync(fd);
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
-    if (code !== "EISDIR" && code !== "EPERM" && code !== "EINVAL" && code !== "EACCES") throw error;
+    // EINVAL and EPERM mean this platform does not support fsync on a
+    // directory at all - the call is meaningless rather than failed, and
+    // refusing to run would make the exchange unusable there. Everything else
+    // is a real failure of a durability step and is propagated: swallowing
+    // EACCES or EIO would leave a file whose NAME may not survive a crash
+    // while reporting success.
+    if (code !== "EINVAL" && code !== "EPERM") {
+      throw new DirectorySyncError(
+        `synchronising the directory ${directory} failed (${String(code)}); a file created in it may not survive `
+        + "a crash, so durability cannot be claimed",
+        error,
+      );
+    }
+    unsupportedDirectorySync = true;
   } finally {
     if (fd !== null) fs.closeSync(fd);
   }
 }
+
+export class DirectorySyncError extends Error {
+  public constructor(message: string, public override readonly cause?: unknown) {
+    super(message);
+    this.name = "DirectorySyncError";
+  }
+}
+
+/**
+ * True once a directory fsync has been refused as unsupported.
+ *
+ * Reported rather than hidden: on such a platform a newly created log's name
+ * is not known to be durable, and any durability claim has to be qualified
+ * accordingly.
+ */
+let unsupportedDirectorySync = false;
+export function directorySyncUnsupported(): boolean { return unsupportedDirectorySync; }
