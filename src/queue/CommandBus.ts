@@ -214,8 +214,17 @@ export interface Watermarks {
   /** Last decision covered by a RETURNED fsync, and the offset that fsync covered. */
   readonly durableSeq: number;
   readonly durableOffset: number;
-  /** Last decision acknowledged to callers and visible to committed reads. */
+  /**
+   * Last decision acknowledged to callers and visible to committed reads, and
+   * the WAL offset just past it.
+   *
+   * These two are maintained TOGETHER and must be read together: a consumer
+   * that samples a sequence and an offset separately can pair a sequence from
+   * one batch with an offset from the next. `publishedBoundary()` returns them
+   * as one coherent value for exactly that reason.
+   */
   readonly publishedSeq: number;
+  readonly publishedOffset: number;
   /** Decisions appended and applied but not yet covered by a successful fsync. */
   readonly speculativeDecisions: number;
 }
@@ -429,6 +438,8 @@ export class CommandBus {
     readonly entry: QueueEntry;
     readonly outcome: CachedOutcome;
     readonly decisionSeq: number;
+    /** The WAL offset just past this decision's frame. */
+    readonly endOffset: number;
   }> = [];
   /**
    * When this batch's first append happened, from the monotonic clock.
@@ -460,7 +471,7 @@ export class CommandBus {
   #batchStartedAt: bigint | null = null;
   #marks = {
     appendedSeq: 0, appendedOffset: 0, appliedSeq: 0,
-    durableSeq: 0, durableOffset: 0, publishedSeq: 0,
+    durableSeq: 0, durableOffset: 0, publishedSeq: 0, publishedOffset: 0,
   };
   #batchCounters = {
     flushes: 0, decisionsSynchronised: 0, bySize: 0, byQueueEmpty: 0, byAge: 0, byShutdown: 0,
@@ -586,6 +597,7 @@ export class CommandBus {
     }
     this.#marks = {
       appendedSeq: decisionSeq, appendedOffset: offset,
+      publishedOffset: offset,
       appliedSeq: decisionSeq,
       durableSeq: decisionSeq, durableOffset: offset,
       publishedSeq: decisionSeq,
@@ -998,6 +1010,7 @@ export class CommandBus {
         this.#marks.durableOffset = journal.appendOffset;
         this.#marks.appliedSeq = seq;               // a decided no-op
         this.#marks.publishedSeq = seq;             // returned to the caller below
+        this.#marks.publishedOffset = journal.appendOffset;
         this.#batchCounters.flushes += 1;
         this.#batchCounters.decisionsSynchronised += 1;
         this.#sizeHistogram.set(1, (this.#sizeHistogram.get(1) ?? 0) + 1);
@@ -1058,6 +1071,7 @@ export class CommandBus {
     }
     this.#marks.appliedSeq = this.#perDecisionSeq;
     this.#marks.publishedSeq = this.#perDecisionSeq;
+    this.#marks.publishedOffset = this.#marks.durableOffset;
     reachCrash("afterApplyBeforeResponse");
     return Object.freeze({ status: "accepted" as const, transaction: applied.transaction, duplicate: false });
   }
@@ -1116,7 +1130,7 @@ export class CommandBus {
       const rejected = Object.freeze({
         status: "rejected" as const, code: decision.code, message, duplicate: false,
       });
-      this.#park(entry, rejected, seq);
+      this.#park(entry, rejected, seq, journal.appendOffset);
       return { parked: rejected };
     }
 
@@ -1147,7 +1161,7 @@ export class CommandBus {
     const accepted = Object.freeze({
       status: "accepted" as const, transaction: applied.transaction, duplicate: false,
     });
-    this.#park(entry, accepted, seq);
+    this.#park(entry, accepted, seq, journal.appendOffset);
     return { parked: accepted };
   }
 
@@ -1157,9 +1171,9 @@ export class CommandBus {
     this.#batchStartedAt ??= hrtime.bigint();
   }
 
-  #park(entry: QueueEntry, outcome: CachedOutcome, decisionSeq: number): void {
+  #park(entry: QueueEntry, outcome: CachedOutcome, decisionSeq: number, endOffset: number): void {
     this.#phase = "constructing";
-    this.#parked.push({ entry, outcome, decisionSeq });
+    this.#parked.push({ entry, outcome, decisionSeq, endOffset });
   }
 
   /** Why this batch should be flushed now, or null to keep accumulating. */
@@ -1225,6 +1239,9 @@ export class CommandBus {
       // retry attached to the pending completion instead of receiving a
       // finished decision.
       this.#marks.publishedSeq = parked.decisionSeq;
+      // Each parked decision records the offset just past its own frame, so
+      // the pair stays coherent part-way through publishing a batch.
+      this.#marks.publishedOffset = parked.endOffset;
       parked.entry.settle(parked.outcome);
       reachCrash("afterResponse");
     }
@@ -1389,6 +1406,7 @@ export class CommandBus {
       durableSeq: this.#marks.durableSeq,
       durableOffset: this.#marks.durableOffset,
       publishedSeq: this.#marks.publishedSeq,
+      publishedOffset: this.#marks.publishedOffset,
       speculativeDecisions: this.#parked.length,
     });
   }

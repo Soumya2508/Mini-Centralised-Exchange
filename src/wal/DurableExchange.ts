@@ -517,6 +517,28 @@ export class DurableExchange {
     }
   }
 
+  /**
+   * The authorised published boundary, as ONE coherent value.
+   *
+   * A consumer must not sample a sequence and an offset separately and combine
+   * them: between the two reads a batch can publish, pairing one batch's
+   * sequence with the next batch's offset and authorising bytes the sequence
+   * does not cover. This returns both from a single read, together with the
+   * directory so a reader can identify which history they belong to.
+   *
+   * It reports PUBLISHED progress, not appended: a frame being present in the
+   * file says it was written, not that it was fsynced, and durability must
+   * never be inferred from file length.
+   */
+  public publishedBoundary(): { decisionSeq: number; walOffset: number; directory: string } {
+    const marks = this.#bus.watermarks();
+    return Object.freeze({
+      decisionSeq: marks.publishedSeq,
+      walOffset: marks.publishedOffset,
+      directory: this.#journal.directory,
+    });
+  }
+
   /** Checkpoint failures so far. A snapshot failure is never fatal. */
   public get snapshotFailures(): readonly string[] { return this.#snapshotFailures; }
   public get lastSnapshotSeq(): number { return this.#lastSnapshotSeq; }
