@@ -139,9 +139,69 @@ asks — and may see stale data in between. That is a deliberate limitation.
 
 `durability-unknown` is the one that matters most. It is **not** a rejection: a
 rejection means a decision was made not to execute, and unknown means nobody
-can say yet. Retrying it under the same idempotency key is safe and is the
-correct response; treating it as a failure risks losing a trade, and retrying
-it with a new key risks duplicating one.
+can say yet.
+
+**Whether a retry is safe depends on whether the original request carried an
+idempotency key**, and the response says which case applies:
+
+```json
+{ "error": {
+    "category": "durability-unknown",
+    "code": "DURABILITY_UNKNOWN",
+    "retryable": true,
+    "retryWithSameIdempotencyKey": true,
+    "recovery": "Retry the identical request with the SAME idempotency key. ..."
+} }
+```
+
+- `retryWithSameIdempotencyKey: true` — the request supplied a key. Retry the
+  identical request with that same key. If the decision was recorded, the
+  original outcome comes back; if it was not, it executes exactly once.
+- `retryWithSameIdempotencyKey: false` — the request supplied **no** key. There
+  is no safe retry: resubmitting may execute it a second time. Read back the
+  affected orders and balances to establish what happened, then decide. Supply
+  an idempotency key on mutations so this case does not arise.
+
+Note what `durability-unknown` does **not** cover. A request refused by a
+writer that had *already* fail-stopped never reached the log, so nothing about
+it is uncertain: it returns `poisoned`, is not retryable, and carries no
+recovery field. Distinguishing the two is the whole point of the category —
+conflating them either loses a trade that committed or retries one that never
+happened.
+
+### Acknowledgement metadata
+
+An accepted mutation returns, alongside `result`:
+
+```json
+{ "outcome": "accepted", "duplicate": false,
+  "result": { "transactionSeq": 6, "order": { ... }, "trades": [ ... ] },
+  "acknowledgement": {
+    "refreshAfterDecisionSeq": 7,
+    "refreshTargetIs": "writer-published-watermark-at-acknowledgement",
+    "note": "A projected read is fresh enough for this command once its asOfDecisionSeq reaches refreshAfterDecisionSeq. ..."
+  } }
+```
+
+`transactionSeq` and `refreshAfterDecisionSeq` are **different counters** and
+must not be compared with each other:
+
+- `transactionSeq` is financial. It is allocated only when a command executes,
+  so rejections do not advance it.
+- `refreshAfterDecisionSeq` is a WAL decision watermark. Every decision
+  advances it, rejections included.
+
+They therefore diverge the first time anything is refused. Comparing a
+projected `asOfDecisionSeq` against `transactionSeq` would report a projection
+as stale (or fresh) for reasons that have nothing to do with its freshness.
+
+`refreshAfterDecisionSeq` is the writer's published watermark sampled
+coherently just after this command was acknowledged. It is a **conservative**
+target: at or after this command's own decision, and possibly after other
+commands' decisions too. The bus does not report a command's own decision
+sequence, and this field does not claim to be it — a projection that has
+reached this watermark has certainly included this command, which is what a
+client needs in order to know when to refresh.
 
 Disconnecting an HTTP client does **not** cancel a command that has already
 been admitted. The command completes and is recorded; the client simply does

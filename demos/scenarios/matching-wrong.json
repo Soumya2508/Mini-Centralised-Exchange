@@ -1,0 +1,83 @@
+{
+  "name": "matching, with a DELIBERATELY INCORRECT assertion",
+  "description": "Identical to the matching scenario except that the expected trade count and Alice BTC balance are deliberately wrong. This run MUST fail; a pass would mean verification is not checking anything.",
+  "balances": [
+    {
+      "user": "alice",
+      "asset": "USDT",
+      "amount": "100000.00"
+    },
+    {
+      "user": "bob",
+      "asset": "BTC",
+      "amount": "1.00000000"
+    },
+    {
+      "user": "carol",
+      "asset": "BTC",
+      "amount": "1.00000000"
+    }
+  ],
+  "groups": [
+    {
+      "mode": "sequential",
+      "label": "resting sells",
+      "commands": [
+        {
+          "user": "bob",
+          "side": "sell",
+          "price": "68000.00",
+          "quantity": "0.00500000"
+        },
+        {
+          "user": "carol",
+          "side": "sell",
+          "price": "68100.00",
+          "quantity": "0.00500000"
+        },
+        {
+          "user": "bob",
+          "side": "sell",
+          "price": "68200.00",
+          "quantity": "0.00500000"
+        }
+      ]
+    },
+    {
+      "mode": "sequential",
+      "label": "a taker willing to pay more than any resting price",
+      "commands": [
+        {
+          "user": "alice",
+          "side": "buy",
+          "price": "68500.00",
+          "quantity": "0.02000000"
+        }
+      ]
+    }
+  ],
+  "expect": {
+    "acceptedCount": 4,
+    "tradeCount": 99,
+    "totalTradedQuantity": "7.77700000",
+    "balances": [
+      {
+        "user": "alice",
+        "asset": "BTC",
+        "available": "0.01500000",
+        "locked": "0.00000000"
+      },
+      {
+        "user": "bob",
+        "asset": "USDT",
+        "available": "681.000000"
+      },
+      {
+        "user": "carol",
+        "asset": "USDT",
+        "available": "340.500000"
+      }
+    ]
+  },
+  "verifyAgainstReference": true
+}

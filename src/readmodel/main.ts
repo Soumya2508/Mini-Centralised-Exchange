@@ -15,7 +15,10 @@ import * as fs from "node:fs";
 import { createMarket } from "../domain/units.js";
 import { Database } from "../postgres/db.js";
 import { installExactTypeParsers } from "../postgres/numeric.js";
-import { migrateReadModel, setReadModelMarket, readReadModelMarket } from "./migrate.js";
+import {
+  ensureReadModelMarket, migrateReadModel, setReadModelMarket, readReadModelMarket,
+} from "./migrate.js";
+import { readCursor } from "./cursor.js";
 import { ProjectionWorker, projectionStatus } from "./worker.js";
 import { rebuildReadModel } from "./rebuild.js";
 
@@ -87,7 +90,19 @@ async function main(): Promise<void> {
       };
     }
     const market = createMarket(marketInput);
+    // The WAL's genesis record is authoritative for what market a history
+    // belongs to. Checking the read model's metadata alone would accept a
+    // market that merely agrees with a previous run of this same process -
+    // including one started with a wrong --market and recorded on its first
+    // run. ensureReadModelMarket compares against genesis and then records.
+    await ensureReadModelMarket(db, args.wal, market);
     await setReadModelMarket(db, market);
+
+    // "No rows yet" is reported as an initialised, empty projection; a
+    // missing cursor row is reported as uninitialised. They are different
+    // states and a client that cannot tell them apart cannot tell "nothing
+    // has happened" from "nothing is running".
+    const existingCursor = await readCursor(db);
 
     if (args.rebuild) {
       const report = await rebuildReadModel(db, args.wal, market);
@@ -98,6 +113,23 @@ async function main(): Promise<void> {
     const worker = new ProjectionWorker(db, args.wal, market, {
       onBatch: (report) => {
         process.stdout.write(`${JSON.stringify({ batch: report })}\n`);
+      },
+      onStarted: (state) => {
+        // Written from inside the worker, once the lease is held and the
+        // cursor verified. Previously this line was written before run() was
+        // even called.
+        process.stdout.write(`${JSON.stringify({
+          ready: true, pid: process.pid,
+          cursorInitialised: state.cursorInitialised,
+          maintenanceLeaseHeld: state.maintenanceLeaseHeld,
+          projectionInitialised: existingCursor !== null,
+        })}\n`);
+      },
+      onOwnershipLost: () => {
+        process.stderr.write(`${JSON.stringify({
+          event: "maintenance-ownership-lost",
+          note: "the lease session died with the database connection; reacquiring before resuming",
+        })}\n`);
       },
       onError: (error, consecutive) => {
         process.stderr.write(`${JSON.stringify({
@@ -110,10 +142,6 @@ async function main(): Promise<void> {
     const stop = (): void => { worker.stop(); };
     process.on("SIGINT", stop);
     process.on("SIGTERM", stop);
-
-    // A readiness line, so a benchmark harness can start its timed window only
-    // once the projector is actually consuming rather than still starting up.
-    process.stdout.write(`${JSON.stringify({ ready: true, pid: process.pid })}\n`);
 
     const stats = await worker.run();
     const status = await projectionStatus(db, args.wal);

@@ -25,6 +25,9 @@ import { Database } from "../src/postgres/db.js";
 import { installExactTypeParsers } from "../src/postgres/numeric.js";
 import { migrateReadModel, setReadModelMarket } from "../src/readmodel/migrate.js";
 import { readCursor } from "../src/readmodel/cursor.js";
+import {
+  acquireRebuildLock, maintenanceLockHolders,
+} from "../src/readmodel/maintenance.js";
 
 const MARKET_INPUT = {
   base: "BTC", quote: "USDT", baseDecimals: 8, quoteDecimals: 6,
@@ -228,12 +231,33 @@ async function main(): Promise<void> {
     const catchMs = Date.now() - catchStart;
     const trades = await verify.query("SELECT count(*)::bigint AS n FROM readmodel.trades");
     const tradeCount = Number((trades.rows[0] as Record<string, unknown>)["n"]);
+
+    // Review 19.1.2. Stopping the server destroys the lease's session, and an
+    // advisory lock dies with its session - so after an outage the cursor can
+    // be re-verified perfectly while the exclusion guarantee is simply gone.
+    // The question is whether anything holds the shared maintenance lock now.
+    const holders = await maintenanceLockHolders(verify);
+    say(`  maintenance lock holders after recovery: ${holders.shared} shared, `
+      + `${holders.exclusive} exclusive`);
+    const ownershipHeld = holders.shared >= 1;
+    say(`  projector holds maintenance ownership: ${ownershipHeld ? "YES" : "NO"}`);
+    // And an exclusive rebuild must still be excluded by it.
+    let rebuildExcluded = false;
+    try {
+      const release = await acquireRebuildLock(verify);
+      await release();
+      rebuildExcluded = false;   // it was NOT excluded
+    } catch {
+      rebuildExcluded = true;
+    }
+    say(`  a rebuild is still excluded by that ownership: ${rebuildExcluded ? "YES" : "NO"}`);
     say(`\n=== result ===`);
     say(`  projection reached decision ${String(final?.decisionSeq)} of ${target} in ${catchMs} ms`);
     say(`  trades projected: ${tradeCount} (expected ${first + shortAccepted + during + after})`);
     const exact = (final?.decisionSeq ?? 0) === target
       && tradeCount === first + shortAccepted + during + after;
     say(`  exact catch-up: ${exact ? "YES" : "NO"}`);
+    say(`  ownership reestablished: ${ownershipHeld && rebuildExcluded ? "YES" : "NO"}`);
     await verify.close();
 
     fs.mkdirSync("bench/results", { recursive: true });

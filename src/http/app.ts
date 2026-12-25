@@ -92,78 +92,119 @@ function validateConfig(config: AppConfig): void {
 }
 
 export async function startApp(config: AppConfig): Promise<RunningApp> {
-  // 1. configuration
+  // 1. configuration, before anything is opened
   validateConfig(config);
   const market = createMarket(config.market ?? DEFAULT_MARKET_INPUT);
 
-  // 2. the authoritative exchange, recovered before anything else
-  let exchange: DurableExchange;
-  try {
-    exchange = DurableExchange.open(config.walDirectory, config.market ?? DEFAULT_MARKET_INPUT, {
-      durability: "group-commit", maxBatchSize: 64, queueCapacity: 65_536,
-      idempotencyCapacity: 200_000,
-    });
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    if (/lock/i.test(message)) {
-      throw new Error(
-        `${message}\n\nThe write-ahead log directory is owned exclusively. If a previous process `
-        + "died without releasing it, confirm no exchange is running against this directory and "
-        + "then remove the lock file named above. It is never removed automatically: a live owner "
-        + "and a dead one look identical from outside, and removing the wrong lock admits two "
-        + "writers to one log.",
-      );
-    }
-    throw error;
-  }
-  const recovery = exchange.recovery as unknown as Record<string, unknown>;
-
-  // 3. the published boundary, so a projector has something to read
-  exchange.announceBoundaryTo(config.announceBoundaryIntervalMs ?? 25);
-
-  // 4. adapters
+  // Everything acquired past this point is released if a later step fails.
+  // Without this, a failure after the exchange took WAL ownership - an
+  // occupied HTTP port, for instance - left the lock held by a process that
+  // never started, so a corrected retry on the same directory was refused.
+  let exchange: DurableExchange | null = null;
   let database: Database | null = null;
-  if (config.database !== undefined) {
-    installExactTypeParsers();
-    database = new Database({ ...config.database, max: 8 });
-  }
+  let server: ExchangeServer | null = null;
+  const unwind = async (): Promise<void> => {
+    // Each step is independent: one failing must not prevent the others.
+    if (server !== null) {
+      try { await server.close(); } catch { /* best effort */ }
+    }
+    if (exchange !== null) {
+      // shutdown() also clears the boundary publisher's timer and releases
+      // the WAL lock.
+      try { await exchange.shutdown(); } catch { /* best effort */ }
+    }
+    if (database !== null) {
+      try { await database.close(); } catch { /* best effort */ }
+    }
+  };
 
-  // Demo provisioning, under fixed keys so restarts do not re-credit.
-  if (config.provisionDemoBalances === true) {
-    for (const entry of DEMO_FUNDING) {
-      const asset = entry.asset === "base" ? market.base : market.quote;
-      const decimals = entry.asset === "base" ? market.baseDecimals : market.quoteDecimals;
-      const amount = parseDecimalToUnits(entry.amount, decimals, "amount");
-      const outcome = await exchange.submitAdmin({
-        command: { kind: "credit", userId: entry.userId, asset, amount: amount.toString() },
-        idempotencyKey: `demo-funding:${String(entry.userId)}:${asset}`,
+  try {
+    // 2. the authoritative exchange, recovered before anything else
+    try {
+      exchange = DurableExchange.open(config.walDirectory, config.market ?? DEFAULT_MARKET_INPUT, {
+        durability: "group-commit", maxBatchSize: 64, queueCapacity: 65_536,
+        idempotencyCapacity: 200_000,
       });
-      if (outcome.status !== "accepted") {
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (/lock/i.test(message)) {
         throw new Error(
-          `demo provisioning failed for user ${entry.userId} ${asset}: ${outcome.status}`);
+          `${message}\n\nThe write-ahead log directory is owned exclusively. If a previous process `
+          + "died without releasing it, confirm no exchange is running against this directory and "
+          + "then remove the lock file named above. It is never removed automatically: a live owner "
+          + "and a dead one look identical from outside, and removing the wrong lock admits two "
+          + "writers to one log.",
+        );
+      }
+      throw error;
+    }
+    const recovery = exchange.recovery as unknown as Record<string, unknown>;
+
+    // 3. the published boundary, so a projector has something to read
+    exchange.announceBoundaryTo(config.announceBoundaryIntervalMs ?? 25);
+
+    // 4. adapters
+    if (config.database !== undefined) {
+      installExactTypeParsers();
+      database = new Database({ ...config.database, max: 8 });
+    }
+
+    // Demo provisioning, under fixed keys so restarts do not re-credit.
+    if (config.provisionDemoBalances === true) {
+      for (const entry of DEMO_FUNDING) {
+        const asset = entry.asset === "base" ? market.base : market.quote;
+        const decimals = entry.asset === "base" ? market.baseDecimals : market.quoteDecimals;
+        const amount = parseDecimalToUnits(entry.amount, decimals, "amount");
+        const outcome = await exchange.submitAdmin({
+          command: { kind: "credit", userId: entry.userId, asset, amount: amount.toString() },
+          idempotencyKey: `demo-funding:${String(entry.userId)}:${asset}`,
+        });
+        if (outcome.status !== "accepted") {
+          throw new Error(
+            `demo provisioning failed for user ${entry.userId} ${asset}: ${outcome.status}`);
+        }
       }
     }
+
+    // 5. HTTP, only now
+    server = new ExchangeServer({
+      exchange, market, walDirectory: config.walDirectory,
+      database: database ?? undefined,
+      ...(config.enableAdmin === undefined ? {} : { enableAdmin: config.enableAdmin }),
+    });
+    const port = await server.listen(config.port);
+
+    const boundExchange = exchange;
+    const boundServer = server;
+    const boundDatabase = database;
+    // One shutdown promise shared by every caller, so concurrent callers all
+    // await the same completion instead of racing three teardowns.
+    let shutdownPromise: Promise<void> | null = null;
+
+    return {
+      exchange: boundExchange, server: boundServer, market, port,
+      database: boundDatabase, recovery,
+      async shutdown(): Promise<void> {
+        shutdownPromise ??= (async (): Promise<void> => {
+          // Reverse order: stop admitting, let admitted commands finish, drain
+          // the writer, publish the final boundary, then release. Each step is
+          // attempted even if an earlier one threw, and the first error is
+          // re-thrown once everything has been released.
+          let first: unknown = null;
+          try { await boundServer.close(); } catch (error) { first ??= error; }
+          try { await boundExchange.shutdown(); } catch (error) { first ??= error; }
+          if (boundDatabase !== null) {
+            try { await boundDatabase.close(); } catch (error) { first ??= error; }
+          }
+          if (first !== null) throw first;
+        })();
+        await shutdownPromise;
+      },
+    };
+  } catch (error) {
+    await unwind();
+    throw error;
   }
-
-  // 5. HTTP, only now
-  const server = new ExchangeServer({
-    exchange, market, walDirectory: config.walDirectory,
-    database: database ?? undefined,
-    ...(config.enableAdmin === undefined ? {} : { enableAdmin: config.enableAdmin }),
-  });
-  const port = await server.listen(config.port);
-
-  return {
-    exchange, server, market, port, database, recovery,
-    async shutdown(): Promise<void> {
-      // Order matters in reverse: stop admitting, let admitted commands
-      // finish, drain the writer, publish the final boundary, then release.
-      await server.close();              // stops admission, drains in-flight
-      await exchange.shutdown();         // drains, publishes final boundary,
-                                         // clears timers, releases WAL lock
-      if (database !== null) await database.close();
-    },
-  };
 }
 
 export { DEMO_USERS, DEMO_FUNDING };

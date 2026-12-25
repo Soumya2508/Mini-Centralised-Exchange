@@ -136,6 +136,20 @@ export interface SubmissionInternal {
  * determined. It is not the same as "did not happen" - a retry under the same
  * key may find the decision already recorded, or may not.
  */
+/**
+ * One admitted command, in admission order.
+ *
+ * `admissionSeq` is monotonic and assigned at the queue boundary, so it covers
+ * EVERY admitted command - accepted, rejected or duplicate - unlike an order
+ * identifier, which exists only for commands that executed successfully.
+ */
+export interface AdmissionRecord {
+  readonly admissionSeq: number;
+  readonly userId: number;
+  readonly kind: string;
+  readonly key: string | null;
+}
+
 export interface SubmissionPoisoned {
   readonly status: "poisoned";
   readonly code: "ENGINE_POISONED" | "ENGINE_THREW" | "DURABILITY_UNKNOWN";
@@ -328,6 +342,8 @@ interface QueueEntry {
   readonly settle: (outcome: SubmissionOutcome) => void;
   /** Zero when the bus has no observer, in which case no clock was read. */
   readonly admittedAt: bigint;
+  /** Monotonic admission order; 0 when the diagnostic is off. */
+  readonly admissionSeq: number;
   /**
    * What the journal records alongside the decision. Computed at admission
    * from the VALIDATED command, so it describes what will actually execute.
@@ -493,6 +509,27 @@ export class CommandBus {
   #shuttingDown = false;
   #shutdownComplete: Promise<void> | null = null;
   #counters = { submitted: 0, admitted: 0, executed: 0, duplicates: 0, refused: 0, highWater: 0, observerFailures: 0 };
+  /** Opt-in admission diagnostic; null unless a caller enabled it. */
+  #admissionLog: AdmissionRecord[] | null = null;
+  #admissionLogCapacity = 10_000;
+  #admissionCounter = 0;
+
+  /**
+   * Begin recording admission order. Off by default.
+   *
+   * For demonstrations and tests that need to show what order commands were
+   * admitted in. Bounded by `capacity`; older entries are discarded.
+   */
+  public recordAdmissions(capacity = 10_000): void {
+    this.#admissionLog ??= [];
+    this.#admissionLogCapacity = Math.max(1, Math.trunc(capacity));
+  }
+
+  /** The recorded admission order, oldest retained first. */
+  public admissions(): readonly AdmissionRecord[] {
+    return this.#admissionLog === null ? [] : [...this.#admissionLog];
+  }
+
   /**
    * Execution order, for differential comparison. Opt-in and bounded: it grew
    * without limit before, so a long-running process accumulated one entry per
@@ -788,11 +825,19 @@ export class CommandBus {
         resolve(outcome);
       };
 
+      // The admission sequence is assigned HERE, at the point the command
+      // actually enters the queue - which is what "admitted in this order"
+      // means. It is NOT the order identifier: order identifiers are
+      // allocated later, during successful execution, so they skip every
+      // rejection and every duplicate and cannot evidence admission order at
+      // all. Off by default and bounded: nothing is retained unless a caller
+      // asks, and then only the most recent entries.
+      const admissionSeq = this.#admissionLog === null ? 0 : ++this.#admissionCounter;
       const admitted = this.#queue.push({
         raw, domain, scoped, settle,
         admittedAt: this.#observer ? hrtime.bigint() : 0n,
         identity, key: typeof submittedKey === "string" ? submittedKey : null,
-        userId: command.userId,
+        userId: command.userId, admissionSeq,
       });
       if (!admitted) {
         // Queue full. The registry entry is removed by settle, so the key is
@@ -805,6 +850,15 @@ export class CommandBus {
         return;
       }
       this.#counters.admitted++;
+      if (this.#admissionLog !== null) {
+        this.#admissionLog.push({
+          admissionSeq, userId: command.userId, kind: command.kind,
+          key: typeof submittedKey === "string" ? submittedKey : null,
+        });
+        // Bounded: the oldest entries are dropped rather than growing without
+        // limit in a long run.
+        if (this.#admissionLog.length > this.#admissionLogCapacity) this.#admissionLog.shift();
+      }
       this.#counters.highWater = Math.max(this.#counters.highWater, this.#queue.size);
       this.#scheduleDrain();
     });

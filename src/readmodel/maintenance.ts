@@ -67,6 +67,43 @@ export class ProjectorLease {
   /** The error that killed this lease's connection, if any. */
   public get failure(): Error | null { return this.#failed; }
 
+  /**
+   * Whether this lease can still be relied on.
+   *
+   * A lease is held on a dedicated PostgreSQL session, and stopping the server
+   * destroys that session - which releases its advisory lock. A worker that
+   * resumed on a dead lease would be projecting with no exclusion guarantee at
+   * all, while a rebuild could take the exclusive lock and drop the schema
+   * underneath it.
+   */
+  public get alive(): boolean {
+    return !this.#released && this.#client !== null && this.#failed === null;
+  }
+
+  /**
+   * Confirm the session is still there AND still holds the lock.
+   *
+   * The error flag catches a connection that broke loudly; this catches one
+   * that was reset quietly, and confirms the lock itself rather than merely
+   * that a query succeeds.
+   */
+  public async verify(): Promise<boolean> {
+    if (!this.alive) return false;
+    const client = this.#client;
+    if (client === null) return false;
+    try {
+      const held = await client.query(
+        `SELECT count(*)::int AS n FROM pg_locks
+          WHERE locktype = 'advisory' AND objid = $1 AND mode = 'ShareLock'
+            AND granted AND pid = pg_backend_pid()`,
+        [String(MAINTENANCE_LOCK)]);
+      return Number((held.rows[0] as Record<string, unknown>)["n"]) === 1;
+    } catch (error) {
+      this.#failed = error instanceof Error ? error : new Error(String(error));
+      return false;
+    }
+  }
+
   public get held(): boolean { return !this.#released && this.#client !== null; }
 
   /** Release the lock and return the connection. Safe to call twice. */
@@ -77,13 +114,23 @@ export class ProjectorLease {
     this.#client = null;
     if (client === null) return;
     client.removeListener("error", this.#onError);
+    if (this.#failed !== null) {
+      // A connection that errored must be DESTROYED, not returned: its state
+      // is unknown and the pool would hand it to the next caller.
+      client.release(true);
+      return;
+    }
     try {
-      await client.query("SET statement_timeout = 0");
+      // RESET, not `SET ... = 0`. Setting it to zero leaves the pooled
+      // connection with NO statement timeout for whoever gets it next;
+      // RESET restores the server's configured default.
+      await client.query("RESET statement_timeout");
       await client.query("SELECT pg_advisory_unlock_shared($1)", [MAINTENANCE_LOCK]);
-    } catch {
-      // The connection may already be gone, which releases the lock anyway.
-    } finally {
       client.release();
+    } catch (error) {
+      // Releasing failed, so the connection's state is unknown too.
+      void error;
+      client.release(true);
     }
   }
 }
@@ -99,6 +146,11 @@ export async function acquireProjectorLease(
   db: Database, waitMs = 10_000,
 ): Promise<ProjectorLease> {
   const client = await db.pool.connect();
+  // Attached BEFORE the first query: a connection that dies during
+  // acquisition emits 'error' too, and an unhandled 'error' event ends the
+  // process.
+  const duringAcquire = (): void => { /* recorded by the query failing */ };
+  client.on("error", duringAcquire);
   try {
     // A bounded wait, so a projector blocked behind a rebuild reports that
     // rather than hanging. SET LOCAL would be wrong here: outside an explicit
@@ -106,10 +158,13 @@ export async function acquireProjectorLease(
     // leaked exclusive lock hung the projector indefinitely.
     await client.query(`SET statement_timeout = ${Math.max(1, Math.trunc(waitMs))}`);
     await client.query("SELECT pg_advisory_lock_shared($1)", [MAINTENANCE_LOCK]);
-    await client.query("SET statement_timeout = 0");
+    // Back to the server default for the rest of this session's life.
+    await client.query("RESET statement_timeout");
+    client.removeListener("error", duringAcquire);
     return new ProjectorLease(client);
   } catch (error) {
-    client.release();
+    client.removeListener("error", duringAcquire);
+    client.release(true);
     throw new MaintenanceLockError(
       `could not take the projector's maintenance lease: `
       + `${error instanceof Error ? error.message : String(error)}. `
@@ -157,6 +212,26 @@ export async function acquireRebuildLock(db: Database): Promise<() => Promise<vo
     client.removeListener("error", onError);
     client.release();
     throw error;
+  }
+}
+
+/**
+ * Confirm an exclusive rebuild lock is still held by this session.
+ *
+ * Checked the same way and for the same reason as the shared lease: if the
+ * session was destroyed, the lock went with it, and a rebuild that carried on
+ * would be dropping and rewriting a schema with no exclusion at all.
+ */
+export async function rebuildLockStillHeld(client: pg.PoolClient): Promise<boolean> {
+  try {
+    const held = await client.query(
+      `SELECT count(*)::int AS n FROM pg_locks
+        WHERE locktype = 'advisory' AND objid = $1 AND mode = 'ExclusiveLock'
+          AND granted AND pid = pg_backend_pid()`,
+      [String(MAINTENANCE_LOCK)]);
+    return Number((held.rows[0] as Record<string, unknown>)["n"]) === 1;
+  } catch {
+    return false;
   }
 }
 

@@ -28,6 +28,8 @@ import express, { type Express, type Request, type Response, type NextFunction }
 import type { Server } from "node:http";
 
 import type { Market } from "../domain/units.js";
+import type { ResolvedTransaction } from "../engine/Planner.js";
+import type { SubmissionOutcome } from "../queue/CommandBus.js";
 import type { DurableExchange } from "../wal/DurableExchange.js";
 import type { Database } from "../postgres/db.js";
 import { ReadModelQueries } from "../readmodel/queries.js";
@@ -36,7 +38,7 @@ import {
   parseEnum, parseIdentifier,
 } from "./decimal.js";
 import { DEMO_USERS, DEMO_USER_HEADER, resolveDemoIdentity, rejectBodyIdentity } from "./identity.js";
-import { categoriseOutcome, sendError } from "./errors.js";
+import { categoriseSubmission, sendError } from "./errors.js";
 import { publicBalance, publicMarket, publicTransaction } from "./serialize.js";
 
 export interface ServerOptions {
@@ -299,14 +301,11 @@ export class ExchangeServer {
       if (outcome === null) return;
 
       if (outcome.status === "accepted") {
-        res.status(outcome.duplicate ? 200 : 201).json({
-          outcome: "accepted",
-          duplicate: outcome.duplicate,
-          result: publicTransaction(market, outcome.transaction),
-        });
+        res.status(outcome.duplicate ? 200 : 201).json(
+          this.#acceptedBody(outcome.duplicate, outcome.transaction));
         return;
       }
-      this.#sendOutcomeError(res, outcome);
+      this.#sendOutcomeError(res, outcome, idempotencyKey !== undefined);
     }));
 
     app.post("/api/orders/:orderId/cancel", this.#handle(async (req, res) => {
@@ -327,14 +326,10 @@ export class ExchangeServer {
       if (outcome === null) return;
 
       if (outcome.status === "accepted") {
-        res.status(200).json({
-          outcome: "accepted",
-          duplicate: outcome.duplicate,
-          result: publicTransaction(market, outcome.transaction),
-        });
+        res.status(200).json(this.#acceptedBody(outcome.duplicate, outcome.transaction));
         return;
       }
-      this.#sendOutcomeError(res, outcome);
+      this.#sendOutcomeError(res, outcome, idempotencyKey !== undefined);
     }));
 
     // ── authoritative reads ──
@@ -378,13 +373,10 @@ export class ExchangeServer {
         }));
         if (outcome === null) return;
         if (outcome.status === "accepted") {
-          res.status(200).json({
-            outcome: "accepted", duplicate: outcome.duplicate,
-            result: publicTransaction(market, outcome.transaction),
-          });
+          res.status(200).json(this.#acceptedBody(outcome.duplicate, outcome.transaction));
           return;
         }
-        this.#sendOutcomeError(res, outcome);
+        this.#sendOutcomeError(res, outcome, idempotencyKey !== undefined);
       }));
     }
 
@@ -549,12 +541,56 @@ export class ExchangeServer {
     });
   }
 
-  /** Translate a non-accepted submission outcome into an error response. */
-  #sendOutcomeError(res: Response, outcome: { status: string; code?: string; message?: string }): void {
-    const category = categoriseOutcome(outcome.status, outcome.code);
-    const code = outcome.code ?? outcome.status.toUpperCase().replace(/-/g, "_");
-    const message = outcome.message ?? `the command was not accepted: ${outcome.status}`;
-    sendError(res, category, code, message);
+  /**
+   * Translate a non-accepted submission outcome into an error response.
+   *
+   * `idempotencyKeySupplied` decides whether safe keyed recovery may be
+   * claimed: without a key, retrying an uncertain mutation can execute it
+   * twice, so the guidance must say reconcile rather than retry.
+   */
+  #sendOutcomeError(
+    res: Response, outcome: SubmissionOutcome, idempotencyKeySupplied: boolean,
+  ): void {
+    if (outcome.status === "accepted") {
+      // Not reachable: callers handle acceptance before calling this.
+      sendError(res, "internal", "INTERNAL", "an internal error occurred");
+      return;
+    }
+    // Every non-accepted variant carries a code and a message, so no fallback
+    // is needed; the type system confirms it.
+    sendError(res, categoriseSubmission(outcome), outcome.code, outcome.message,
+      { idempotencyKeySupplied });
+  }
+
+  /**
+   * The body of an accepted mutation, with refresh metadata.
+   *
+   * `transactionSeq` is a FINANCIAL counter and is not comparable with a
+   * projected `asOfDecisionSeq`: rejected decisions advance the WAL decision
+   * sequence without allocating a transaction identifier, so the two diverge
+   * the first time anything is refused.
+   *
+   * `refreshAfterDecisionSeq` is the writer's published decision watermark,
+   * sampled coherently just after acknowledgement. It is a CONSERVATIVE
+   * refresh target - at or after this command's own decision, possibly after
+   * other commands' too - and is labelled as such rather than presented as
+   * this command's exact sequence, which the bus does not report.
+   */
+  #acceptedBody(duplicate: boolean, transaction: ResolvedTransaction): Record<string, unknown> {
+    const boundary = this.#options.exchange.publishedBoundary();
+    return {
+      outcome: "accepted",
+      duplicate,
+      // Unchanged on an idempotent retry: this is the original recorded result.
+      result: publicTransaction(this.#options.market, transaction),
+      acknowledgement: {
+        refreshAfterDecisionSeq: boundary.decisionSeq,
+        refreshTargetIs: "writer-published-watermark-at-acknowledgement",
+        note: "A projected read is fresh enough for this command once its asOfDecisionSeq reaches "
+          + "refreshAfterDecisionSeq. This is a conservative target, not this command's own "
+          + "decision sequence.",
+      },
+    };
   }
 
   public get queries(): ReadModelQueries | null { return this.#queries; }

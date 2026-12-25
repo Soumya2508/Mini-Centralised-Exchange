@@ -30,7 +30,9 @@ import {
   ProjectionError, advanceCursor, initialiseCursor, lockCursor, readCursor,
   type ProjectionCursor,
 } from "./cursor.js";
-import { assertBoundaryFitsLog, genesisDigest, readDecisions, verifyChain } from "./reader.js";
+import {
+  assertBoundaryAgreesWithCursor, assertBoundaryFitsLog, genesisDigest, readDecisions, verifyChain,
+} from "./reader.js";
 import { reachProjectionCrash } from "./crashpoints.js";
 import { acquireProjectorLease, type ProjectorLease } from "./maintenance.js";
 
@@ -114,7 +116,7 @@ export class Projector {
           + `this log's genesis is ${digest.slice(0, 16)}...). Rebuild the read model rather than mixing projections.`,
         );
       }
-      verifyChain(this.#directory, cursor.walOffset, cursor.historyChain);
+      verifyChain(this.#directory, cursor.walOffset, cursor.historyChain, cursor.decisionSeq);
       this.#cursor = cursor;
       return cursor;
     } catch (error) {
@@ -140,6 +142,9 @@ export class Projector {
     // The announced pair must be well-formed and must fit the log on disk
     // before any of it is trusted.
     assertBoundaryFitsLog(this.#directory, boundary);
+    // Cheap, and it catches the case the bounds alone cannot: the same offset
+    // announced with a different decision sequence.
+    assertBoundaryAgreesWithCursor(boundary, this.#cursor);
 
     if (cursor.decisionSeq > boundary.decisionSeq) {
       throw new ProjectionError(
@@ -250,6 +255,41 @@ export class Projector {
   }
 
   /**
+   * Whether this projector still holds the maintenance ownership it needs.
+   *
+   * A lease lives on a dedicated PostgreSQL session. Stopping the server
+   * destroys that session, and an advisory lock dies with its session - so
+   * after an outage the cursor can be re-verified perfectly while the
+   * exclusion guarantee is simply gone. Projecting then would race a rebuild
+   * that could take the exclusive lock and drop the schema underneath.
+   */
+  public async ownershipIntact(): Promise<boolean> {
+    if (this.#options.skipMaintenanceLease === true) return true;
+    const lease = this.#lease;
+    if (lease === null) return false;
+    return lease.verify();
+  }
+
+  /**
+   * Re-establish maintenance ownership after losing it.
+   *
+   * The dead lease is released first - which destroys its unusable connection
+   * rather than returning it to the pool - and a fresh one acquired. The
+   * caller must then re-verify the cursor and history before projecting
+   * again: ownership says nobody else may write, not that what is already
+   * written is still what this process believes.
+   */
+  public async reacquireOwnership(): Promise<void> {
+    if (this.#options.skipMaintenanceLease === true) return;
+    const stale = this.#lease;
+    this.#lease = null;
+    if (stale !== null) {
+      try { await stale.release(); } catch { /* already gone */ }
+    }
+    this.#lease = await acquireProjectorLease(this.#db);
+  }
+
+  /**
    * Release the maintenance lease.
    *
    * Called on shutdown and on a fatal error. Process death releases it too,
@@ -266,7 +306,7 @@ export class Projector {
   public async resynchronise(): Promise<ProjectionCursor> {
     const cursor = await readCursor(this.#db);
     if (cursor === null) throw new ProjectionError("the projection cursor row is missing");
-    verifyChain(this.#directory, cursor.walOffset, cursor.historyChain);
+    verifyChain(this.#directory, cursor.walOffset, cursor.historyChain, cursor.decisionSeq);
     this.#cursor = cursor;
     return cursor;
   }

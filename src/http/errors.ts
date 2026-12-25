@@ -29,6 +29,8 @@
 
 import type { Response } from "express";
 
+import type { SubmissionOutcome } from "../queue/CommandBus.js";
+
 export type ErrorCategory =
   | "invalid-input"
   | "business-rejection"
@@ -60,50 +62,94 @@ export interface ErrorBody {
     readonly field?: string;
     /** Whether retrying the identical request is safe and meaningful. */
     readonly retryable: boolean;
-    /** Present when retrying requires the same idempotency key to be safe. */
+    /** Present on an uncertain outcome: whether a keyed retry is safe. */
     readonly retryWithSameIdempotencyKey?: boolean;
+    /** What to do about an uncertain outcome, in plain words. */
+    readonly recovery?: string;
   };
 }
 
 export function sendError(
   res: Response, category: ErrorCategory, code: string, message: string,
-  extra: { field?: string } = {},
+  extra: { field?: string; idempotencyKeySupplied?: boolean } = {},
 ): void {
   const retryable = category === "queue-saturated" || category === "read-unavailable"
     || category === "durability-unknown";
+  // Safe keyed recovery is only claimed when the original request actually
+  // supplied a key. Without one, retrying an uncertain mutation may duplicate
+  // it, so the guidance says to reconcile instead of retry.
+  const keyed = extra.idempotencyKeySupplied === true;
   const body: ErrorBody = {
     error: {
       category, code, message,
       ...(extra.field === undefined ? {} : { field: extra.field }),
       retryable,
-      ...(category === "durability-unknown" ? { retryWithSameIdempotencyKey: true } : {}),
+      ...(category === "durability-unknown"
+        ? keyed
+          ? {
+            retryWithSameIdempotencyKey: true,
+            recovery: "Retry the identical request with the SAME idempotency key. If the decision "
+              + "was recorded, the original outcome is returned; if it was not, it executes once.",
+          }
+          : {
+            retryWithSameIdempotencyKey: false,
+            recovery: "This request supplied no idempotency key, so retrying it may execute it a "
+              + "second time. Read back your orders and balances to establish what happened before "
+              + "resubmitting. Supply an idempotency key to make recovery safe.",
+          }
+        : {}),
     },
   };
   res.status(STATUS[category]).json(body);
 }
 
 /**
- * Map an engine submission outcome onto a category.
+ * Map a submission outcome onto a category, EXHAUSTIVELY.
  *
- * Every branch is explicit: a new outcome variant should fail to compile here
- * rather than fall into a default that calls it a rejection.
+ * Typed on the outcome itself rather than on loose strings, so a new variant
+ * fails to compile here instead of falling into a default. That matters:
+ * DURABILITY_UNKNOWN arrives with status "poisoned", and an earlier version
+ * checked for it under the "rejected" branch - where it could never match - so
+ * every uncertain outcome was reported as a dead writer with no retry
+ * guidance at all.
  */
-export function categoriseOutcome(status: string, code?: string): ErrorCategory {
-  switch (status) {
-    case "rejected":
-      // DURABILITY_UNKNOWN arrives as a rejection shape but is NOT a decision
-      // not to execute: the append may have reached the disk.
-      return code === "DURABILITY_UNKNOWN" ? "durability-unknown" : "business-rejection";
+export function categoriseSubmission(outcome: SubmissionOutcome): ErrorCategory {
+  switch (outcome.status) {
+    case "accepted": return "internal";          // not an error; callers handle it first
     case "invalid": return "invalid-input";
+    case "rejected": return "business-rejection";
     case "idempotency-conflict": return "idempotency-conflict";
     case "queue-full":
     case "registry-full":
     case "shutting-down": return "queue-saturated";
-    case "poisoned": return "poisoned";
-    case "internal":
-      // A tier-2 internal fault: the engine refused the command without
-      // mutating state. Not a decision about the command, and not uncertain.
+    case "internal": return "internal";
+    case "poisoned":
+      // The distinction the contract already makes, and the one a caller most
+      // needs: an admitted decision whose durability is unknown is not the
+      // same as a request refused against an already-dead writer.
+      return outcome.code === "DURABILITY_UNKNOWN" ? "durability-unknown" : "poisoned";
+    default: {
+      const exhaustive: never = outcome;
+      void exhaustive;
       return "internal";
-    default: return "internal";
+    }
   }
+}
+
+/**
+ * String-based categorisation, retained for callers that hold only a status.
+ *
+ * Prefer `categoriseSubmission`, which is typed and exhaustive.
+ */
+export function categoriseOutcome(status: string, code?: string): ErrorCategory {
+  if (status === "poisoned") {
+    return code === "DURABILITY_UNKNOWN" ? "durability-unknown" : "poisoned";
+  }
+  if (status === "rejected") return "business-rejection";
+  if (status === "invalid") return "invalid-input";
+  if (status === "idempotency-conflict") return "idempotency-conflict";
+  if (status === "queue-full" || status === "registry-full" || status === "shutting-down") {
+    return "queue-saturated";
+  }
+  return "internal";
 }

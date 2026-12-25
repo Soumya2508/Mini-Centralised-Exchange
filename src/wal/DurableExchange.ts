@@ -14,6 +14,7 @@ import { createMarket, type Market } from "../domain/units.js";
 import { ExchangeEngine } from "../engine/ExchangeEngine.js";
 import type { Counters, ResolvedTransaction } from "../engine/Planner.js";
 import {
+  type AdmissionRecord,
   CommandBus, DEFAULT_IDEMPOTENCY_CAPACITY,
   type BatchStats, type BusOptions, type BusStats, type CachedOutcome, type DurabilityMode,
   type SubmissionOutcome, type SubmitRequest, type Watermarks,
@@ -465,6 +466,21 @@ export class DurableExchange {
   public batchStats(): BatchStats { return this.#bus.batchStats(); }
   public get walBytes(): number { return this.#journal.appendOffset; }
   public counters(): Counters { return this.#bus.counters(); }
+
+  /**
+   * Begin recording admission order (opt-in diagnostic, off by default).
+   *
+   * Exposed for demonstrations that must EVIDENCE the order commands were
+   * admitted in rather than infer it. Order identifiers cannot serve: they are
+   * allocated during successful execution, so they omit every rejection and
+   * every duplicate.
+   */
+  public recordAdmissions(capacity?: number): void {
+    this.#bus.recordAdmissions(capacity);
+  }
+
+  /** The recorded admission order, oldest retained first. */
+  public admissions(): readonly AdmissionRecord[] { return this.#bus.admissions(); }
   public balanceOf(userId: UserId, asset: string): BalanceView { return this.#bus.balanceOf(userId, asset); }
   public supplyOf(asset: string): bigint { return this.#bus.supplyOf(asset); }
   public orderOf(orderId: number): OrderRecord | undefined { return this.#bus.orderOf(orderId); }

@@ -58,6 +58,12 @@ export interface WorkerOptions {
   readonly onBatch?: (report: BatchReport) => void;
   readonly onIdle?: () => void;
   readonly onError?: (error: unknown, consecutive: number) => void;
+  /** Called when maintenance ownership was found to be lost. */
+  readonly onOwnershipLost?: () => void;
+  /** Called once the lease is held and the cursor is verified - not before. */
+  readonly onStarted?: (state: {
+    cursorInitialised: boolean; maintenanceLeaseHeld: boolean;
+  }) => void;
 }
 
 export interface WorkerStats {
@@ -68,6 +74,8 @@ export interface WorkerStats {
   readonly idleWaits: number;
   readonly databaseErrors: number;
   readonly uncertainCommits: number;
+  /** How many times maintenance ownership had to be taken again. */
+  readonly ownershipReacquisitions: number;
   readonly lastDecisionSeq: number;
   readonly lagDecisions: number;
 }
@@ -107,7 +115,7 @@ export class ProjectionWorker {
   #stopping = false;
   #stats = {
     batches: 0, decisions: 0, trades: 0, polls: 0, idleWaits: 0,
-    databaseErrors: 0, uncertainCommits: 0, lastDecisionSeq: 0, lagDecisions: 0,
+    databaseErrors: 0, uncertainCommits: 0, ownershipReacquisitions: 0, lastDecisionSeq: 0, lagDecisions: 0,
   };
 
   public constructor(db: Database, directory: string, market: Market, options: WorkerOptions = {}) {
@@ -185,7 +193,16 @@ export class ProjectionWorker {
     const maxBackoff = Math.max(pollMs, this.#options.maxBackoffMs ?? DEFAULT_MAX_BACKOFF_MS);
     const maxErrors = Math.max(1, this.#options.maxConsecutiveErrors ?? DEFAULT_MAX_ERRORS);
     const digest = genesisDigest(this.#directory);
+    // Ownership and the cursor are established HERE. Anything that reports
+    // readiness must do so after this resolves, not before: a ready line
+    // written earlier announces a projector that has not taken its lease and
+    // has not verified its cursor, so a harness timing from it measures
+    // startup as though it were steady state.
     await this.#projector.start();
+    this.#options.onStarted?.({
+      cursorInitialised: this.#projector.cursor !== null,
+      maintenanceLeaseHeld: this.#options.skipMaintenanceLease !== true,
+    });
 
     let backoff = pollMs;
     let consecutiveErrors = 0;
@@ -201,6 +218,17 @@ export class ProjectionWorker {
 
       if (needsResync) {
         try {
+          // Ownership FIRST, then state. A database outage destroys the
+          // lease's session, and an advisory lock dies with its session, so a
+          // worker that only re-verified the cursor would resume with no
+          // exclusion at all - the cursor perfectly correct, the guarantee
+          // around it gone.
+          if (!(await this.#projector.ownershipIntact())) {
+            this.#stats.ownershipReacquisitions += 1;
+            this.#options.onOwnershipLost?.();
+            await this.#projector.reacquireOwnership();
+          }
+          // Only now is re-verifying the cursor and history meaningful.
           await this.#projector.resynchronise();
           needsResync = false;
           consecutiveErrors = 0;

@@ -140,6 +140,9 @@ class SpawnedProjector {
   #final: { cpuSeconds: number; peakRssMiB: number } | null = null;
   #failures = 0;
   #exited: Promise<void>;
+  #exit: { code: number | null; signal: NodeJS.Signals | null } | null = null;
+  #spawnError: Error | null = null;
+  #readyState: { cursorInitialised: boolean; maintenanceLeaseHeld: boolean } | null = null;
 
   public constructor(directory: string, database: string) {
     this.#child = spawn(process.execPath, [WORKER, "--wal", directory], {
@@ -155,6 +158,7 @@ class SpawnedProjector {
 
     let resolveReady: () => void = () => { /* replaced below */ };
     this.#ready = new Promise<void>((resolve) => { resolveReady = resolve; });
+    // Declared before the handlers below, which all need to unblock it.
 
     let buffer = "";
     this.#child.stdout.setEncoding("utf8");
@@ -166,7 +170,18 @@ class SpawnedProjector {
         if (!line.trim().startsWith("{")) continue;
         let parsed: Record<string, unknown>;
         try { parsed = JSON.parse(line) as Record<string, unknown>; } catch { continue; }
-        if (parsed["ready"] === true) { resolveReady(); continue; }
+        if (parsed["ready"] === true) {
+          // The worker now emits this only after its lease is held and its
+          // cursor verified, and says so explicitly. Both are checked here:
+          // a ready line that did not mean initialised is exactly the thing
+          // that made a timed window start during startup.
+          this.#readyState = {
+            cursorInitialised: parsed["cursorInitialised"] === true,
+            maintenanceLeaseHeld: parsed["maintenanceLeaseHeld"] === true,
+          };
+          resolveReady();
+          continue;
+        }
         const batch = parsed["batch"] as Record<string, unknown> | undefined;
         if (batch !== undefined) {
           this.batches.push({
@@ -192,7 +207,19 @@ class SpawnedProjector {
       this.#failures += (chunk.match(/"fatal"/g) ?? []).length;
     });
     this.#exited = new Promise<void>((resolve) => {
-      this.#child.on("exit", () => { resolve(); });
+      this.#child.on("exit", (code, signal) => {
+        // Recorded, not discarded. A child that died during the measured
+        // window invalidates the run, and a harness that only waited on a
+        // ready line could not tell "still starting" from "already dead".
+        this.#exit = { code, signal };
+        resolveReady();   // unblock waitReady so it can fail with the status
+        resolve();
+      });
+    });
+    this.#child.on("error", (error) => {
+      this.#spawnError = error;
+      resolveReady();
+      this.#failures += 1;
     });
   }
 
@@ -200,13 +227,42 @@ class SpawnedProjector {
   public get failures(): number { return this.#failures; }
   public get resources(): { cpuSeconds: number; peakRssMiB: number } | null { return this.#final; }
 
+  public get exitStatus(): { code: number | null; signal: NodeJS.Signals | null } | null {
+    return this.#exit;
+  }
+
+  /**
+   * Wait for the projector to be genuinely ready.
+   *
+   * "Genuinely" means its maintenance lease is held and its cursor verified,
+   * which the ready line now states. A run whose setup did not actually
+   * succeed must stop here rather than proceed and produce numbers.
+   */
   public async waitReady(timeoutMs = 30_000): Promise<void> {
     await Promise.race([
       this.#ready,
       new Promise<void>((_, reject) => {
-        setTimeout(() => { reject(new Error("the projector did not report ready")); }, timeoutMs).unref();
+        setTimeout(() => {
+          reject(new Error(`the projector did not report ready within ${timeoutMs} ms`));
+        }, timeoutMs).unref();
       }),
     ]);
+    if (this.#spawnError !== null) {
+      throw new Error(`the projector could not be spawned: ${this.#spawnError.message}`);
+    }
+    if (this.#exit !== null) {
+      throw new Error(
+        `the projector exited before reporting ready: code ${String(this.#exit.code)}, `
+        + `signal ${String(this.#exit.signal)}`);
+    }
+    const state = this.#readyState;
+    if (state === null) throw new Error("the projector reported ready without any state");
+    if (!state.maintenanceLeaseHeld) {
+      throw new Error("the projector reported ready without holding its maintenance lease");
+    }
+    if (!state.cursorInitialised) {
+      throw new Error("the projector reported ready without an initialised cursor");
+    }
   }
 
   /** Peak RSS read while the child is still alive. */
@@ -219,6 +275,12 @@ class SpawnedProjector {
       new Promise<void>((resolve) => { setTimeout(resolve, 10_000).unref(); }),
     ]);
     if (this.#child.exitCode === null) this.#child.kill("SIGKILL");
+    // A projector that died rather than stopping cleanly is a failure of the
+    // run, not a detail of teardown.
+    const exit = this.#exit;
+    if (exit !== null && exit.code !== 0 && exit.signal !== "SIGTERM") {
+      this.#failures += 1;
+    }
   }
 }
 

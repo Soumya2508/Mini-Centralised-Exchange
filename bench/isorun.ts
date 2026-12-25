@@ -122,6 +122,18 @@ async function main(): Promise<void> {
     }
   }
 
+  // An unexpected failure invalidates a run. Reporting it in a column while
+  // printing the numbers anyway invites those numbers to be quoted: a run in
+  // which the projector errored or died did not measure what it claims to.
+  const failed = all.filter((r) => r.projectionFailures > 0
+    || r.finalCursorReachedBoundary === false);
+  if (failed.length > 0) {
+    console.log(`\nINVALID: ${failed.length} of ${all.length} runs reported failures or did not `
+      + "reach the announced boundary. The figures below describe runs that did not complete "
+      + "correctly and must not be quoted.\n");
+    process.exitCode = 1;
+  }
+
   console.log("Writer throughput and latency, timed window only (setup excluded)\n");
   writerTable(groups);
   console.log("\nProjection inside the window, and catch-up measured separately\n");

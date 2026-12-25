@@ -1300,14 +1300,32 @@ Measurement boundaries, corrected from Part 9:
 | 4. + projector + reads | 22,157 | 18,051–27,710 | 5.8 ms | 16.7 ms | 21.5 ms | 45.8 | 30.8 |
 | 5. during catch-up | 28,028 | 23,557–32,546 | 4.9 ms | 12.4 ms | 15.9 ms | 48.1 | 39.0 |
 
-**Moving the projector into its own process did not remove the cost.** An
-independent projector costs **34.1%** of writer throughput, ranges
-non-overlapping — slightly *more* than the in-process measurement reported, not
-less. On a two-vCPU container the bottleneck is shared CPU and one disk, not
-the event loop, so process separation buys architectural isolation (an outage
-or a crash in the projector cannot touch trading, as Part 1.5's experiment
-shows) without buying performance isolation. That is the honest result, and it
-is a valid one.
+**Moving the projector into its own process did not remove the cost.** In
+*this* configuration, running an independent projector alongside the writer was
+observed to reduce writer throughput by **34.1%** (35,913 → 23,652 ord/s),
+ranges non-overlapping — slightly *more* than the in-process measurement
+reported, not less.
+
+That figure is an observed comparison between scenarios 1 and 3 on this
+machine, at this concurrency, with this batch size and this workload mix. It is
+**not** a general cost of out-of-process projection and must not be quoted as
+one: a host with more cores, separate devices for the log and the database, or
+a different write rate could produce a materially different number, and nothing
+measured here predicts what it would be.
+
+**What caused the reduction was not measured.** The natural explanation on a
+two-vCPU container is contention for CPU or for the single backing device, but
+this experiment recorded throughput, latency and per-process CPU seconds — it
+did not record device utilisation, run-queue depth, scheduler wait, or
+throughput with the projector pinned to a separate core or device. Those are
+the measurements that would distinguish CPU contention from I/O contention from
+something else, and none of them were taken. The honest statement is that the
+reduction was observed and its mechanism is unestablished.
+
+What this experiment *does* establish is the isolation claim: an outage or a
+crash in the projector cannot touch trading (Part 1.5's experiment shows it
+directly). Process separation bought that, and did not buy performance
+isolation here.
 
 **Part of what Part 9 called "projector cost" is the announcement mechanism.**
 Scenario 2 runs the writer with boundary announcements enabled and no projector
@@ -1365,8 +1383,13 @@ before exit. Neither includes the PostgreSQL backends, which do real work on
 the same two cores and are not attributed here.
 
 **The projector spends more CPU than the writer** — 0.41 s against 0.16 s over
-the same window. That is the mechanism behind 10.1: on two cores, a child using
-2.5× the writer's CPU is not free regardless of which process it lives in.
+the same window, read from each process's own `/proc` entry. That is a measured
+fact about CPU *consumption*. It is consistent with CPU contention explaining
+10.1's throughput reduction, but it does not establish it: a process can consume
+more CPU without being the thing that limits another process's throughput, and
+no measurement here shows either core was saturated or that the writer was ever
+waiting to be scheduled. Treat this as a consumption figure, not as the
+identified mechanism.
 
 ---
 

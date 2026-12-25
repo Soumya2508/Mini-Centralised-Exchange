@@ -1,0 +1,74 @@
+{
+  "name": "matching, changed input (coarser market and larger sizes)",
+  "description": "The same matching logic under a DIFFERENT market: 6 base decimals, 4 quote decimals, a 100.0000 tick and a 0.010000 lot. This only agrees with the reference if the scenario market actually reaches the server.",
+  "balances": [
+    {
+      "user": "alice",
+      "asset": "USDT",
+      "amount": "200000.0000"
+    },
+    {
+      "user": "bob",
+      "asset": "BTC",
+      "amount": "2.000000"
+    },
+    {
+      "user": "carol",
+      "asset": "BTC",
+      "amount": "2.000000"
+    }
+  ],
+  "groups": [
+    {
+      "label": "resting sells",
+      "mode": "sequential",
+      "commands": [
+        {
+          "user": "bob",
+          "side": "sell",
+          "price": "68000.0000",
+          "quantity": "0.050000"
+        },
+        {
+          "user": "carol",
+          "side": "sell",
+          "price": "68100.0000",
+          "quantity": "0.050000"
+        },
+        {
+          "user": "bob",
+          "side": "sell",
+          "price": "68200.0000",
+          "quantity": "0.050000"
+        }
+      ]
+    },
+    {
+      "label": "a taker sweeping all three",
+      "mode": "sequential",
+      "commands": [
+        {
+          "user": "alice",
+          "side": "buy",
+          "price": "68500.0000",
+          "quantity": "0.200000"
+        }
+      ]
+    }
+  ],
+  "expect": {
+    "acceptedCount": 4,
+    "rejectedCount": 0,
+    "tradeCount": 3,
+    "totalTradedQuantity": "0.150000"
+  },
+  "verifyAgainstReference": true,
+  "market": {
+    "base": "BTC",
+    "quote": "USDT",
+    "baseDecimals": 6,
+    "quoteDecimals": 4,
+    "tickSize": "1000000",
+    "lotSize": "10000"
+  }
+}

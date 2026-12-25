@@ -11,6 +11,7 @@ import * as fs from "node:fs";
 
 import { createMarket, type Market } from "../domain/units.js";
 import { decodeRecord } from "./../wal/codec.js";
+import { FRAME_OVERHEAD } from "../wal/format.js";
 import { scanIncrementally } from "../wal/incremental.js";
 import { genesisDigest, logPath } from "../wal/scanner.js";
 import type { ProjectableDecision } from "./apply.js";
@@ -147,6 +148,61 @@ export function assertBoundaryFitsLog(
       + "it was left behind by a replaced or truncated history",
     );
   }
+  // The SECOND dimension. Bounding only the offset lets an inconsistent
+  // sequence through, and the two must agree: a boundary names one point in
+  // one log, so each dimension has to be checkable against the other.
+  //
+  // This is deliberately O(1). Every frame costs at least FRAME_OVERHEAD
+  // bytes, and genesis occupies the first frame, so the offset caps how many
+  // decisions can possibly precede it. Counting them for real would mean
+  // walking the whole history on every batch, which this must never do.
+  // Only one direction holds. An empty file has no decisions, so offset zero
+  // forces sequence zero. The converse does NOT hold: a log containing only
+  // its genesis record has a non-zero offset and zero decisions, which is the
+  // normal state of a freshly opened exchange.
+  if (boundary.walOffset === 0 && boundary.decisionSeq !== 0) {
+    throw new ProjectionError(
+      `the announced boundary claims ${boundary.decisionSeq} decisions at offset 0, `
+      + "where the log is empty",
+    );
+  }
+  const capacity = Math.floor(boundary.walOffset / FRAME_OVERHEAD) - 1;
+  if (boundary.decisionSeq > Math.max(0, capacity)) {
+    throw new ProjectionError(
+      `the announced boundary claims ${boundary.decisionSeq} decisions within `
+      + `${boundary.walOffset} bytes, which cannot hold more than ${Math.max(0, capacity)} `
+      + "after genesis: the two dimensions disagree",
+    );
+  }
+}
+
+/**
+ * Reject a boundary that contradicts one already accepted for this log.
+ *
+ * The case this exists for: two boundaries naming the SAME offset but
+ * DIFFERENT sequences. Each passes the bounds above on its own, and one of
+ * them is necessarily wrong - the same byte position in one log is reached
+ * after exactly one number of decisions. Comparing against what the cursor
+ * already established catches it in O(1), with no hashing.
+ */
+export function assertBoundaryAgreesWithCursor(
+  boundary: { decisionSeq: number; walOffset: number },
+  cursor: { decisionSeq: number; walOffset: number } | null,
+): void {
+  if (cursor === null) return;
+  if (boundary.walOffset === cursor.walOffset && boundary.decisionSeq !== cursor.decisionSeq) {
+    throw new ProjectionError(
+      `the announced boundary is at offset ${boundary.walOffset} with decision sequence `
+      + `${boundary.decisionSeq}, but the projection reached that same offset at decision `
+      + `${cursor.decisionSeq}: one byte position cannot be two different decisions`,
+    );
+  }
+  if (boundary.walOffset > cursor.walOffset && boundary.decisionSeq < cursor.decisionSeq) {
+    throw new ProjectionError(
+      `the announced boundary advances the offset past ${cursor.walOffset} while moving the `
+      + `decision sequence back from ${cursor.decisionSeq} to ${boundary.decisionSeq}`,
+    );
+  }
 }
 
 /**
@@ -156,8 +212,19 @@ export function assertBoundaryFitsLog(
  * different history - replaced, diverged or rewritten - and continuing would
  * mix two projections.
  */
-export function verifyChain(directory: string, offset: number, expected: string): void {
-  if (offset === 0) return;
+export function verifyChain(
+  directory: string, offset: number, expected: string, expectedDecisionSeq?: number,
+): void {
+  if (offset === 0) {
+    // An empty prefix is zero decisions. Said explicitly, because "no bytes"
+    // and "no decisions" are two claims and both have to hold.
+    if (expectedDecisionSeq !== undefined && expectedDecisionSeq !== 0) {
+      throw new ProjectionError(
+        `the cursor claims ${expectedDecisionSeq} decisions at offset 0, where the log is empty`,
+      );
+    }
+    return;
+  }
   const file = logPath(directory);
   const size = fs.statSync(file).size;
   if (offset > size) {
@@ -167,11 +234,30 @@ export function verifyChain(directory: string, offset: number, expected: string)
     );
   }
   let chain = "0".repeat(64);
+  // Counted during the walk the hash already requires, so establishing the
+  // sequence costs nothing extra. Without this the cursor's decision_seq
+  // column was never checked against anything: the hash binds the BYTES of
+  // the prefix, so a row recording the right offset and the right chain
+  // alongside a wrong sequence verified perfectly, and the next batch's range
+  // was then computed from a number nothing had confirmed.
+  let frames = 0;
   const outcome = scanIncrementally(file, (record) => {
     chain = advanceChain(chain, record.payload);
+    frames += 1;
   }, { untilOffset: offset });
   if (outcome.kind === "corrupt") {
     throw new ProjectionError(`verifying the projection's history failed: ${outcome.reason}`);
+  }
+  if (expectedDecisionSeq !== undefined) {
+    // Genesis is frame 1 and is not a decision.
+    const decisions = frames - 1;
+    if (decisions !== expectedDecisionSeq) {
+      throw new ProjectionError(
+        `the cursor claims decision sequence ${expectedDecisionSeq}, but this log's first ${offset} `
+        + `bytes hold ${decisions} decisions after genesis: the cursor's sequence and offset `
+        + "describe different points",
+      );
+    }
   }
   if (chain !== expected) {
     throw new ProjectionError(

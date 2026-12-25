@@ -52,6 +52,38 @@ properties, and it is **not production-ready and not scalable without limit**.
   process death, not power loss.
 - Benchmarks are from a two-vCPU container and do not predict other hardware.
 
+## Recovery and operations
+
+- **An unkeyed mutation has no safe recovery from an uncertain outcome.** If
+  the synchronisation covering a decision fails, that decision may or may not
+  have reached the disk. With an idempotency key, retrying the identical
+  request is exactly safe. Without one, there is no safe retry at all — the
+  client must read back orders and balances to establish what happened. The
+  API reports which case applies, but it cannot invent a key after the fact.
+- **A projector that loses maintenance ownership reacquires it, but the
+  reacquisition is not instantaneous.** Between losing the lease and taking a
+  new one, the projector does not project. It also does not hold exclusion
+  during that interval, so a rebuild started at exactly that moment can
+  proceed; the projector then fails its cursor and history verification and
+  fail-stops rather than writing over the rebuild. That is correct but
+  disruptive, and there is no coordination beyond the advisory locks.
+- **External replacement of a WAL directory is unsupported.** The genesis
+  digest and history chain detect it and refuse to continue, which is the
+  intended behaviour. Recovering from it requires an offline reset or a
+  rebuild; there is no online path and none is planned.
+- **Boundary coherence is bounded, not proven, per batch.** Each announced
+  boundary is checked against the log size, against an O(1) arithmetic bound
+  on how many decisions its byte offset could hold, and against the cursor's
+  own established point. The full history hash is verified once at startup and
+  deliberately not per batch — verifying it per batch would make every batch
+  cost a walk of the whole log. A boundary that is wrong in a way all three
+  cheap checks admit would be caught at the next startup, not at the batch.
+- **The WAL lock is never removed automatically.** A live owner and a process
+  that died holding the lock are indistinguishable from outside. A failed
+  startup now releases ownership it acquired, but a hard kill does not, and
+  recovering from that requires confirming no exchange is running and removing
+  the file by hand.
+
 ## Future extensions, only if justified
 
 Authentication and authorization; WebSocket market-data streaming; per-client
