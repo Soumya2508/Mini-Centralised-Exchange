@@ -1,0 +1,26 @@
+{
+  "name": "Concurrent reservations exceeding one balance",
+  "description": "Alice holds exactly enough for ONE order and fires eight at once. Exactly one reservation may succeed; the other seven must be refused on their merits, and her locked balance must equal exactly one order's cost.",
+  "balances": [
+    { "user": "alice", "asset": "USDT", "amount": "680.00" }
+  ],
+  "groups": [
+    {
+      "mode": "concurrent",
+      "label": "eight simultaneous orders, funds for one",
+      "repeat": 8,
+      "commands": [
+        { "user": "alice", "side": "buy", "price": "68000.00", "quantity": "0.01000000" }
+      ]
+    }
+  ],
+  "expect": {
+    "acceptedCount": 1,
+    "rejectedCount": 7,
+    "tradeCount": 0,
+    "balances": [
+      { "user": "alice", "asset": "USDT", "available": "0.000000", "locked": "680.000000" }
+    ]
+  },
+  "verifyAgainstReference": false
+}

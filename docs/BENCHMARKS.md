@@ -1367,3 +1367,66 @@ the same two cores and are not attributed here.
 **The projector spends more CPU than the writer** — 0.41 s against 0.16 s over
 the same window. That is the mechanism behind 10.1: on two cores, a child using
 2.5× the writer's CPU is not free regardless of which process it lives in.
+
+---
+
+# Part 11 — Stage H: end-to-end HTTP
+
+Commit `02ddb8c`, Node v22.23.5, 2 vCPU, kernel `6.18.44-fc-v5705`. Raw results
+in `bench/results/http-02ddb8c-*.json`. Reproduce with `npm run bench:http`.
+
+- **Durability:** group commit, `fsync=on`, ext4 `nobarrier` — fsync issues no
+  device cache flush, so nothing here demonstrates power-loss durability.
+- **Resource bounds:** 4 KiB request bodies, 512 simultaneous in-flight
+  mutations, 65,536 queue capacity, **no rate limiter**.
+- **PostgreSQL projector:** not running. Projected endpoints are not exercised
+  by this workload.
+- **Workload:** a deep resting sell, then buy orders that each consume a small
+  slice of it. Setup and 200 warm-up requests are outside the measured window.
+- 3 repeats per workload; median with observed range.
+
+## 11.1 Throughput and latency
+
+| workload | concurrency | HTTP req/s | observed range | new txn/s | durable/s | p50 | p95 | p99 | mean batch |
+|:--|---:|---:|:--|---:|---:|---:|---:|---:|---:|
+| c1 | 1 | 1,170 | 1,007–1,479 | 1,170 | 1,170 | 0.6 ms | 0.9 ms | 3.9 ms | 1.0 |
+| c8 | 8 | 3,059 | 2,599–3,185 | 3,059 | 3,059 | 2.2 ms | 4.6 ms | 10.7 ms | 3.8 |
+| c32 | 32 | 4,601 | 4,416–4,918 | 4,601 | 4,601 | 5.9 ms | 10.2 ms | 21.2 ms | 14.1 |
+| c128 | 128 | 4,654 | 4,633–4,890 | 4,654 | 4,654 | 24.8 ms | 39.4 ms | 132.7 ms | 18.9 |
+| c32-mixed | 32 | 4,331 | 4,211–4,364 | **2,816** | 3,249 | 7.2 ms | 11.4 ms | 23.3 ms | 7.6 |
+
+**Throughput saturates at about 4,650 requests/s** between concurrency 32 and
+128, and past that only latency grows: p99 rises from 21.2 ms to 132.7 ms for
+no additional throughput. The group-commit batch grows with concurrency as
+expected, from 1 at a single client to 18.9 at 128, which is the amortisation
+the design is for.
+
+**HTTP throughput is not engine throughput.** Part 10 measured the engine at
+35,913 accepted/s with no HTTP at all; this measures about 4,650/s through the
+full stack — roughly **13%**. The difference is sockets, JSON parsing,
+validation, decimal conversion and routing, not matching. The two figures
+answer different questions and are never presented as the same number.
+
+## 11.2 Outcomes, counted separately
+
+| workload | newly accepted | cached duplicates | business rejections | admission refusals | unexpected | max queue depth |
+|:--|---:|---:|---:|---:|---:|---:|
+| c1 | 2,000 | 0 | 0 | 0 | 0 | 0 |
+| c8 | 4,000 | 0 | 0 | 0 | 0 | 3 |
+| c32 | 6,000 | 0 | 0 | 0 | 0 | 27 |
+| c128 | 6,000 | 0 | 0 | 0 | 0 | 108 |
+| c32-mixed | 3,901 | 1,499 | 600 | 0 | 0 | 28 |
+
+**A cached duplicate is not a transaction.** The mixed workload answers 4,331
+HTTP requests/s but executes only **2,816** new transactions/s: 1,499 of its
+responses were cached idempotent replies and 600 were business rejections. Both
+are real answers and neither is executed work — counting them as throughput
+would let this benchmark inflate itself by resending one idempotency key.
+
+Durable decisions/s (3,249) exceeds new transactions/s (2,816) in that row
+because a rejection is also a durable decision: it is recorded in the WAL even
+though it moves no money.
+
+**No unexpected failures** occurred in any run, and admission was never
+refused: the queue peaked at 108 of 65,536 even at 128 concurrent clients, so
+the in-flight bound was the only limit in play and it was never reached.

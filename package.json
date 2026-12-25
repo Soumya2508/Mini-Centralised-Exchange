@@ -20,7 +20,11 @@
     "bench:proj": "npm run build && node build/bench/projrun.js",
     "bench:iso": "npm run build && node build/bench/isorun.js",
     "experiment:outage": "npm run build && node build/experiments/pg-outage.js",
-    "serve": "npm run build && node build/src/http/main.js --demo"
+    "serve": "npm run build && node build/src/http/main.js --demo",
+    "demo:matching": "npm run build && node build/demos/demo-matching.js",
+    "demo:concurrency": "npm run build && node build/demos/demo-concurrency.js",
+    "demo:double-spend": "npm run build && node build/demos/demo-double-spend.js",
+    "bench:http": "npm run build && node build/bench/httprun.js"
   },
   "keywords": [],
   "author": "",

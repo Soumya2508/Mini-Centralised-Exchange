@@ -1,0 +1,37 @@
+{
+  "name": "Concurrent buyers competing for one resting sell order",
+  "description": "One resting sell of 0.01 BTC and four simultaneous buyers, each asking for the whole amount. Exactly 0.01 may trade in total; the rest must rest or be refused, and nothing may be double-spent.",
+  "balances": [
+    { "user": "bob",   "asset": "BTC",  "amount": "1.00000000" },
+    { "user": "alice", "asset": "USDT", "amount": "100000.00" },
+    { "user": "carol", "asset": "USDT", "amount": "100000.00" },
+    { "user": "dave",  "asset": "USDT", "amount": "100000.00" }
+  ],
+  "groups": [
+    {
+      "mode": "sequential",
+      "label": "one resting sell",
+      "commands": [
+        { "user": "bob", "side": "sell", "price": "68000.00", "quantity": "0.01000000" }
+      ]
+    },
+    {
+      "mode": "concurrent",
+      "label": "three buyers at once",
+      "commands": [
+        { "user": "alice", "side": "buy", "price": "68000.00", "quantity": "0.01000000" },
+        { "user": "carol", "side": "buy", "price": "68000.00", "quantity": "0.01000000" },
+        { "user": "dave",  "side": "buy", "price": "68000.00", "quantity": "0.01000000" }
+      ]
+    }
+  ],
+  "expect": {
+    "acceptedCount": 4,
+    "tradeCount": 1,
+    "totalTradedQuantity": "0.01000000",
+    "balances": [
+      { "user": "bob", "asset": "BTC", "available": "0.99000000", "locked": "0.00000000" }
+    ]
+  },
+  "verifyAgainstReference": true
+}
