@@ -1453,3 +1453,134 @@ though it moves no money.
 **No unexpected failures** occurred in any run, and admission was never
 refused: the queue peaked at 108 of 65,536 even at 128 concurrent clients, so
 the in-flight bound was the only limit in play and it was never reached.
+
+---
+
+# Part 12 — the architectural evolution, measured in one session
+
+Commit `e8a5262`, Node v22.23.5, 2 vCPU, PostgreSQL 16.15 with `fsync=on`.
+Reproduce with `npm run bench:evolution`. Raw results in
+`bench/results/evolution-*.json`.
+
+## Why this exists
+
+Parts 1–11 each measured one stage, and they were taken weeks and several
+rebuilds apart, with different workloads, different drivers and different
+measurement boundaries. Each is valid for what it measured. **None of them is
+comparable with another**, so a ratio computed across two of them would be
+arithmetic on unrelated quantities.
+
+This part runs every configuration back to back, in one process invocation, on
+one machine, against the same market, the same funded accounts, the same
+pre-built resting book and the same deterministic command stream. Setup —
+funding and populating the book — is excluded from every timed window.
+
+The ratios in this part are the only cross-stage ratios this project claims.
+
+## The workload
+
+2,000 commands over a 300-order resting book, 8 accounts, seed `20261226`,
+three repeats. The stream is generated once and replayed identically by every
+configuration:
+
+| intended | count |
+|:--|--:|
+| resting (does not cross) | 1,309 |
+| crossing (trades) | 505 |
+| duplicate (same idempotency key as an earlier command) | 96 |
+| unfundable (deterministic business rejection) | 90 |
+
+## Outcomes, separated
+
+"Throughput" means different things for different outcomes, so they are not
+totalled. Only `new` represents work the exchange did for the first time, and
+it is the only figure the rates below are computed from.
+
+| configuration | new | cached | rejects | refused | trades | unexpected |
+|:--|--:|--:|--:|--:|--:|--:|
+| PostgreSQL, fully transactional | 2,000 | 0 | 0 | 0 | 1,107 | 0 |
+| in-memory, no durability | 2,000 | 0 | 0 | 0 | 1,107 | 0 |
+| WAL, one fsync per decision | 1,904 | 96 | 0 | 0 | 1,069 | 0 |
+| WAL, group commit | 1,904 | 96 | 0 | 0 | 1,069 | 0 |
+| group commit + independent projector | 1,904 | 96 | 0 | 0 | 1,069 | 0 |
+| end to end over HTTP | 1,904 | 96 | 0 | 0 | 1,070 | 0 |
+
+Two rows differ from the others and the difference is not noise. The
+PostgreSQL baseline and the bare engine have **no idempotency registry**, so
+the 96 duplicate commands execute there rather than being served from cache —
+which is why they show 2,000 accepted and more trades. That is a real property
+of those architectures, not a measurement artefact, and it slightly favours
+them in the comparison below: they are credited with 96 executions the durable
+configurations correctly declined to repeat.
+
+Zero unexpected failures across all three repeats. A single one would have
+invalidated the run, and the harness exits non-zero if any occurs.
+
+## Throughput
+
+Median of three runs, with the full observed range.
+
+| configuration | median new/s | range | p50 | p99 | batch |
+|:--|--:|--:|--:|--:|--:|
+| PostgreSQL, fully transactional | 450 | 445–466 | 2.10 ms | 4.81 ms | — |
+| in-memory, no durability | 57,159 | 32,273–71,401 | 0.01 ms | 0.06 ms | — |
+| WAL, one fsync per decision | 4,706 | 3,085–5,304 | 0.17 ms | 1.03 ms | 1.0 |
+| WAL, group commit | 12,573 | 10,672–15,768 | 1.67 ms | 21.36 ms | 5.8 |
+| group commit + independent projector | 11,448 | 7,969–14,966 | 1.62 ms | 12.06 ms | 5.8 |
+| end to end over HTTP | 1,757 | 1,362–1,983 | 14.53 ms | 66.57 ms | 4.3 |
+
+## Ratios
+
+| comparison | ratio |
+|:--|--:|
+| in-memory over PostgreSQL ACID | 127.1× |
+| per-decision WAL over PostgreSQL ACID | 10.5× |
+| **group commit over PostgreSQL ACID** | **28.0×** |
+| group commit over per-decision WAL | 2.7× |
+| in-memory over group commit — the cost of durability | 4.5× |
+
+## What this establishes, and what it does not
+
+**The narrative holds.** Moving the system of record out of PostgreSQL and
+into a single-writer in-memory engine with its own log is worth **28×** here,
+while remaining crash-durable. Group commit is worth **2.7×** over an fsync
+per decision, and the achieved batch size of **5.8** is the mechanism: six
+decisions share one flush. Durability itself costs **4.5×** against the
+non-durable ceiling, which is the price of the guarantee rather than a
+deficiency.
+
+**The projector row is not distinguishable from group commit alone.** Their
+ranges overlap (10,672–15,768 against 7,969–14,966), so this run does not
+establish which is faster and no ratio between them should be quoted. Part 10
+measured a 34.1% reduction under a different, larger workload; that figure
+stands for that workload and is not contradicted here — this workload is
+simply too small, and this machine too noisy, to resolve the difference. The
+harness detects overlapping ranges and says so rather than printing a ratio.
+
+**The in-memory row is noisy.** 32,273–71,401 is more than a factor of two.
+The median is reported, the range is reported, and conclusions that depend on
+its exact value should not be drawn.
+
+**The HTTP row's workload differs in one respect.** Every command is submitted
+as a single demo identity, because the demo header is the only identity this
+server has, whereas the other rows spread across 8 accounts. Its ratio to the
+others includes that difference.
+
+**HTTP overhead is not the whole gap.** 1,757/s against 12,573/s for the same
+commands is a 7.2× difference, and it would be wrong to attribute all of it to
+"HTTP". What differs between those two rows is: JSON parsing and serialisation,
+decimal-string conversion at the boundary, Express routing and middleware, the
+Node HTTP stack, kernel socket work, and the client — `fetch` in the same
+process, competing for the same two cores. None of those was measured
+separately, so the gap is attributed to *the whole HTTP path including the
+in-process client*, not to protocol overhead.
+
+**No figure here demonstrates power-loss durability.** Storage is ext4 mounted
+`nobarrier`, so fsync issues no device cache flush. Every durable figure is a
+floor: on hardware that honours flushes the durable rows would be slower and
+the non-durable row unchanged.
+
+**Absolute numbers are not predictive of other hardware.** Two shared vCPUs,
+one device for both the log and the database. The ratios between rows measured
+in this session are what this part establishes; the absolute rates are
+illustrative.

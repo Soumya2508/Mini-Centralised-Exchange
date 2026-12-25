@@ -41,20 +41,43 @@ export function ProjectedBadge({ state }: { state: ProjectionState }): React.JSX
   }
 }
 
+/**
+ * Where an authoritative figure came from, and WHEN.
+ *
+ * "Authoritative" says the writer answered it rather than a projection. It
+ * does NOT mean the figure stays current: nothing polls, so what is on screen
+ * is a snapshot from the moment it was fetched, and the exchange may have
+ * executed against this account since. Badging it "never stale" was wrong in
+ * exactly the way the rest of this interface exists to avoid - it is the
+ * authoritative value AT A POINT, and the point matters.
+ */
 export function AuthoritativeBadge(
-  { state }: { state: AuthoritativeState },
+  { state, fetchedAt, atDecisionSeq }: {
+    state: AuthoritativeState;
+    fetchedAt: Date | null;
+    /** The writer's published decision when this was read, if known. */
+    atDecisionSeq: number | null;
+  },
 ): React.JSX.Element {
-  return state.kind === "available"
-    ? (
-      <span className="badge badge-authoritative" title="Read from the writer; never stale">
-        authoritative
-      </span>
-    )
-    : (
+  if (state.kind !== "available") {
+    return (
       <span className="badge badge-down" title={state.message}>
         authoritative read unavailable
       </span>
     );
+  }
+  const when = fetchedAt === null ? null : fetchedAt.toLocaleTimeString();
+  return (
+    <span
+      className="badge badge-authoritative"
+      title={"Answered by the writer rather than a projection. It is a snapshot from the "
+        + "moment it was fetched, not a continuously updated figure."}
+    >
+      authoritative
+      {atDecisionSeq === null ? "" : ` · decision ${String(atDecisionSeq)}`}
+      {when === null ? "" : ` · ${when}`}
+    </span>
+  );
 }
 
 /**

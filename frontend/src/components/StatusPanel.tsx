@@ -31,6 +31,10 @@ export function StatusPanel(
       <h2>Operational status</h2>
 
       <h3>Writer <span className="badge badge-authoritative">authoritative</span></h3>
+      <p className="muted">
+        These are the writer's own watermarks as of the last Refresh. Nothing on this page
+        updates on its own.
+      </p>
       <dl className="stats">
         <div><dt>appended</dt><dd>{w.appendedSeq}</dd></div>
         <div><dt>applied</dt><dd>{w.appliedSeq}</dd></div>

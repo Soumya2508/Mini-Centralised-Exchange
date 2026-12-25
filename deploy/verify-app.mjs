@@ -36,6 +36,14 @@ try {
   await page.waitFor(`document.querySelector("h1")?.textContent.includes("/")`, 25_000,
     "the market header");
 
+  // Wait for the FIRST refresh to land. The header renders as soon as the
+  // market loads, but the projected panels have nothing until the initial
+  // fetch completes, so checking badges before then measures load order
+  // rather than the application.
+  await page.waitFor(
+    `document.querySelector(".refresh .muted")?.textContent.includes("Last fetched")`,
+    25_000, "the first refresh");
+
   const market = await page.eval(`document.querySelector("h1").textContent`);
   check(1, "the market loads from the API", market.includes("BTC/USDT"), `got "${market}"`);
 
@@ -179,6 +187,103 @@ try {
   await narrow.shot(`${OUT}/narrow.png`);
   await narrow.close();
   await page.close();
+
+  // ── 17-19: account-switching safety (Review 20.1.2) ──
+  const safety = await openPage(port, NORMAL, DESKTOP);
+  await safety.waitFor(`document.querySelector("#account")`, 25_000, "the terminal");
+  await safety.waitFor(`document.querySelector(".badge-authoritative")`, 25_000, "balances");
+
+  const pick = (who) => `(() => {
+    const s = document.querySelector("#account");
+    const setter = Object.getOwnPropertyDescriptor(
+      window.HTMLSelectElement.prototype, "value").set;
+    setter.call(s, ${JSON.stringify(who)});
+    s.dispatchEvent(new Event("change", { bubbles: true }));
+    return true;
+  })()`;
+
+  // Delay only this account's balance read, so its response is guaranteed to
+  // arrive AFTER the selection has moved on. Without the generation guard
+  // those figures land and render under the new account's name.
+  await safety.eval(`(() => {
+    window.__realFetch = window.fetch;
+    window.fetch = (input, init) => {
+      const url = String(typeof input === "string" ? input : input.url);
+      const user = (init?.headers ?? {})["x-demo-user"];
+      if (url.includes("/api/balances") && user === "carol") {
+        return new Promise((resolve) => {
+          setTimeout(() => { resolve(window.__realFetch(input, init)); }, 4000);
+        });
+      }
+      return window.__realFetch(input, init);
+    };
+    return true;
+  })()`);
+
+  await safety.eval(pick("carol"));
+  await new Promise((r) => setTimeout(r, 400));
+  await safety.eval(pick("bob"));
+  // Long enough for carol's delayed response to have arrived.
+  await new Promise((r) => setTimeout(r, 6000));
+
+  const shown = await safety.eval(`document.querySelector("#account").value`);
+  const assets = await safety.eval(`(() => {
+    const panel = [...document.querySelectorAll(".panel")]
+      .find(p => p.querySelector("h2")?.textContent.includes("Balances"));
+    return panel === undefined ? "" : panel.textContent.replace(/[\s,]+/g, " ");
+  })()`);
+  // Discriminate by the ACTUAL figures, read from the API in this run. Both
+  // accounts hold rows in both assets - bob's USDT row is simply zero - so
+  // testing for the presence of an asset name proved nothing. (It passed for
+  // the wrong reason until this was checked against the real balances.)
+  const [bobBtc, carolBtc] = await Promise.all(["bob", "carol"].map(async (who) => {
+    const answer = await fetch(`${NORMAL}/api/balances`, { headers: { "x-demo-user": who } });
+    const body = await answer.json();
+    return body.balances.find((b) => b.asset === "BTC").available;
+  }));
+  check(17, "a stale account response cannot overwrite a newer selection",
+    shown === "bob" && assets.includes(bobBtc) && !assets.includes(carolBtc),
+    `showing "${shown}"; panel has bob's ${bobBtc}: ${assets.includes(bobBtc)}, `
+    + `carol's ${carolBtc}: ${assets.includes(carolBtc)}`);
+
+  await safety.eval(`(() => { window.fetch = window.__realFetch; return true; })()`);
+  await safety.eval(clickText("button", "Refresh"));
+  await new Promise((r) => setTimeout(r, 2500));
+
+  // While a mutation is unresolved the identity must not change.
+  await safety.eval(pick("alice"));
+  await new Promise((r) => setTimeout(r, 2500));
+  await safety.eval(setInput("#price", "60000.00"));
+  await safety.eval(setInput("#quantity", "0.00100000"));
+  await safety.waitFor(`!document.querySelector("button.primary[type=submit]").disabled`,
+    10_000, "a valid order");
+  await safety.eval(`(() => {
+    // Hold the mutation open so the disabled state can be observed.
+    window.__realFetch2 = window.fetch;
+    window.fetch = (input, init) => {
+      if (String(typeof input === "string" ? input : input.url).includes("/api/orders")
+        && init?.method === "POST") {
+        return new Promise((resolve) => {
+          setTimeout(() => { resolve(window.__realFetch2(input, init)); }, 3000);
+        });
+      }
+      return window.__realFetch2(input, init);
+    };
+    return true;
+  })()`);
+  await safety.eval(clickSelector("button.primary[type=submit]"));
+  await new Promise((r) => setTimeout(r, 600));
+  const locked = await safety.eval(`document.querySelector("#account").disabled`);
+  check(18, "the account cannot be changed while a mutation is unresolved",
+    locked === true, `account selector disabled: ${locked}`);
+  await safety.waitFor(`document.querySelector(".banner-ok")`, 25_000, "the acknowledgement");
+  await safety.eval(`(() => { window.fetch = window.__realFetch2; return true; })()`);
+
+  // The mutation was submitted as alice and must be attributed to alice.
+  const after = await safety.eval(`document.querySelector("#account").value`);
+  check(19, "a resolved mutation is attributed to the account that submitted it",
+    after === "alice", `submitted as alice, now showing "${after}"`);
+  await safety.close();
 
   // ── 16: the uncertain outcome, against a genuinely faulty server ──
   //

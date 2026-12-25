@@ -19,6 +19,18 @@ function arg(name: string, fallback?: string): string | undefined {
 }
 const flag = (name: string): boolean => process.argv.includes(`--${name}`);
 
+/** Every `--allow-host <name>` on the command line. */
+function allowedHosts(): string[] {
+  const names: string[] = [];
+  for (let i = 0; i < process.argv.length; i++) {
+    if (process.argv[i] === "--allow-host") {
+      const value = process.argv[i + 1];
+      if (value !== undefined && !value.startsWith("--")) names.push(value);
+    }
+  }
+  return names;
+}
+
 async function main(): Promise<void> {
   const app = await startApp({
     walDirectory: arg("wal", path.join(os.tmpdir(), "mcx-wal")) as string,
@@ -31,6 +43,13 @@ async function main(): Promise<void> {
       ...(process.env["PGPASSWORD"] === undefined
         ? {} : { password: process.env["PGPASSWORD"] }),
     },
+    // Loopback unless asked otherwise. A container passes --host 0.0.0.0,
+    // because binding 127.0.0.1 there binds the CONTAINER's loopback and
+    // nothing outside it - not the reverse proxy, not Docker's publishing -
+    // can reach the server at all.
+    bindHost: arg("host", "127.0.0.1") as string,
+    // Repeatable: --allow-host exchange
+    allowedHosts: allowedHosts(),
     provisionDemoBalances: flag("demo"),
     // Administrative funding is a SEPARATE flag from demo provisioning.
     //
@@ -43,7 +62,8 @@ async function main(): Promise<void> {
   });
 
   process.stdout.write(`${JSON.stringify({
-    listening: `http://127.0.0.1:${app.port}`,
+    listening: `http://${arg("host", "127.0.0.1") as string}:${app.port}`,
+    boundTo: arg("host", "127.0.0.1"),
     walDirectory: arg("wal"),
     recovery: app.recovery,
     projectedEndpoints: app.database !== null,

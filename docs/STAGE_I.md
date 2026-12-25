@@ -219,8 +219,11 @@ unavailable — with the status panel distinguishing "not configured" from
 
 ### Not verified
 
-**The Compose deployment was never executed.** This environment's network
-policy does not permit reaching an image registry:
+**The Compose deployment was never executed.** (Review 20 revisited this and
+corrected three container-specific defects found by source inspection — see
+`docs/DOCKER_HANDOVER.md` for what a machine with registry access needs to
+run.) This environment's network policy does not permit reaching an image
+registry:
 
 ```
 failed to resolve reference "docker.io/library/postgres:16-alpine":

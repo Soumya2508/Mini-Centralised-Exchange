@@ -54,6 +54,10 @@ export interface AppConfig {
   /** Fund the demo accounts on startup, idempotently. */
   readonly provisionDemoBalances?: boolean;
   readonly enableAdmin?: boolean;
+  /** Address to bind; defaults to 127.0.0.1. Only a container sets 0.0.0.0. */
+  readonly bindHost?: string;
+  /** Extra Host header values to answer to, such as a Compose service name. */
+  readonly allowedHosts?: readonly string[];
   readonly announceBoundaryIntervalMs?: number;
 }
 
@@ -88,6 +92,61 @@ function validateConfig(config: AppConfig): void {
   }
   if (!Number.isInteger(config.port) || config.port < 0 || config.port > 65_535) {
     throw new Error(`port must be 0..65535, got ${String(config.port)}`);
+  }
+}
+
+/**
+ * Refuse to serve a projection built from a different write-ahead log.
+ *
+ * A projection with no cursor row has not been built from anything and is
+ * accepted: the projector will initialise it from this log.
+ *
+ * The check is the HISTORY CHAIN, not the genesis digest. Genesis records the
+ * market, so two independently created logs of the same market hash to the
+ * same genesis digest - measured, not assumed:
+ *
+ *   /tmp/verify-wal  718a6f38...6a57eaa6
+ *   /tmp/other-wal   718a6f38...6a57eaa6     (different logs, same digest)
+ *
+ * So a genesis comparison accepted a database projected from a completely
+ * different history. The chain covers every decision in the prefix, so two
+ * logs diverge at their first decision and the mismatch is caught.
+ *
+ * verifyChain also establishes the cursor's decision count against the log,
+ * which catches the specific failure observed here: a projection at decision
+ * 17 attached to a writer holding 5, reporting itself caught up and serving
+ * orders this exchange had never created.
+ */
+async function assertReadModelMatchesLog(
+  database: Database, walDirectory: string,
+): Promise<void> {
+  const { readCursor } = await import("../readmodel/cursor.js");
+  const { verifyChain } = await import("../readmodel/reader.js");
+
+  let cursor;
+  try {
+    cursor = await readCursor(database);
+  } catch {
+    // No read-model schema yet: nothing projected, nothing to mismatch.
+    return;
+  }
+  if (cursor === null) return;
+
+  try {
+    verifyChain(walDirectory, cursor.walOffset, cursor.historyChain, cursor.decisionSeq);
+  } catch (error) {
+    throw new Error(
+      "this database holds a projection of a DIFFERENT write-ahead log.\n\n"
+      + `  ${error instanceof Error ? error.message : String(error)}\n\n`
+      + `  the projection is at decision ${cursor.decisionSeq}, byte ${cursor.walOffset}\n\n`
+      + "A read model belongs to exactly one log. Serving this one would present another "
+      + "history's orders, trades and balances as this exchange's.\n\n"
+      + "Use a database projected from this log, point this exchange at the log the database "
+      + "was built from, or rebuild the read model against this log with:\n\n"
+      + `    node build/src/readmodel/main.js --wal ${walDirectory} --rebuild\n\n`
+      + "The pairing is part of the deployment contract, not something the exchange can "
+      + "reconcile on its own.",
+    );
   }
 }
 
@@ -149,6 +208,22 @@ export async function startApp(config: AppConfig): Promise<RunningApp> {
       database = new Database({ ...config.database, max: 8 });
     }
 
+    // ── the local deployment contract ──
+    //
+    // A read model belongs to ONE write-ahead log. Attaching a database
+    // projected from a different log produced a working-looking exchange that
+    // served another history's orders as its own: a writer five decisions old
+    // reporting a projection at decision seventeen, "caught up", listing
+    // orders this exchange had never created.
+    //
+    // Matching market configuration is not enough to detect it - two logs of
+    // the same market agree on that. The genesis digest identifies the log
+    // itself, and the projection cursor already records the one it was built
+    // from, so the check is a single comparison at startup.
+    if (database !== null) {
+      await assertReadModelMatchesLog(database, config.walDirectory);
+    }
+
     // Demo provisioning, under fixed keys so restarts do not re-credit.
     if (config.provisionDemoBalances === true) {
       for (const entry of DEMO_FUNDING) {
@@ -171,6 +246,8 @@ export async function startApp(config: AppConfig): Promise<RunningApp> {
       exchange, market, walDirectory: config.walDirectory,
       database: database ?? undefined,
       ...(config.enableAdmin === undefined ? {} : { enableAdmin: config.enableAdmin }),
+      ...(config.bindHost === undefined ? {} : { bindHost: config.bindHost }),
+      ...(config.allowedHosts === undefined ? {} : { allowedHosts: config.allowedHosts }),
     });
     const port = await server.listen(config.port);
 

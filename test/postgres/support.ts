@@ -18,7 +18,7 @@ export const MARKET_INPUT = {
 };
 
 /** Connection settings, overridable by environment for other machines. */
-function baseConfig(): Omit<DbConfig, "database"> {
+export function baseConfig(): Omit<DbConfig, "database"> {
   return {
     host: process.env["PGEX_HOST"] ?? "/tmp/pgrun",
     port: Number(process.env["PGEX_PORT"] ?? 5433),

@@ -34,8 +34,11 @@ anywhere in the stack — including the browser.
   below its limit.
 - Idempotent commands: a retry under the same key returns the original outcome
   rather than executing twice.
-- Crash recovery by replaying the log, with periodic snapshots and incremental
-  tail replay.
+- Crash recovery by replaying the log, with snapshots and incremental tail
+  replay. **Snapshots are not taken automatically**: the capability exists and
+  is tested, but nothing in the running application schedules one, so recovery
+  in the deployment as shipped is a full replay unless a snapshot is requested
+  deliberately.
 - An **uncertain outcome** is a first-class result. When the synchronisation
   covering a decision fails, the API says so — distinctly from "refused" and
   distinctly from "the writer is dead" — and says whether a safe keyed retry
@@ -76,27 +79,48 @@ rather than only what was built.
 
 ---
 
-## Measured behaviour
+## The measured architectural evolution
 
-**Engine and projection** (`npm run bench:iso`, independent projector process):
+Every row below was measured in **one session**, on one machine, against the
+same market, the same accounts, the same pre-built resting book and the same
+deterministic command stream, with setup excluded from every timed window.
+That is what makes the ratios between them meaningful — and they are the only
+cross-stage ratios this project claims. Reproduce with
+`npm run bench:evolution`.
 
-| configuration | throughput | range |
-|:--|--:|--:|
-| writer alone | 35,913 ord/s | 35,907–37,413 |
-| + boundary announcements, no projector | 31,892 ord/s | 30,781–35,056 |
-| + independent projector | 23,652 ord/s | 21,676–23,723 |
+2,000 commands over a 300-order book, 8 accounts, median of three runs:
 
-Running an independent projector was observed to reduce writer throughput by
-**34.1%** here, ranges non-overlapping. That is an observation under this
-configuration, not a general cost of out-of-process projection — and *why* it
-happened was not measured. The experiment recorded throughput, latency and
-per-process CPU seconds; it did not record device utilisation or scheduler
-wait, which are what would distinguish CPU contention from I/O contention.
+| configuration | median new/s | range | p50 | p99 | batch |
+|:--|--:|--:|--:|--:|--:|
+| PostgreSQL, fully transactional | 450 | 445–466 | 2.10 ms | 4.81 ms | — |
+| in-memory, no durability | 57,159 | 32,273–71,401 | 0.01 ms | 0.06 ms | — |
+| WAL, one fsync per decision | 4,706 | 3,085–5,304 | 0.17 ms | 1.03 ms | 1.0 |
+| **WAL, group commit** | **12,573** | 10,672–15,768 | 1.67 ms | 21.36 ms | 5.8 |
+| group commit + independent projector | 11,448 | 7,969–14,966 | 1.62 ms | 12.06 ms | 5.8 |
+| end to end over HTTP | 1,757 | 1,362–1,983 | 14.53 ms | 66.57 ms | 4.3 |
 
-**Through HTTP** (`npm run bench:http`): 4,601 req/s at 32 concurrent clients,
-4,654 at 128 (p99 132.7 ms), with zero unexpected failures. That is roughly
-13% of the engine's own throughput — the gap is HTTP, JSON and the event loop,
-not the matching.
+**Group commit is 28.0× the PostgreSQL baseline while remaining
+crash-durable**, and 2.7× an fsync per decision. The achieved batch size of
+5.8 is the mechanism: six decisions share one flush. Durability costs 4.5×
+against the non-durable ceiling — the price of the guarantee.
+
+Rates count **newly accepted** commands only. Cached duplicates, business
+rejections and admission refusals are counted separately and excluded, because
+each did a different amount of work. Zero unexpected failures across all runs;
+one would have invalidated the comparison.
+
+Three honest caveats:
+
+- The projector row's range **overlaps** group commit's, so this run does not
+  establish which is faster and no ratio between them is quoted. A larger
+  workload (Part 10) measured a 34.1% reduction; this one cannot resolve it.
+- The HTTP gap is **not** attributable to "HTTP overhead" alone. JSON,
+  decimal conversion, Express, the Node HTTP stack and the in-process client
+  competing for the same two cores all sit between those two rows, and none
+  was measured separately.
+- The PostgreSQL and in-memory rows have no idempotency registry, so the 96
+  duplicate commands execute there rather than being cached. That credits them
+  with work the durable rows correctly declined to repeat.
 
 **Recovery** with a 200-decision tail: 10.0 / 12.0 / 21.5 ms as history grows
 from 2k to 20k decisions, against 35.0 / 64.5 / 99.4 ms for full replay.
@@ -124,23 +148,46 @@ was confirmed to still be genuinely excluded. Catch-up was exact: decision
 
 ### Locally
 
+**Authoritative endpoints only** — balances, placement, cancellation. No
+database needed:
+
 ```bash
 npm install && npm run build
 node build/src/http/main.js --wal /tmp/mcx-wal --port 8080 --no-db --demo
 ```
 
-Then the terminal:
+The projected endpoints (`/api/orderbook`, `/api/trades`,
+`/api/orders/open`, `/api/orders/history`) return
+`503 NO_READ_MODEL` in this mode.
+
+**With the projected endpoints**, which needs three things, in this order:
+
+```bash
+# 1. PostgreSQL reachable. Defaults: PGHOST=/tmp/pgrun PGPORT=5433
+#    PGDATABASE=postgres PGUSER=postgres — override by environment.
+export PGHOST=/tmp/pgrun PGPORT=5433 PGDATABASE=mcx PGUSER=postgres
+
+# 2. The exchange WITHOUT --no-db. This is what attaches the API to the read
+#    model; omitting it leaves the projected endpoints unavailable however
+#    many projectors are running.
+node build/src/http/main.js --wal /tmp/mcx-wal --port 8080 --demo
+
+# 3. The projector, in a SECOND terminal, on the SAME log and database.
+node build/src/readmodel/main.js --wal /tmp/mcx-wal
+```
+
+The pairing matters and is enforced: a database projected from a different log
+is refused at startup rather than served (see **Correctness guarantees**).
+
+Then the terminal, in a third terminal:
 
 ```bash
 cd frontend && npm install && npm run dev    # http://127.0.0.1:5173
 ```
 
-For the projected endpoints (order book, trades, history) you also need
-PostgreSQL and a projector:
-
-```bash
-node build/src/readmodel/main.js --wal /tmp/mcx-wal
-```
+Administrative funding (`POST /api/admin/credit`) is **off** unless you pass
+`--admin`. It lets any caller mint balances, so add it only for a controlled
+demonstration.
 
 ### With Docker Compose
 
@@ -157,23 +204,50 @@ them and opens balance creation to every caller that can reach the server.
 A first start from empty volumes needs nothing prepared by hand — the projector
 reads the market from the log's genesis record.
 
-> **This deployment has not been executed.** The environment it was written in
-> could not reach an image registry, so no container was ever built or started.
-> `docker compose config` validates, and the same four-process topology was
-> verified running natively, but the images, volumes and startup ordering are
-> untested. See the end of `docs/STAGE_I.md`.
+> **Implemented, not verified.** The environment this was written in refuses
+> connections to image registries, so no image was ever built and no container
+> ever started. `docker compose config` validates, the container-specific
+> defects found by source inspection have been corrected (the server binds
+> `0.0.0.0` inside the container, the proxy forwards a Host header the
+> exchange accepts, the projector mounts the log read-only), and the same
+> four-process topology was verified running natively — including the
+> projector against a genuinely read-only mount.
+>
+> What remains untested: that the images build, that the volumes mount as
+> written, that the service dependency conditions behave as expected, and that
+> a cold start from empty volumes works end to end in containers.
+>
+> `docs/DOCKER_HANDOVER.md` is a complete, self-contained prompt for verifying
+> this on a machine with Docker access. It is the only outstanding item in the
+> project.
 
 ---
 
 ## Verification
 
 ```bash
-npm test                  # 885 tests, 151 suites
-npm run demo:matching     # price-time priority against an independent reference
-npm run demo:concurrency  # concurrent admission, with real admission identifiers
-npm run demo:double-spend # the same funds cannot be spent twice
-npm run experiment:outage # a real PostgreSQL outage
+npm test                   # the full backend suite
+npm run demo:all           # all six demonstrations, in order
 ```
+
+Each demonstration states its initial conditions, the operations it actually
+performed, the observed results, the guarantees those establish, and PASS or
+FAIL.
+
+| command | demonstrates |
+|:--|:--|
+| `npm run demo:matching` | price-time priority, maker-price execution, partial fills |
+| `npm run demo:concurrency` | concurrent competing buyers, in real admission order |
+| `npm run demo:double-spend` | concurrent reservations cannot exceed available funds |
+| `npm run demo:idempotency` | a keyed command executes at most once, across a restart |
+| `npm run demo:crash` | SIGKILL at six points in the durability sequence |
+| `npm run demo:outage` | a real PostgreSQL outage and projection catch-up |
+
+The first three read editable JSON scenarios in `demos/scenarios/` and issue
+genuine HTTP requests, so inputs can be changed and the results are newly
+computed. `demos/scenarios/matching-wrong.json` is kept deliberately
+incorrect and **must** fail, which is how you can tell the verification is
+checking anything.
 
 The demonstration runner checks every run against an **independent reference
 implementation** written separately from the engine, comparing outcomes,
@@ -182,12 +256,69 @@ that asserts nothing fails rather than reporting "0/0 passed", and a
 deliberately incorrect assertion is kept in the repository to prove the
 verification detects one.
 
-The terminal's sixteen application-verification items run against the real
+The terminal's nineteen application-verification items run against the real
 application in a real browser (`node deploy/verify-app.mjs`), including the
-uncertain-outcome state driven by a genuinely armed WAL fault. The screenshots
-in `docs/screenshots/` are captures of the running application, not mockups.
+uncertain-outcome state driven by a genuinely armed WAL fault.
+
+## Screenshots
+
+Captures of the running application, not mockups.
+
+| | |
+|:--|:--|
+| ![the terminal](docs/screenshots/desktop.png) | ![narrow viewport](docs/screenshots/narrow.png) |
+| The terminal at 1680 px: authoritative balances, projected book and trades, each badged with where it came from and which decision it reflects. | At 420 px. |
+
+![an uncertain outcome](docs/screenshots/uncertain.png)
+
+An uncertain outcome, produced by a genuinely armed write-ahead-log fault.
+Three contract states at once: the mutation is neither a success nor a failure
+and offers a same-key retry; the projected panels report the projection
+unavailable; the balances panel reports the authoritative read unavailable —
+and the status panel distinguishes "not configured" from "unavailable".
+
+## Correctness guarantees
+
+- **Exactness.** Every financial value is BigInt over integer units, from the
+  engine to the browser. Settlement is `(price × quantity) / 10^baseDecimals`.
+  Nothing is ever a float.
+- **At most once.** A keyed command executes once, across restarts; the
+  registry is rebuilt from the log during recovery. `npm run demo:idempotency`.
+- **Crash durability.** An acknowledged decision survives process death; an
+  interrupted write costs only the unacknowledged tail. Six SIGKILL points in
+  `npm run demo:crash`. This is **process** death, not power loss.
+- **One writer.** The log is held under an exclusive lock, never released
+  automatically — a recorded pid is not proof of liveness.
+- **Uncertainty is reported, not guessed.** A decision whose synchronisation
+  failed is reported as unknown, distinctly from refused and from a dead
+  writer, with retry guidance that depends on whether a key was supplied.
+- **One log, one read model.** A database projected from a different log is
+  refused at startup. The genesis digest is not sufficient for this — two
+  logs of the same market hash identically — so the check is the history
+  chain, which diverges at the first decision.
+- **Independent verification.** Every demonstration is checked against a
+  reference exchange written separately from the engine, comparing outcomes,
+  trades, executed quantities and balances.
 
 ---
+
+## Known limitations
+
+Deliberately out of scope, and documented rather than half-built:
+authentication and authorization, WebSockets and streaming market data,
+automatic frontend polling, rate limiting, multiple trading pairs, distributed
+matching, replication and consensus, Kafka or Redis, WAL compaction and
+retirement, real-money integration.
+
+Beyond those, the behaviours that are correct but constrained — unkeyed
+mutations having no safe recovery from an uncertain outcome, the projector's
+reacquisition window, boundary coherence being bounded rather than proven per
+batch, and the WAL lock never being removed automatically — are in
+`docs/LIMITATIONS.md`.
+
+The measurement environment is a shared two-vCPU container with storage
+mounted `nobarrier`. No figure in this repository demonstrates power-loss
+durability.
 
 ## Layout
 

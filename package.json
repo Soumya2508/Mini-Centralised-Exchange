@@ -24,7 +24,12 @@
     "demo:matching": "npm run build && node build/demos/demo-matching.js",
     "demo:concurrency": "npm run build && node build/demos/demo-concurrency.js",
     "demo:double-spend": "npm run build && node build/demos/demo-double-spend.js",
-    "bench:http": "npm run build && node build/bench/httprun.js"
+    "bench:http": "npm run build && node build/bench/httprun.js",
+    "demo:idempotency": "npm run build && node build/demos/demo-idempotency.js",
+    "demo:crash": "npm run build && node build/demos/demo-crash.js",
+    "demo:outage": "npm run experiment:outage",
+    "demo:all": "npm run demo:matching && npm run demo:concurrency && npm run demo:double-spend && npm run demo:idempotency && npm run demo:crash && npm run demo:outage",
+    "bench:evolution": "npm run build && node build/bench/evorun.js"
   },
   "keywords": [],
   "author": "",

@@ -1,0 +1,141 @@
+{
+  "environment": {
+    "commit": "e8a5262",
+    "nodeVersion": "v22.23.5",
+    "v8Version": "12.4.254.21-node.57",
+    "platform": "linux",
+    "arch": "x64",
+    "cpuModel": "Intel(R) Xeon(R) Processor @ 2.10GHz",
+    "cpuCount": 2,
+    "totalMemoryGiB": "7.8",
+    "osRelease": "6.18.44-fc-v5705",
+    "capturedAt": "2026-12-25T19:40:52.519Z"
+  },
+  "workload": {
+    "users": 8,
+    "restingOrders": 200,
+    "commands": 1500,
+    "seed": 20261226,
+    "crossShare": 0.25,
+    "duplicateShare": 0.05,
+    "rejectShare": 0.05
+  },
+  "results": [
+    {
+      "configuration": "PostgreSQL, fully transactional",
+      "durability": "ACID, synchronous_commit=on",
+      "note": "Every command is one serialisable transaction: the system of record is the database. This is the architecture the project started from and the baseline the rest is measured against. It has no idempotency registry either, so the duplicate commands execute.",
+      "wallSeconds": 3.29612138,
+      "outcomes": {
+        "newlyAccepted": 1500,
+        "cachedDuplicates": 0,
+        "businessRejections": 0,
+        "admissionRefusals": 0,
+        "unexpectedFailures": 0,
+        "trades": 809,
+        "durableDecisions": null
+      },
+      "meanBatchSize": null,
+      "newlyAcceptedPerSecond": 455.0803283828097,
+      "latencyP50Ms": 2.065132,
+      "latencyP99Ms": 5.212316
+    },
+    {
+      "configuration": "in-memory, no durability",
+      "durability": "none",
+      "note": "The engine alone. Nothing is written anywhere; a crash loses everything. This is the ceiling the durable configurations are measured against, not a deployable mode. It also has no idempotency registry, so the duplicate commands execute here rather than being served from cache.",
+      "wallSeconds": 0.043900289,
+      "outcomes": {
+        "newlyAccepted": 1500,
+        "cachedDuplicates": 0,
+        "businessRejections": 0,
+        "admissionRefusals": 0,
+        "unexpectedFailures": 0,
+        "trades": 809,
+        "durableDecisions": null
+      },
+      "meanBatchSize": null,
+      "newlyAcceptedPerSecond": 34168.3399851878,
+      "latencyP50Ms": 0.023301,
+      "latencyP99Ms": 0.080824
+    },
+    {
+      "configuration": "WAL, one fsync per decision",
+      "durability": "per-decision",
+      "note": "Every decision is appended and fsynced before it is acknowledged. Submitted serially, which is this mode's natural shape: there is nothing to amortise.",
+      "wallSeconds": 0.394519149,
+      "outcomes": {
+        "newlyAccepted": 1428,
+        "cachedDuplicates": 72,
+        "businessRejections": 0,
+        "admissionRefusals": 0,
+        "unexpectedFailures": 0,
+        "trades": 781,
+        "durableDecisions": 1644
+      },
+      "meanBatchSize": 1,
+      "newlyAcceptedPerSecond": 3619.5961681951208,
+      "latencyP50Ms": 0.200112,
+      "latencyP99Ms": 2.34615
+    },
+    {
+      "configuration": "WAL, group commit",
+      "durability": "group-commit",
+      "note": "Decisions are batched behind one fsync. Submitted with 32 concurrent callers, because a batch needs concurrent arrivals to form; measured serially it would look strictly worse than per-decision, which would be an artefact of the driver rather than a property of the design.",
+      "wallSeconds": 0.129560714,
+      "outcomes": {
+        "newlyAccepted": 1428,
+        "cachedDuplicates": 72,
+        "businessRejections": 0,
+        "admissionRefusals": 0,
+        "unexpectedFailures": 0,
+        "trades": 781,
+        "durableDecisions": 1644
+      },
+      "meanBatchSize": 1,
+      "newlyAcceptedPerSecond": 11021.859604756424,
+      "latencyP50Ms": 2.079986,
+      "latencyP99Ms": 10.962075
+    },
+    {
+      "configuration": "WAL, group commit + independent projector",
+      "durability": "group-commit",
+      "note": "The deployable configuration: the writer plus a separate process projecting into PostgreSQL. Catch-up is measured after the write window, not inside it.",
+      "wallSeconds": 0.166214966,
+      "outcomes": {
+        "newlyAccepted": 1428,
+        "cachedDuplicates": 72,
+        "businessRejections": 0,
+        "admissionRefusals": 0,
+        "unexpectedFailures": 0,
+        "trades": 781,
+        "durableDecisions": 1644
+      },
+      "meanBatchSize": 1,
+      "newlyAcceptedPerSecond": 8591.284132621367,
+      "latencyP50Ms": 2.676432,
+      "latencyP99Ms": 21.590215
+    },
+    {
+      "configuration": "end to end over HTTP",
+      "durability": "group-commit",
+      "note": "The same commands as JSON over real HTTP, 32 concurrent clients. All of them are submitted as ONE demo identity, because the demo header is the only identity this server has - so this row's workload differs from the others in that one respect, and its ratio to them includes that difference.",
+      "wallSeconds": 1.11978446,
+      "outcomes": {
+        "newlyAccepted": 1428,
+        "cachedDuplicates": 72,
+        "businessRejections": 0,
+        "admissionRefusals": 0,
+        "unexpectedFailures": 0,
+        "trades": 783,
+        "durableDecisions": 1644
+      },
+      "meanBatchSize": 1,
+      "newlyAcceptedPerSecond": 1275.2454164259432,
+      "latencyP50Ms": 19.768345,
+      "latencyP99Ms": 104.537478
+    }
+  ],
+  "catchUpMs": 100,
+  "projectorFailures": 0
+}

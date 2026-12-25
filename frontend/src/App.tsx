@@ -26,6 +26,16 @@ import { OrderForm } from "./components/OrderForm.js";
 interface Pending {
   readonly kind: "place" | "cancel";
   readonly idempotencyKey: string;
+  /**
+   * The account this mutation was submitted AS.
+   *
+   * Carried explicitly so a retry re-sends it under the original identity. A
+   * retry that picked up whatever account is selected now would submit one
+   * user's order as another - and because it reuses the original idempotency
+   * key, the result would be attributed to the wrong person in a way the key
+   * is specifically meant to prevent.
+   */
+  readonly account: string;
   readonly place?: { side: "buy" | "sell"; price: string; quantity: string };
   readonly orderId?: number;
 }
@@ -36,6 +46,7 @@ type Reported =
   | { kind: "down"; message: string };
 
 const PENDING: Reported = { kind: "down", message: "not fetched yet" };
+const LOADING: Reported = { kind: "down", message: "loading this account" };
 
 function reported(
   answer: { asOf: number | null; state: ProjectionState },
@@ -89,7 +100,24 @@ export function App(): React.JSX.Element {
   const [refreshing, setRefreshing] = useState(false);
   const [waitingFor, setWaitingFor] = useState<number | null>(null);
   const [lastRefresh, setLastRefresh] = useState<Date | null>(null);
+  /** When the balances on screen were read. They are a snapshot from then. */
+  const [balancesAt, setBalancesAt] = useState<Date | null>(null);
   const pending = useRef<Pending | null>(null);
+
+  /**
+   * Which fetch is current.
+   *
+   * Every refresh takes a number; a response applies its results only if its
+   * number is still the latest. Without this, switching from alice to bob
+   * while alice's requests were in flight let alice's balances and orders
+   * land afterwards and render under bob's name - the user would be looking
+   * at someone else's money with no indication anything was wrong.
+   */
+  const generation = useRef(0);
+
+  /** The selected account, readable from callbacks without re-creating them. */
+  const accountRef = useRef(account);
+  useEffect(() => { accountRef.current = account; }, [account]);
 
   // ── loading ──
 
@@ -118,6 +146,8 @@ export function App(): React.JSX.Element {
    * of an eventually consistent read model.
    */
   const refresh = useCallback(async (user: string): Promise<void> => {
+    const mine = ++generation.current;
+    const current = () => generation.current === mine;
     setRefreshing(true);
     try {
       const [b, o, h, t, d, s] = await Promise.all([
@@ -128,8 +158,12 @@ export function App(): React.JSX.Element {
         api.getOrderBook(),
         api.getStatus(),
       ]);
+      // Discard everything if the selection moved while these were in flight.
+      // Applying them would attribute one account's data to another.
+      if (!current()) return;
       setBalances(b.balances);
       setAuthState(b.state);
+      setBalancesAt(b.state.kind === "available" ? new Date() : null);
       setOpenOrders(o.data ?? []);
       setHistory(h.data ?? []);
       setTrades(t.data ?? []);
@@ -141,7 +175,7 @@ export function App(): React.JSX.Element {
       setStatusState(s.state);
       setLastRefresh(new Date());
     } finally {
-      setRefreshing(false);
+      if (current()) setRefreshing(false);
     }
   }, []);
 
@@ -157,9 +191,12 @@ export function App(): React.JSX.Element {
     setBusy(true);
     setMutation(null);
     try {
+      // job.account, NOT the currently selected account: this mutation belongs
+      // to the identity that submitted it, and a retry must re-send it as
+      // that identity under the same key.
       const result = job.kind === "place" && job.place !== undefined
-        ? await api.placeOrder(account, { ...job.place, idempotencyKey: job.idempotencyKey })
-        : await api.cancelOrder(account, job.orderId ?? 0, job.idempotencyKey);
+        ? await api.placeOrder(job.account, { ...job.place, idempotencyKey: job.idempotencyKey })
+        : await api.cancelOrder(job.account, job.orderId ?? 0, job.idempotencyKey);
       setMutation(result.state);
       if (result.state.kind === "acknowledged") {
         // The watermark every projected panel is now measured against.
@@ -176,13 +213,19 @@ export function App(): React.JSX.Element {
       // writer has fail-stopped: the read itself fails, and the panel says
       // the authoritative read is unavailable rather than showing numbers
       // that nothing currently stands behind.
-      const b = await api.getBalances(account);
-      setBalances(b.balances);
-      setAuthState(b.state);
+      // Only if the selection has not moved on. The account cannot change
+      // while busy, but it can between the response arriving and this read
+      // completing.
+      const b = await api.getBalances(job.account);
+      if (job.account === accountRef.current) {
+        setBalances(b.balances);
+        setAuthState(b.state);
+        setBalancesAt(b.state.kind === "available" ? new Date() : null);
+      }
     } finally {
       setBusy(false);
     }
-  }, [account]);
+  }, []);
 
   const retry = useCallback((): void => {
     const job = pending.current;
@@ -231,12 +274,30 @@ export function App(): React.JSX.Element {
           <label htmlFor="account">Acting as</label>
           <select
             id="account" value={account}
+            // Disabled while a mutation is unresolved. The simpler guarantee:
+            // a mutation cannot be misattributed if the identity cannot change
+            // while it is outstanding.
+            disabled={busy || mutation?.kind === "uncertain"}
             onChange={(e) => {
+              // Invalidate anything in flight, then clear the data that
+              // belongs to the account being left. Leaving it on screen under
+              // the new name would present one account's balances and orders
+              // as another's for as long as the fetch takes.
+              generation.current += 1;
               setAccount(e.target.value);
               saveAccount(e.target.value);
               setMutation(null);
               setWaitingFor(null);
               pending.current = null;
+              setBalances([]);
+              setOpenOrders([]);
+              setHistory([]);
+              setPositions((p) => ({
+                ...p,
+                open: LOADING, history: LOADING,
+              }));
+              setAuthState({ kind: "unavailable", message: "loading this account" });
+              setBalancesAt(null);
             }}
           >
             {users.map((u) => (
@@ -276,13 +337,20 @@ export function App(): React.JSX.Element {
               void send({
                 kind: "place",
                 idempotencyKey: api.newIdempotencyKey("place"),
+                account,
                 place: order,
               });
             }}
           />
 
           <section className="panel">
-            <h2>Balances <AuthoritativeBadge state={authState} /></h2>
+            <h2>
+              Balances{" "}
+              <AuthoritativeBadge
+                state={authState} fetchedAt={balancesAt}
+                atDecisionSeq={status?.writer.publishedSeq ?? null}
+              />
+            </h2>
             {authState.kind === "unavailable"
               ? (
                 <p className="banner banner-error">
@@ -310,8 +378,10 @@ export function App(): React.JSX.Element {
                 </table>
               )}
             <p className="muted">
-              Read from the writer, so never stale. Funds are reserved before matching, which is
-              why a resting order shows as locked.
+              Answered by the writer rather than a projection, so it reflects every decision the
+              exchange had made when it was read — but it is a snapshot from that moment, not a
+              live figure. Nothing refreshes on its own. Funds are reserved before matching,
+              which is why a resting order shows as locked.
             </p>
           </section>
         </div>
@@ -393,6 +463,7 @@ export function App(): React.JSX.Element {
                               void send({
                                 kind: "cancel",
                                 idempotencyKey: api.newIdempotencyKey("cancel"),
+                                account,
                                 orderId: o.orderId,
                               });
                             }}
@@ -439,7 +510,8 @@ export function App(): React.JSX.Element {
                 </table>
               )}
             <p className="muted">
-              Every trade executes at the <strong>maker's</strong> price, not the taker's.
+              Every trade executes at the <strong>maker's</strong> price, not the taker's. This
+              list is a snapshot of the read model at the decision shown, not a live feed.
             </p>
           </section>
 

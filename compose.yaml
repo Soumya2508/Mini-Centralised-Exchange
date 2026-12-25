@@ -67,6 +67,19 @@ services:
       - /data/wal
       - --port
       - "8080"
+      # Bind the CONTAINER's interfaces, not its loopback.
+      #
+      # 127.0.0.1 inside a container is that container's own loopback: the
+      # reverse proxy cannot reach it and Docker cannot publish it. The host
+      # port below is still bound to 127.0.0.1 on the HOST, so this does not
+      # expose the exchange to the network - it makes it reachable within this
+      # Compose network, which is the boundary that applies here.
+      - --host
+      - 0.0.0.0
+      # Answer to this service's own name as well, because an nginx location
+      # without an explicit Host header sends the upstream name.
+      - --allow-host
+      - exchange
       # --demo provisions the four demo accounts once, under fixed idempotency
       # keys, so restarting does not re-credit them. The database is on by
       # default; --no-db would turn the projected endpoints off.
@@ -82,6 +95,8 @@ services:
       # Loopback only.
       - "127.0.0.1:8080:8080"
     healthcheck:
+      # Inside the container 127.0.0.1 reaches the server because it binds
+      # 0.0.0.0, and that Host value is always allowed.
       test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/health || exit 1"]
       interval: 5s
       timeout: 3s
@@ -117,9 +132,13 @@ services:
       # No --market. The market is read from the log's genesis record, so a
       # first start against empty volumes needs no metadata prepared by hand.
     volumes:
-      # The SAME volume as the exchange, read for replay. The exchange is the
-      # only writer; the WAL lock enforces that.
-      - waldata:/data
+      # The SAME volume as the exchange, mounted READ-ONLY.
+      #
+      # The projector only ever reads the log. The WAL lock already prevents a
+      # second writer, but a read-only mount makes it impossible rather than
+      # merely forbidden, and costs nothing: the projector's own state lives
+      # in PostgreSQL.
+      - waldata:/data:ro
     # No published ports: it serves nothing.
     restart: unless-stopped
 

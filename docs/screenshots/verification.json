@@ -1,5 +1,5 @@
 {
-  "at": "2026-12-25T18:39:51.435Z",
+  "at": "2026-12-25T19:48:48.352Z",
   "results": [
     {
       "n": 1,
@@ -23,7 +23,7 @@
       "n": 4,
       "name": "projected panels state the decision they reflect",
       "pass": true,
-      "detail": "projected · decision 19"
+      "detail": "projected · decision 8"
     },
     {
       "n": 5,
@@ -53,7 +53,7 @@
       "n": 9,
       "name": "an unaffordable order is explained in terms of reserved funds",
       "pass": true,
-      "detail": "This needs 98999901.000000 USDT but only 989878.000000 is available. The exchange reserves funds before matching, so it would refuse this."
+      "detail": "This needs 98999901.000000 USDT but only 994640.000000 is available. The exchange reserves funds before matching, so it would refuse this."
     },
     {
       "n": 10,
@@ -65,7 +65,7 @@
       "n": 11,
       "name": "the acknowledgement names the decision to refresh past",
       "pass": true,
-      "detail": "decision 20"
+      "detail": "decision 9"
     },
     {
       "n": 12,
@@ -83,13 +83,31 @@
       "n": 14,
       "name": "an open order can be cancelled from the terminal",
       "pass": true,
-      "detail": "order 11 was open [11,5]; now open [5]"
+      "detail": "order 4 was open [4,3]; now open [3]"
     },
     {
       "n": 15,
       "name": "the layout fits a narrow viewport without horizontal overflow",
       "pass": true,
       "detail": "page overflows by 0px at 420px wide"
+    },
+    {
+      "n": 17,
+      "name": "a stale account response cannot overwrite a newer selection",
+      "pass": true,
+      "detail": "showing \"bob\"; panel has bob's 9.95000000: true, carol's 4.95000000: false"
+    },
+    {
+      "n": 18,
+      "name": "the account cannot be changed while a mutation is unresolved",
+      "pass": true,
+      "detail": "account selector disabled: true"
+    },
+    {
+      "n": 19,
+      "name": "a resolved mutation is attributed to the account that submitted it",
+      "pass": true,
+      "detail": "submitted as alice, now showing \"alice\""
     },
     {
       "n": 16,

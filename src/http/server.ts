@@ -51,6 +51,15 @@ export interface ServerOptions {
   readonly maxInFlight?: number;
   /** Enable administrative endpoints. Local demo use only. */
   readonly enableAdmin?: boolean;
+  /**
+   * Address to bind. Defaults to 127.0.0.1.
+   *
+   * Set to 0.0.0.0 ONLY inside a container, where the container's own network
+   * is the boundary and the published host port is still loopback-bound.
+   */
+  readonly bindHost?: string;
+  /** Extra Host header values to answer to, such as a Compose service name. */
+  readonly allowedHosts?: readonly string[];
 }
 
 /** A bounded `limit` query parameter, or undefined. */
@@ -121,13 +130,43 @@ export class ExchangeServer {
     this.#app = this.#build();
   }
 
+  /**
+   * Which Host headers this server answers to.
+   *
+   * Always localhost and 127.0.0.1; plus any names given in `allowedHosts`,
+   * which the composed deployment uses for the service name. The names are
+   * escaped, so a configured value cannot widen the pattern.
+   */
+  #hostPattern(): RegExp {
+    const names = ["localhost", "127\\.0\\.0\\.1", "\\[::1\\]"];
+    for (const extra of this.#options.allowedHosts ?? []) {
+      names.push(extra.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+    }
+    return new RegExp(`^(${names.join("|")})(:\\d+)?$`);
+  }
+
   public get app(): Express { return this.#app; }
   public get inFlight(): number { return this.#inFlight; }
 
-  /** Listen on loopback. The host is not configurable to anything public. */
-  public async listen(port = 0): Promise<number> {
+  /**
+   * Listen, on loopback by default.
+   *
+   * The bind address has to be configurable for one reason: inside a
+   * container, binding to 127.0.0.1 binds to the CONTAINER's loopback, which
+   * nothing outside that container can reach - not a sibling container such
+   * as the reverse proxy, and not Docker's own port publishing. The server
+   * was unreachable in the composed deployment for exactly this reason.
+   *
+   * The default stays loopback, so a native run is unchanged and nothing
+   * becomes publicly reachable by accident. Opening it is a deliberate act:
+   * `--host 0.0.0.0`, set only in the Compose file, where the published port
+   * is still bound to 127.0.0.1 on the host and so is still not exposed to
+   * the network.
+   */
+  public async listen(port = 0, host?: string): Promise<number> {
+    const bind = host ?? this.#options.bindHost ?? "127.0.0.1";
     return new Promise<number>((resolve, reject) => {
-      const server = this.#app.listen(port, "127.0.0.1", () => {
+      const server = this.#app.listen(port, bind, () => {
         const address = server.address();
         if (address === null || typeof address === "string") {
           reject(new Error("the server did not bind to a TCP port"));
@@ -175,8 +214,14 @@ export class ExchangeServer {
           "requests from non-local origins are refused; this server is for local use only");
         return;
       }
+      // The Host allowlist has to cover the names this server is actually
+      // reached by. Behind a reverse proxy in a container network that
+      // includes the service name, because an nginx location without an
+      // explicit `proxy_set_header Host` sends the UPSTREAM name - so a
+      // health check that worked natively returned 400 in a container.
       const host = req.headers.host;
-      if (typeof host === "string" && !/^(localhost|127\.0\.0\.1)(:\d+)?$/.test(host)) {
+      const allowed = this.#hostPattern();
+      if (typeof host === "string" && !allowed.test(host)) {
         sendError(res, "invalid-input", "HOST_NOT_ALLOWED",
           "this server answers only on localhost");
         return;
