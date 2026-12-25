@@ -99,6 +99,27 @@ the log and the cursor row, and they do not establish that the writer derived
 the records correctly — only that the bytes consumed are the bytes this log
 holds, in that order.
 
+## The history chain, exactly as implemented
+
+    chain(0) = "0" x 64                     (64 ASCII zeros, not 32 zero bytes)
+    chain(n) = SHA256( bytes(chain(n-1)) || payload(n) )   -> lowercase hex
+
+where `bytes(...)` is the 32-byte value the hex string decodes to, and
+`payload(n)` is the frame's **payload**, not the framed record: the 16-byte
+header and 4-byte trailer are excluded. Genesis is frame 1 and advances the
+chain like any other, so a cursor that has consumed only genesis still has a
+non-initial chain value.
+
+The initial value is the ASCII string of 64 zeros, and the first update hashes
+the 32 zero bytes it decodes to, followed by the genesis payload. Verification
+on startup recomputes the whole chain from offset 0 to the cursor's offset and
+compares; that is the one full pass, and it happens once per start.
+
+Externally replacing WAL files while the writer or projector is running is
+explicitly unsupported. What is supported is detecting it afterwards: a
+replaced history fails chain verification, and a boundary larger than the log
+is refused even when the genesis digest matches.
+
 ## Eventual consistency, stated honestly
 
 A read model may be behind or completely caught up. It is **not** "necessarily
@@ -113,13 +134,26 @@ writer. Reserving funds reads balances; that read is the writer's own.
 
 ## Measured cost
 
-An active projector costs the writer about **31%** of its throughput on this
-two-vCPU container, with non-overlapping ranges, and roughly doubles p99. With
-the projector stopped, throughput returns to the writer-alone figure, which is
-what attributes the cost to concurrent projection work rather than to the read
-model's existence. Concurrent read queries add no demonstrable further cost.
-Part 9 of the benchmarks has the figures, including a first version of that
-benchmark which established nothing because it had no warm-up pass.
+An **independent projector process** costs the writer about **34%** of its
+throughput on this two-vCPU container, with non-overlapping ranges, and roughly
+doubles p99. Process separation did not remove that cost: the bottleneck is
+shared CPU and one disk, not the event loop, so separation buys architectural
+isolation — a projector crash or a PostgreSQL outage cannot touch trading —
+without buying performance isolation.
+
+About a third of the gap is the **announcement mechanism** rather than the
+projector: running the writer with announcements enabled and no projector at
+all costs 11%, also non-overlapping.
+
+Concurrent read queries add no demonstrable further cost. The projector
+sustains roughly 8,400 decisions/s and falls behind during a burst, clearing
+the remainder in a few hundred milliseconds afterwards; in every run the final
+cursor reached the writer's exact published boundary.
+
+Part 10 of the benchmarks has the figures. Part 9 is its superseded
+predecessor, which ran the projector in the same process as the exchange and
+so measured event-loop contention instead; its raw data is preserved and it is
+labelled accordingly.
 
 ## What Stage G does not do
 

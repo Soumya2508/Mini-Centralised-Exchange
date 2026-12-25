@@ -1230,119 +1230,140 @@ unbounded reconstructed state, and nothing in Stage F bounds the latter.
 
 ---
 
-# Part 9 — Stage G: does moving projection off the execution path isolate it?
+# Part 9 — Stage G: projection cost, measured in-process (SUPERSEDED)
 
-Commit `97ae8b3`, Node v22.23.5, 2 vCPU, PostgreSQL 16.15 with `fsync=on`.
-Raw results in `bench/results/projection-97ae8b3-*.json`. Reproduce with
-`npm run bench:proj`.
+**This part is superseded by Part 10.** It is kept because its figures are
+real and its raw data is preserved, but it does not measure the architecture
+it claims to.
+
+The projector ran as `ProjectionWorker` inside the **same Node.js process** as
+`DurableExchange`, so its JSON decoding, validation and SQL driver work
+competed with matching on one event-loop thread. Stage G puts the projector in
+a separate process; this measured event-loop contention between two things the
+design separates. Its headline, "an active projector costs the writer about
+31%", is therefore a measurement of in-process projection, not of Stage G.
+
+Its measurement boundaries were also wrong in ways Part 10 corrects: setup
+decisions and their bytes were inside the timed window, post-workload catch-up
+was folded into projection throughput, and lag was sampled only at the end.
+
+Raw data: `bench/results/projection-97ae8b3-*.json` and
+`bench/results/projection-a62df30-*.json`. Reproduce with `npm run bench:proj`.
+
+What remains valid from it, because Part 10 reproduces both:
+
+- a projector that exists but is **stopped** costs nothing measurable, which is
+  what attributes any cost to concurrent work rather than to the read model's
+  presence;
+- concurrent read queries add no demonstrable further cost.
+
+The two findings it recorded about its own method also stand: without a
+discarded warm-up pass the first scenario's range spanned nearly 2× and
+overlapped everything else, and peak RSS reversed direction between runs, so
+no memory effect was established.
+
+---
+
+# Part 10 — Stage G: isolation with an INDEPENDENT projector process
+
+Commit `e5a81c8`, Node v22.23.5, 2 vCPU, PostgreSQL 16.15 with `fsync=on`.
+Raw results in `bench/results/isolation-e5a81c8-*.json`. Reproduce with
+`npm run bench:iso`.
 
 Storage as before: `ext4 ... nobarrier`, so fsync issues no device cache flush
 and nothing here demonstrates power-loss durability.
 
-The projector runs on the **same machine**, sharing two vCPUs and one disk with
-the writer. Zero interference is not a plausible hypothesis and was not
-assumed; a measurable cost is a valid result rather than a defect.
+The projector is spawned as a real child process — `node
+build/src/readmodel/main.js --wal <dir>` — exactly as it runs outside a
+benchmark. 3 repeats of 6,000 commands, interleaved, after a discarded warm-up.
+The catch-up scenario carries an **additional 3,000-decision backlog** built
+before the window opens.
 
-4 repeats of 6,000 commands, interleaved across scenarios, after a discarded
-warm-up pass. Identical workload, initial state and command stream throughout:
-a resting sell consumed by a stream of small buys, so every measured decision
-produces exactly one trade and projection work per decision is constant.
+Measurement boundaries, corrected from Part 9:
 
-## 9.1 Writer throughput and latency
+- setup decisions and their bytes are **excluded**; the window opens after the
+  resting book exists and the projector reports ready;
+- projection progress is counted **inside the window only**;
+- catch-up is measured **separately** and never folded into projection
+  throughput;
+- lag is sampled **during** the window, not just at the end;
+- CPU and peak RSS are read from **each process's own** `/proc` entry;
+- the final cursor is checked against the writer's exact boundary.
 
-| scenario | accepted/s | observed range | p50 | p95 | p99 | mean batch |
-|:--|---:|:--|---:|---:|---:|---:|
-| 1. writer alone | 13,658 | 12,598–14,978 | 10.1 ms | 19.3 ms | 24.5 ms | 29.8 |
-| 2. + active projector | 9,406 | 9,087–10,281 | 13.6 ms | 31.6 ms | 47.2 ms | 31.7 |
-| 3. + projector + concurrent reads | 9,612 | 8,339–11,070 | 14.4 ms | 31.9 ms | 40.8 ms | 32.8 |
-| 4. projector stopped | 13,583 | 12,983–15,102 | 10.1 ms | 19.0 ms | 24.6 ms | 29.4 |
-| 5. writer during projector catch-up | 10,163 | 8,612–11,922 | 11.7 ms | 29.8 ms | 37.4 ms | **3.7** |
+## 10.1 Writer throughput and latency
 
-**An active projector costs the writer about 31% of its throughput**, and this
-one is established: 12,598–14,978 and 9,087–10,281 do not overlap. p99 roughly
-doubles, 24.5 → 47.2 ms.
+| scenario | accepted/s | observed range | p50 | p95 | p99 | mean batch | WAL MB/s |
+|:--|---:|:--|---:|---:|---:|---:|---:|
+| 1. writer alone | 35,913 | 35,907–37,413 | 4.2 ms | 7.1 ms | 8.7 ms | 50.9 | 49.9 |
+| 2. announcing, no projector | 31,892 | 30,781–35,056 | 4.4 ms | 9.8 ms | 11.8 ms | 48.4 | 44.3 |
+| 3. + independent projector | 23,652 | 21,676–23,723 | 5.7 ms | 13.8 ms | 19.1 ms | 46.9 | 32.9 |
+| 4. + projector + reads | 22,157 | 18,051–27,710 | 5.8 ms | 16.7 ms | 21.5 ms | 45.8 | 30.8 |
+| 5. during catch-up | 28,028 | 23,557–32,546 | 4.9 ms | 12.4 ms | 15.9 ms | 48.1 | 39.0 |
 
-**Scenario 4 is the control that makes the attribution sound.** With the
-projector stopped — same schema, same database, same process — throughput
-returns to 13,583, statistically indistinguishable from the writer alone. So
-the cost belongs to concurrent projection *work*, not to the read model
-existing, the extra connections, or anything about the setup.
+**Moving the projector into its own process did not remove the cost.** An
+independent projector costs **34.1%** of writer throughput, ranges
+non-overlapping — slightly *more* than the in-process measurement reported, not
+less. On a two-vCPU container the bottleneck is shared CPU and one disk, not
+the event loop, so process separation buys architectural isolation (an outage
+or a crash in the projector cannot touch trading, as Part 1.5's experiment
+shows) without buying performance isolation. That is the honest result, and it
+is a valid one.
 
-**Concurrent reads add no demonstrable further cost.** Scenario 3's range
-overlaps scenario 2's almost entirely. Read queries are served from indexes in
-well under a millisecond (9.4), so they are not where the contention is.
+**Part of what Part 9 called "projector cost" is the announcement mechanism.**
+Scenario 2 runs the writer with boundary announcements enabled and no projector
+at all, and costs **11.2%** (35,913 → 31,892) with ranges that do not overlap.
+So roughly a third of the gap between scenarios 1 and 3 is the writer writing a
+small file per interval, and only the remainder is the projector competing for
+resources. Part 9 never separated these, because its scenario set had no
+announcing-only case.
 
-**A first version of this benchmark established nothing**, and that is worth
-recording. Without a warm-up pass, the first scenario to run paid JIT
-compilation, page-cache population and PostgreSQL plan caching: writer-alone
-measured 7,769–14,915, a span of nearly 2×, which overlapped every other
-scenario. The median still showed −21.9% and the runner correctly reported that
-the ranges overlapped and the effect was not established. The discarded
-warm-up numbers show the size of that cost directly: 6,170, 4,260, 6,933,
-13,073 and 8,199 accepted/s against steady-state figures two to three times
-higher.
+**Concurrent reads still add no demonstrable further cost.** Scenario 4's range
+(18,051–27,710) overlaps scenario 3's almost entirely; its wide spread reflects
+read-loop scheduling rather than a writer effect.
 
-## 9.2 Projection progress, lag and catch-up
+**Scenario 1's figure is not comparable with Part 9's 13,658/s.** The window no
+longer includes setup, and the mean group-commit batch rose from 29.8 to 50.9
+as a result. Excluding setup is the correction; the two numbers measure
+different intervals, and the difference between them is not evidence about the
+projector.
 
-| scenario | projection dec/s | batches | mean batch | txn p50 | txn p99 | lag at end | catch-up |
-|:--|---:|---:|---:|---:|---:|---:|---:|
-| 2. + projector | 9,398 | 31 | 193.3 | 31.0 ms | 41.5 ms | 2,658 | 372 ms |
-| 3. + projector + reads | 9,551 | 31 | 192.4 | 30.5 ms | 41.5 ms | 2,629 | 347 ms |
-| 5. during catch-up | 13,523 | 40 | 199.4 | 28.5 ms | 46.0 ms | 4,503 | 644 ms |
+## 10.2 Projection progress, lag and catch-up
 
-The projector keeps up with the writer in steady state (9,398 vs 9,406
-decisions/s) but **does not finish with it**: roughly 2,650 decisions of lag
-remain when the workload stops, cleared in 372 ms. Lag is reported in
-decisions rather than time because time-based lag would require pairing each
-decision with a writer timestamp the WAL does not record; the decision figure
-is what the system actually knows.
+| scenario | projection dec/s (in window) | batches | batch p50 | batch p99 | lag p50 | lag max | catch-up | reached boundary |
+|:--|---:|---:|---:|---:|---:|---:|---:|:--|
+| 3. + independent projector | 8,385 | 5 | 44 ms | 61 ms | 1,820 | 3,745 | 297 ms | yes |
+| 4. + projector + reads | 7,404 | 5 | 48 ms | 57 ms | 1,825 | 3,886 | 304 ms | yes |
+| 5. during catch-up | 8,137 | 4 | 46 ms | 70 ms | 4,595 | 7,068 | 514 ms | yes |
 
-**The most interesting number here is the batch collapse in scenario 5.** While
-the projector is catching up, the writer's mean group-commit batch falls from
-~30 to **3.7** — each fsync amortises across a tenth as many decisions. Yet
-throughput only falls to 10,163, better than steady-state scenario 2. The
-reading is that catch-up competes for I/O rather than CPU: it starves the
-writer's batch *formation* without starving its progress, because a smaller
-batch still commits.
+The projector sustains roughly **8,400 decisions/s** against a writer producing
+23,652, so it falls behind during the window — median lag 1,820 decisions,
+peaking at 3,745 — and clears the remainder in 297 ms afterwards. With the
+extra 3,000-decision backlog the lag peaks at 7,068 and takes 514 ms.
 
-## 9.3 CPU, memory and WAL rate
+In every scenario the final cursor reached the writer's exact published
+boundary, and **no projection failures were recorded** in any run.
 
-| scenario | CPU | peak RSS | durable decisions/s | WAL bytes/s |
-|:--|---:|---:|---:|---:|
-| 1. writer alone | 0.4 s | 175.1 MiB | 13,665 | 19.0 MB/s |
-| 2. + projector | 0.7 s | 175.2 MiB | 9,411 | 13.1 MB/s |
-| 3. + projector + reads | 0.7 s | 176.0 MiB | 9,617 | 13.4 MB/s |
-| 4. projector stopped | 0.4 s | 176.1 MiB | 13,590 | 18.9 MB/s |
-| 5. during catch-up | 1.2 s | 176.7 MiB | 13,556 | 18.9 MB/s |
+The latency column is the **whole batch**: reading the WAL range, decoding and
+validating it, and committing the PostgreSQL transaction. The worker reports
+one duration for that span, so the SQL transaction inside it is not separately
+timed; the figure is labelled as whole-batch latency rather than presented as
+SQL latency, which would overstate what was measured.
 
-CPU in this table is the **benchmark process's own** usage and excludes the
-PostgreSQL backends entirely, so it understates total system cost; it is
-reported for comparison between scenarios, not as a system figure. Peak RSS is
-flat across scenarios, which is the expected consequence of bounded batches:
-the projector's decoded records exist only for the batch in flight, so an
-outage grows lag on disk rather than memory.
+## 10.3 Resources, attributed per process
 
-## 9.4 Query plans on a populated fixture
+| scenario | writer CPU | writer peak RSS | projector CPU | projector peak RSS | projection failures |
+|:--|---:|---:|---:|---:|---:|
+| 1. writer alone | 0.15 s | 137.6 MiB | — | — | 0 |
+| 2. announcing, no projector | 0.19 s | 148.2 MiB | — | — | 0 |
+| 3. + independent projector | 0.16 s | 152.7 MiB | 0.41 s | 113.7 MiB | 0 |
+| 4. + projector + reads | 0.19 s | 153.6 MiB | 0.41 s | 108.8 MiB | 0 |
+| 5. during catch-up | 0.15 s | 153.6 MiB | 0.50 s | 114.3 MiB | 0 |
 
-~7,900 orders and ~3,900 trades, after `ANALYZE`.
+Each figure comes from its own process: the writer's from `process.cpuUsage()`
+and its own `/proc/self/status`, the projector's reported by the child itself
+before exit. Neither includes the PostgreSQL backends, which do real work on
+the same two cores and are not attributed here.
 
-| query | plan | execution |
-|:--|:--|---:|
-| depth, asks | Index Scan using `orders_resting_idx` | 0.100 ms |
-| recent trades | Index Scan Backward using `trades_pkey` | 0.038 ms |
-| user open orders | Index Scan Backward using `orders_pkey` | **1.605 ms** |
-| user trade history | Index Scan Backward using `trades_pkey` | 0.042 ms |
-
-**The open-orders query did not use the partial index built for it**, and took
-40× longer than its neighbours. Rather than assume a missing index, this was
-investigated: the index exists, and at this fixture size the planner prefers a
-backward primary-key scan because the `LIMIT 50` makes it look cheap. For a
-user with *no* open orders that estimate is wrong and the scan reads the whole
-table — which is exactly the 1.6 ms case. Repeating the query at **200,000
-orders** switches the plan to an `Index Only Scan using orders_open_by_user_idx`
-at 0.067 ms for 50 rows.
-
-So the partial index earns its place at scale and the 1.6 ms figure is a
-small-table artifact of planner cost estimation, not a schema defect. It is
-reported rather than tuned away: forcing the index at this size would be
-optimisation without measured justification.
+**The projector spends more CPU than the writer** — 0.41 s against 0.16 s over
+the same window. That is the mechanism behind 10.1: on two cores, a child using
+2.5× the writer's CPU is not free regardless of which process it lives in.
