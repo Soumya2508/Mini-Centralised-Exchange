@@ -19,6 +19,21 @@ const median = (xs: readonly number[]): number => {
   return sorted[Math.floor(sorted.length / 2)] ?? 0;
 };
 
+/**
+ * The run that produced the median throughput.
+ *
+ * Latency must be quoted from THIS run, not from whichever happened to finish
+ * last. Reporting a median rate beside another run's latency describes a
+ * configuration that was never observed: the non-durable row published a p95
+ * of 1.08 ms taken from a 32,876/s run while its median run, at 28,100/s, had
+ * a p95 of 2.55 ms - more than double.
+ */
+const representative = (runs: readonly Run[]): Run | undefined => {
+  if (runs.length === 0) return undefined;
+  const target = median(runs.map((r) => r.acceptedPerSecond));
+  return runs.find((r) => r.acceptedPerSecond === target) ?? runs[0];
+};
+
 async function freshDatabase(name: string): Promise<void> {
   const admin = new pg.Client({
     host: process.env["PGHOST"] ?? "/tmp/pgrun",
@@ -37,7 +52,7 @@ async function freshDatabase(name: string): Promise<void> {
 
 function runRow(r: Run, rates: readonly number[]): string {
   return pad(`  ${r.configuration}`, 54)
-    + pad(num(median(rates)), 10)
+    + pad(num(r.acceptedPerSecond), 14)
     + pad(rates.length < 2 ? "-" : `${num(Math.min(...rates))}-${num(Math.max(...rates))}`, 15)
     + pad(num(r.latency.meanMs, 2), 8)
     + pad(num(r.latency.p50Ms, 2), 8)
@@ -46,7 +61,9 @@ function runRow(r: Run, rates: readonly number[]): string {
     + (r.unexpectedFailures === 0 ? "0" : `${String(r.unexpectedFailures)} <-- INVALID`);
 }
 
-const HEADER = pad("configuration", 54) + pad("acc/s", 10) + pad("range", 15)
+// Latency columns come from the median-throughput run, so every row describes
+// one observed run rather than a rate from one and a latency from another.
+const HEADER = pad("configuration", 54) + pad("median acc/s", 14) + pad("range", 15)
   + pad("mean", 8) + pad("p50", 8) + pad("p95", 8) + pad("p99", 8) + "fail";
 
 async function main(): Promise<void> {
@@ -100,21 +117,22 @@ async function main(): Promise<void> {
   console.log("\nThe baseline serialises every command on a single `counters` row taken FOR UPDATE");
   console.log("before any mutable state is read. Clients queue on that gate.\n");
 
-  const pgRows: Array<{ clients: number; rates: number[]; last: Run }> = [];
+  const pgRows: Array<{ clients: number; rates: number[]; representative: Run }> = [];
   for (const clients of levels) {
-    const rates: number[] = [];
-    let last: Run | null = null;
+    const group: Run[] = [];
     for (let i = 0; i < sweepRepeats; i++) {
       await freshDatabase("final_pg");
       const takers = buildTakers(sweep, `pg${String(clients)}r${String(i)}`);
       const { run } = await runPostgresBaseline(sweep, takers, clients, "final_pg", false);
-      rates.push(run.acceptedPerSecond);
-      last = run;
+      group.push(run);
       keep(`pg@${String(clients)}`, run);
     }
-    if (last !== null) pgRows.push({ clients, rates, last });
-    console.log(`  ${String(clients)} client(s): median ${num(median(rates))} acc/s, `
-      + `p50 ${num(last?.latency.p50Ms ?? 0, 2)} ms, p99 ${num(last?.latency.p99Ms ?? 0, 2)} ms`);
+    const rep = representative(group);
+    if (rep !== undefined) {
+      pgRows.push({ clients, rates: group.map((r) => r.acceptedPerSecond), representative: rep });
+      console.log(`  ${String(clients)} client(s): median ${num(rep.acceptedPerSecond)} acc/s, `
+        + `p50 ${num(rep.latency.p50Ms, 2)} ms, p99 ${num(rep.latency.p99Ms, 2)} ms`);
+    }
   }
 
   console.log(`\n${pad("clients", 10)}${pad("median acc/s", 15)}${pad("range", 17)}`
@@ -124,11 +142,11 @@ async function main(): Promise<void> {
     console.log(pad(String(row.clients), 10)
       + pad(num(median(row.rates)), 15)
       + pad(row.rates.length < 2 ? "-" : `${num(Math.min(...row.rates))}-${num(Math.max(...row.rates))}`, 17)
-      + pad(num(row.last.latency.meanMs, 2), 9)
-      + pad(num(row.last.latency.p50Ms, 2), 9)
-      + pad(num(row.last.latency.p95Ms, 2), 9)
-      + pad(num(row.last.latency.p99Ms, 2), 9)
-      + num(row.last.matchRatePercent, 2));
+      + pad(num(row.representative.latency.meanMs, 2), 9)
+      + pad(num(row.representative.latency.p50Ms, 2), 9)
+      + pad(num(row.representative.latency.p95Ms, 2), 9)
+      + pad(num(row.representative.latency.p99Ms, 2), 9)
+      + num(row.representative.matchRatePercent, 2));
   }
 
   // Wait-event profile at the primary concurrency.
@@ -186,33 +204,35 @@ async function main(): Promise<void> {
   console.log(HEADER);
   console.log("-".repeat(110));
 
-  const pgPrimary: number[] = [];
-  let pgPrimaryRun: Run | null = null;
+  const pgGroup: Run[] = [];
   for (let i = 0; i < repeats; i++) {
     await freshDatabase("final_pg_primary");
     const { run } = await runPostgresBaseline(
       primary, buildTakers(primary, `pgp${String(i)}`), primary.clients,
       "final_pg_primary", false);
-    pgPrimary.push(run.acceptedPerSecond);
-    pgPrimaryRun = run;
+    pgGroup.push(run);
     keep("pg@primary", run);
   }
-  if (pgPrimaryRun !== null) console.log(runRow(pgPrimaryRun, pgPrimary));
+  const pgPrimary = pgGroup.map((r) => r.acceptedPerSecond);
+  const pgPrimaryRun = representative(pgGroup);
+  if (pgPrimaryRun !== undefined) console.log(runRow(pgPrimaryRun, pgPrimary));
 
   const modeRates: Record<string, number[]> = {};
   const modeLast: Record<string, Run> = {};
   for (const mode of ["non-durable", "per-decision", "group-commit"] as const) {
-    const rates: number[] = [];
+    const group: Run[] = [];
     for (let i = 0; i < repeats; i++) {
-      const run = await runBus(
-        mode, primary, buildTakers(primary, `${mode}${String(i)}`), primary.clients);
-      rates.push(run.acceptedPerSecond);
-      modeLast[mode] = run;
-      keep(`${mode}@primary`, run);
+      group.push(await runBus(
+        mode, primary, buildTakers(primary, `${mode}${String(i)}`), primary.clients));
+      keep(`${mode}@primary`, group[group.length - 1] as Run);
     }
-    modeRates[mode] = rates;
-    const last = modeLast[mode];
-    if (last !== undefined) console.log(runRow(last, rates));
+    modeRates[mode] = group.map((r) => r.acceptedPerSecond);
+    const rep = representative(group);
+    // Named `modeLast` historically; it now holds the median-throughput run.
+    if (rep !== undefined) {
+      modeLast[mode] = rep;
+      console.log(runRow(rep, modeRates[mode] ?? []));
+    }
   }
 
   // ── Experiment 2: durability ──
@@ -263,15 +283,13 @@ async function main(): Promise<void> {
   console.log(HEADER);
   console.log("-".repeat(110));
   for (const mode of ["non-durable", "per-decision", "group-commit"] as const) {
-    const rates: number[] = [];
-    let last: Run | null = null;
+    const group: Run[] = [];
     for (let i = 0; i < Math.min(3, repeats); i++) {
-      const run = await runBus(mode, sweep, buildTakers(sweep, `${mode}1c${String(i)}`), 1);
-      rates.push(run.acceptedPerSecond);
-      last = run;
-      keep(`${mode}@1`, run);
+      group.push(await runBus(mode, sweep, buildTakers(sweep, `${mode}1c${String(i)}`), 1));
+      keep(`${mode}@1`, group[group.length - 1] as Run);
     }
-    if (last !== null) console.log(runRow(last, rates));
+    const rep = representative(group);
+    if (rep !== undefined) console.log(runRow(rep, group.map((r) => r.acceptedPerSecond)));
   }
 
   // ── batching across concurrency ──

@@ -1652,12 +1652,16 @@ So clients queue. The measurement is of that queue.
 
 1,200 commands, 3 repeats per level:
 
+Latency is quoted from **the same run that produced the median throughput**,
+so each row describes one observed run rather than a rate from one run beside
+a latency from another.
+
 | clients | median acc/s | range | mean | p50 | p95 | p99 |
 |--:|--:|--:|--:|--:|--:|--:|
-| 1 | **308** | 288–358 | 3.46 ms | 3.30 ms | 4.43 ms | 5.97 ms |
-| 5 | 264 | 253–277 | 19.70 ms | 18.30 ms | 30.91 ms | 64.89 ms |
-| 10 | 255 | 254–269 | 37.09 ms | 35.04 ms | 65.63 ms | 85.71 ms |
-| 25 | 252 | 240–270 | 91.76 ms | 66.16 ms | 263.82 ms | 366.10 ms |
+| 1 | **308** | 288–358 | 3.25 ms | 2.90 ms | 4.56 ms | 6.37 ms |
+| 5 | 264 | 253–277 | 18.92 ms | 16.18 ms | 28.20 ms | 73.28 ms |
+| 10 | 255 | 254–269 | 39.11 ms | 37.05 ms | 63.37 ms | 81.82 ms |
+| 25 | 252 | 240–270 | 98.31 ms | 71.94 ms | 279.03 ms | 457.96 ms |
 | 50 | 191 | 166–211 | 256.69 ms | 185.80 ms | 742.87 ms | 1,076.09 ms |
 
 Peak throughput is at **one client**. Every additional client buys latency and
@@ -1674,10 +1678,19 @@ that were not idle.
 
 | category | samples | share of non-idle samples |
 |:--|--:|--:|
-| **lock waits** | 26,774 | **97.5%** |
+| **heavyweight lock waits** (`Lock`) | 26,688 | **97.2%** |
 | actively executing | 611 | 2.2% |
+| lightweight lock waits (`LWLock`) | 86 | 0.3% |
 | WAL synchronisation | 37 | 0.1% |
 | other waits | 28 | 0.1% |
+
+The two kinds of lock wait are separated because they mean different things.
+**Heavyweight** waits (`Lock|tuple`, `Lock|transactionid`) are backends queued
+on the gate row itself — the serialization this experiment is about.
+**Lightweight** waits (`LWLock|LockManager`) are contention inside
+PostgreSQL's own lock manager, a side effect of that queue rather than the
+queue itself. Together they are 26,774 samples, **97.5%**; the heavyweight
+figure of **97.2%** is the one that corresponds to the gate.
 
 Top raw states:
 
@@ -1723,12 +1736,14 @@ synchronisation is 0.1% of non-idle samples.
 
 12,000 commands, 25 clients, 5 repeats:
 
+Again, latency from the median-throughput run of each configuration.
+
 | configuration | median acc/s | range | mean | p50 | p95 | p99 |
 |:--|--:|--:|--:|--:|--:|--:|
-| PostgreSQL, fully transactional (global gate) | 246 | 228–266 | 102.71 ms | 70.00 ms | 300.15 ms | 463.87 ms |
-| A. non-durable single writer (CommandBus) | **28,100** | 17,987–32,876 | 0.76 ms | 0.60 ms | 1.08 ms | 4.43 ms |
-| B. durable WAL, one fsync per decision | 2,897 | 2,625–3,057 | 8.99 ms | 8.21 ms | 13.48 ms | 16.37 ms |
-| C. durable WAL, group commit | 11,907 | 11,267–12,335 | 2.02 ms | 1.76 ms | 4.06 ms | 6.10 ms |
+| PostgreSQL, fully transactional (global gate) | 246 | 228–266 | 101.55 ms | 71.26 ms | 290.70 ms | 443.23 ms |
+| A. non-durable single writer (CommandBus) | **28,100** | 17,987–32,876 | 0.89 ms | 0.64 ms | 2.55 ms | 5.30 ms |
+| B. durable WAL, one fsync per decision | 2,897 | 2,625–3,057 | 8.62 ms | 8.28 ms | 12.43 ms | 15.67 ms |
+| C. durable WAL, group commit | 11,907 | 11,267–12,335 | 2.10 ms | 1.77 ms | 4.04 ms | 6.65 ms |
 
 **114× for the non-durable single writer, 48× for the durable one with group
 commit.** The measured reason is in the table above it: the lock the database
@@ -1743,9 +1758,9 @@ Same interface, same workload, same 25 clients. Only the journal differs.
 
 | configuration | median acc/s | fsyncs | mean batch | WAL written | p95 |
 |:--|--:|--:|--:|--:|--:|
-| A. non-durable | 28,100 | — | — | — | 1.08 ms |
-| B. one fsync per decision | 2,897 | 12,000 | 1.0 | 16.31 MiB | 13.48 ms |
-| C. group commit | 11,907 | **503** | **23.9** | 16.31 MiB | 4.06 ms |
+| A. non-durable | 28,100 | — | — | — | 2.55 ms |
+| B. one fsync per decision | 2,897 | 12,000 | 1.0 | 16.31 MiB | 12.43 ms |
+| C. group commit | 11,907 | **505** | **23.8** | 16.31 MiB | 4.04 ms |
 
 Identical WAL bytes, 24× fewer fsyncs.
 
@@ -1772,19 +1787,28 @@ measured directly, by pushing concurrency well past the primary level
 | 200 | 9,309 | 191 | 20.9 | 444 | 29.41 ms |
 | 400 | 8,048 | 211 | 19.0 | 425 | 62.67 ms |
 
-**The flush rate is pinned between 376 and 444 per second at every level**, and
-the batch saturates near 20. Throughput therefore plateaus around 8,000–12,000
-accepted/s however many clients arrive; past 50 clients the only thing that
-grows is latency, p95 rising 5× from 12.58 ms to 62.67 ms. That is the
-signature of a fixed-rate serialised resource, which is what an fsync is.
+In this study the flush rate stayed between 376 and 444 per second at every
+level while the batch saturated near 20, so throughput did not grow past about
+8,000–9,000 accepted/s however many clients arrived. Past 50 clients the only
+thing that grew was latency, p95 rising 5× from 12.58 ms to 62.67 ms.
 
-So the ceiling for *any* fsync-bound configuration on this device is roughly
-`420 × 20 ≈ 8,400` accepted/s, while the non-durable bus runs at 28,100 — 2.4×
-above it. Group commit cannot recover most of a gap that wide, and (C−B)/(A−B)
-is small for that reason rather than because batching is working poorly.
-Batching is in fact working close to its limit: at 25 clients the mean batch
-is 23.9 against at most 25 commands ever in flight, so very nearly every
-in-flight command shares a flush.
+**No general throughput ceiling is claimed from this.** An earlier version of
+this document multiplied those two figures into a "storage-imposed ceiling of
+roughly 8,400 accepted/s" — which is contradicted by the primary experiment in
+the table above it, where the same configuration sustained a median of
+**11,907 accepted/s** at 25 clients with an implied flush rate of 483–517 per
+second. The flush rate is evidently not a fixed device constant: it varies with
+load and with how much work each flush covers, and this experiment did not
+measure the device's synchronous-write capability directly. What the sweep
+shows is that *in these runs* adding clients past 50 bought latency and not
+throughput.
+
+What can be said about (C−B)/(A−B) without that extrapolation: the recovered
+fraction is small because A is far above anything the durable configurations
+reached, not because batching performed poorly. Batching ran close to its
+structural limit — at 25 clients the mean batch is 23.9 against at most 25
+commands ever in flight, so very nearly every in-flight command shared a
+flush, and a batch cannot exceed the number of concurrent callers.
 
 The historical 96.3% was measured against a non-durable ceiling of **3,380
 ord/s**, because that experiment drove the engine through HTTP with k6. A
@@ -1795,20 +1819,24 @@ formula over different denominators.
 
 **What the evidence establishes:** per-decision fsync costs 89.7% of
 non-durable throughput; group commit returns **4.11×** of that at 25 clients
-and more than halves p95 latency (13.48 ms → 4.06 ms); and the remaining gap
-to non-durable execution is a property of the storage device's sustained
-synchronous-write rate, measured at 376–444 flushes per second, not of the
-batching implementation.
+and cuts p95 latency to about a third (12.43 ms → 4.04 ms) while issuing 24×
+fewer fsyncs for identical WAL bytes; and batching is running near its
+structural limit at this concurrency, since a batch cannot exceed the number
+of concurrent callers and the mean batch of 23.8 is already close to 25.
+
+What the evidence does **not** establish is why the remaining gap to A exists.
+That would need a direct measurement of this device's sustained synchronous-
+write capability, which was not taken.
 
 ### One client — where batching has nothing to amortise
 
 1,200 commands, 1 client:
 
-| configuration | median acc/s | p50 | p95 |
-|:--|--:|--:|--:|
-| A. non-durable | 30,987 | 0.02 ms | 0.04 ms |
-| B. one fsync per decision | **3,152** | 0.28 ms | 0.45 ms |
-| C. group commit | 2,868 | 0.31 ms | 0.53 ms |
+| configuration | median acc/s | range | p50 | p95 |
+|:--|--:|--:|--:|--:|
+| A. non-durable | 30,987 | 29,781–31,732 | 0.02 ms | 0.05 ms |
+| B. one fsync per decision | **3,152** | 3,050–3,250 | 0.28 ms | 0.53 ms |
+| C. group commit | 2,950 | 2,051–3,140 | 0.31 ms | 0.53 ms |
 
 **Group commit is slightly slower than per-decision fsync at one client**, and
 it should be: with one command in flight a batch can only ever hold one, so
@@ -1869,18 +1897,37 @@ reported above because no one of them can be credited on its own:
    written once carrying its final state rather than once per decision, which
    is the 54,258 → 13,089 column and nothing to do with statement batching.
 
-### Both produce the same read model
+### Both produce the same read model, on every measure taken
 
-Identical across 12 independent measures and the cursor:
+Equal across **12 aggregate measures** and the cursor:
 
-```
-orders 6,060   trades 6,000   balances 52   accounts   supply
-traded quantity 60,000,000    traded value 6,000,100,000
-available 25,999,997,060,000,000   locked 2,940,000,000
-cursor: decision 6,086 @ byte 8,515,373
-```
+| measure | both |
+|:--|--:|
+| orders | 6,060 |
+| trades | 6,000 |
+| balances | 52 |
+| accounts | 26 |
+| supply rows | 2 |
+| sum of executed quantity | 120,000,000 |
+| sum of original quantity | 3,060,000,000 |
+| sum of open quantity | 2,940,000,000 |
+| sum of traded quantity | 60,000,000 |
+| sum of traded value | 6,000,100,000 |
+| sum of available balances | 25,999,997,060,000,000 |
+| sum of locked balances | 2,940,000,000 |
+| cursor | decision 6,086 @ byte 8,515,373 |
 
 A difference in any of them fails the run.
+
+**This is aggregate equivalence, not row-level equivalence.** Row counts, the
+sums above and the cursor all agree, which is strong evidence that the two
+projections recorded the same financial state — and in particular that
+coalescing writes within a batch does not change the result. But no per-row
+comparison was made: no checksum over each table's contents, no content diff,
+no per-order or per-trade field comparison. Two read models could in principle
+agree on all thirteen of these and still differ in some per-row field that
+none of them sums over. An earlier version of this document called the state
+"byte-identical", which claims more than was measured.
 
 ### A measurement correction worth recording
 

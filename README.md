@@ -87,12 +87,15 @@ command a unique, funded buy that crosses and trades — with setup and warm-up
 excluded from every timed window. Throughput counts **newly accepted** orders.
 25 concurrent clients. Reproduce with `npm run bench:final`.
 
+Latency comes from the same run that produced the median throughput, so each
+row describes one observed run.
+
 | configuration | median acc/s | range | p50 | p95 | p99 |
 |:--|--:|--:|--:|--:|--:|
-| PostgreSQL, fully transactional | 246 | 228–266 | 70.00 ms | 300.15 ms | 463.87 ms |
-| non-durable single writer | 28,100 | 17,987–32,876 | 0.60 ms | 1.08 ms | 4.43 ms |
-| durable WAL, one fsync per decision | 2,897 | 2,625–3,057 | 8.21 ms | 13.48 ms | 16.37 ms |
-| **durable WAL, group commit** | **11,907** | 11,267–12,335 | 1.76 ms | 4.06 ms | 6.10 ms |
+| PostgreSQL, fully transactional | 246 | 228–266 | 71.26 ms | 290.70 ms | 443.23 ms |
+| non-durable single writer | 28,100 | 17,987–32,876 | 0.64 ms | 2.55 ms | 5.30 ms |
+| durable WAL, one fsync per decision | 2,897 | 2,625–3,057 | 8.28 ms | 12.43 ms | 15.67 ms |
+| **durable WAL, group commit** | **11,907** | 11,267–12,335 | 1.77 ms | 4.04 ms | 6.65 ms |
 
 **48× the PostgreSQL baseline while remaining crash-durable.** Every single-
 writer row runs through the same `CommandBus` — same queue, same idempotency
@@ -104,23 +107,28 @@ baseline serialises every command on a single `counters` row, which it needs
 for correctness: against an empty book, maker-row locking cannot stop two
 transactions resting a crossed pair. So clients queue, and throughput *peaks at
 one client* (308/s) and declines from there while p50 latency grows 56× by 50
-clients. Sampling `pg_stat_activity` during the run: **97.5% of non-idle
-samples are lock waits**, 93% of them on the gate row itself, against 2.2%
-actively executing and **0.1%** on WAL synchronisation. Durability was never
-the bottleneck; the lock the database needs was. A single writer does not need
-it, because being the only writer *is* the exclusion. (Those are samples of
-backend state, not a share of execution time, and are not presented as one.)
+clients. Sampling `pg_stat_activity` during the run: **97.2% of non-idle
+samples are heavyweight lock waits** — 93% of them on the gate row itself —
+with a further 0.3% in PostgreSQL's lock manager (97.5% combined), against
+2.2% actively executing and **0.1%** on WAL synchronisation. Durability was
+never the bottleneck; the lock the database needs was. A single writer does
+not need it, because being the only writer *is* the exclusion. (Those are
+samples of backend state, not a share of execution time, and are not presented
+as one.)
 
 **What group commit recovers.** Per-decision fsync costs **89.7%** of
 non-durable throughput. Group commit returns **4.11×** of that — 24× fewer
 fsyncs for identical WAL bytes, mean batch 23.9 of at most 25 in flight — and
 more than halves p95 latency. It recovers **35.7%** of the lost throughput,
-not the ~96% the original project measured, and the reason is measurable:
-pushing to 400 clients shows the flush rate pinned at **376–444 per second**
-whatever the concurrency, so no fsync-bound configuration on this device can
-exceed roughly `420 × 20 ≈ 8,400` accepted/s — while the non-durable ceiling
-is 28,100. The original measured against an HTTP-limited ceiling of 3,380/s,
-which was nearly all recoverable. Same formula, different denominator.
+not the ~96% the original project measured. The denominators differ: the
+original measured against a non-durable ceiling of 3,380/s, because it drove
+the engine through HTTP with k6, and a ceiling that low is nearly all
+recoverable. This measures the bus directly, so A is 28,100/s and most of the
+gap is beyond what any durable configuration here reached. Batching itself ran
+close to its structural limit — mean batch 23.8 against at most 25 commands
+ever in flight, and a batch cannot exceed the number of concurrent callers.
+Why the rest of the gap exists was **not** measured; it would need a direct
+measurement of this device's sustained synchronous-write capability.
 
 At **one client** group commit is slightly *slower* than per-decision fsync
 (2,868 against 3,152), which is the correct shape: with one command in flight
@@ -130,9 +138,12 @@ there is nothing to amortise.
 into two fresh read models, same projector and same `applyBatch`, differing
 only in batch bound: **277 → 6,587 decisions/s, 23.75×**, with transactions
 5,863 → 11, top-level statements 54,615 → 130, and row writes 54,258 → 13,089.
-Both produce byte-identical projected state and the same cursor. That is three
-effects together — transaction frequency, statement count and row coalescing —
-and the table reports all three rather than crediting one.
+Both produce the same projected state on **every one of 12 aggregate measures
+and the cursor** — row counts, summed quantities, summed values and balances.
+That is aggregate equivalence, not row-level: no per-row checksum or content
+diff was taken. The speedup is three effects together — transaction frequency,
+statement count and row coalescing — and the figures report all three rather
+than crediting one.
 
 Alongside a live writer the read model does **not** keep up at full rate
 (writer 6,959/s, projection 4,645/s): lag grows during a burst and is worked
