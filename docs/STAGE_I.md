@@ -258,14 +258,42 @@ Three defects were found and corrected:
 3. **An isolated project could not run beside the main one**, because both
    claimed the same host ports. `MCX_API_PORT` and `MCX_TERMINAL_PORT` move them.
 
-### Not verified, and one observed limitation
+### The projector's DNS failure, corrected
 
-- `demo:outage`, `npm test` and the benchmarks were not run: they need a local
-  PostgreSQL installation.
+The first container outage exposed a defect in the projector itself. Docker's
+DNS answers for a stopped container with `EAI_AGAIN`, a code `worker.ts` did not
+list as a connection failure. The projector therefore fail-stopped on its first
+reconnect and depended on Docker to restart it. Trading was never affected and
+nothing was lost, but its own retry was bypassed.
+
+`EAI_AGAIN` is now classed with the other connection failures. The retry bound,
+the backoff and every fail-stop condition are unchanged. The same outage was run
+against both versions, with ten orders placed while PostgreSQL was stopped:
+
+| | before | after |
+|:--|:--|:--|
+| projector during a 16 s outage | exited, restarted 3 times | same process, retrying |
+| orders accepted | 10 of 10 | 10 of 10 |
+| catch-up once PostgreSQL returned | 2.5 s | 1.2 s |
+| trades projected | 10, each once | 10, each once |
+
+A longer outage still ends the retry. The projector gave up on its 21st
+consecutive failure, 135 seconds in, and Docker restarted it. Trading continued,
+and after the restart all eleven trades were projected exactly once. In every
+run the projected balances equalled the exchange's.
+
+`test/postgres/dns-outage.test.ts` covers the retry and exact catch-up, the
+bound, and a history mismatch still being fatal. All three tests fail without
+the correction. The full backend suite passes against PostgreSQL 16 in a
+disposable container: 893 tests, none skipped.
+
+### Not verified, and remaining limitations
+
+- `demo:outage` and the benchmarks were not run on this machine: they expect a
+  locally installed PostgreSQL. The container outage below covers the same
+  behaviour.
 - A Windows or WSL2 shutdown with the stack running was not tested. If it kills
   the exchange uncleanly, expect the `OWNER.lock` procedure in the README.
-- During a PostgreSQL outage the projector container exits and is restarted by
-  Docker instead of using its own backoff. Docker DNS reports the stopped
-  service as `EAI_AGAIN`, which `worker.ts` does not class as transient.
-  Trading is unaffected. Docker's growing restart delay may make catch-up
-  after a long outage slower than the 3 seconds seen here.
+- Once a long outage exhausts the projector's retry, it cannot start again until
+  PostgreSQL is back, so Docker keeps restarting it with a growing delay.
+  Catch-up may then begin later than the times above. Trading is unaffected.

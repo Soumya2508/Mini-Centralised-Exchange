@@ -42,7 +42,8 @@ properties, and it is **not production-ready and not scalable without limit**.
 - **PostgreSQL read models are eventually consistent** and may fall behind
   during a burst.
 - **A projector outage longer than its retry bound fail-stops** the worker,
-  which must then be restarted. The persistent cursor makes that safe.
+  which must then be restarted. The persistent cursor makes that safe. Under
+  Compose the bound was reached after 135 seconds, and Docker restarts it.
 
 ## Verification
 

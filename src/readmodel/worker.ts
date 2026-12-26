@@ -92,7 +92,10 @@ function isConnectionFailure(error: unknown): boolean {
   if (!(error instanceof Error)) return false;
   const code = (error as { code?: unknown }).code;
   if (typeof code === "string") {
-    if (["ECONNREFUSED", "ENOTFOUND", "ENOENT", "EPIPE", "ECONNRESET", "ETIMEDOUT", "EHOSTUNREACH"]
+    // EAI_AGAIN is "temporary failure in name resolution": what Docker's DNS
+    // answers for a stopped container, so it is how a composed deployment
+    // first sees PostgreSQL go away.
+    if (["ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN", "ENOENT", "EPIPE", "ECONNRESET", "ETIMEDOUT", "EHOSTUNREACH"]
       .includes(code)) {
       return true;
     }

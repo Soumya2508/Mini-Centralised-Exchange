@@ -282,10 +282,11 @@ Run `docker compose down` before shutting down WSL2 or Windows to avoid this.
 > **Verified in containers** on 2026-12-26 (WSL2, Docker Engine 29.8.0, Compose
 > v5.5.1): build, cold start from empty volumes, trading, restart, a PostgreSQL
 > outage, a killed exchange, and the terminal in a real browser. This found one
-> serious defect, now fixed: nginx resolved the exchange's address only at
+> serious deployment defect, now fixed: nginx resolved the exchange's address only at
 > startup, so the terminal answered 502 indefinitely if the exchange came back
-> on a different one. What was observed, and what was not tested, is in
-> `docs/STAGE_I.md`.
+> on a different one. The outage also showed the projector stopping on a DNS
+> failure it should have retried, which is fixed too. What was observed, and
+> what was not tested, is in `docs/STAGE_I.md`.
 
 ---
 
@@ -295,6 +296,24 @@ Run `docker compose down` before shutting down WSL2 or Windows to avoid this.
 npm test                   # the full backend suite
 npm run demo:all           # all six demonstrations, in order
 npm run bench:final        # the architectural experiments
+```
+
+The PostgreSQL tests are **skipped** when no server is reachable, so check that
+the summary reports `skipped 0`. A disposable container is enough, and leaves
+the running deployment alone:
+
+```bash
+docker run -d --rm --name mcx-test-pg --tmpfs /var/lib/postgresql/data \
+  -e POSTGRES_PASSWORD=test_only -p 127.0.0.1:55432:5432 \
+  postgres:16-alpine -c max_connections=300
+until docker exec mcx-test-pg pg_isready -q -h 127.0.0.1; do sleep 1; done
+
+# Some suites read PGEX_*, others the standard PG* names.
+export PGEX_HOST=127.0.0.1 PGEX_PORT=55432 PGEX_USER=postgres PGEX_PASSWORD=test_only
+export PGHOST=127.0.0.1 PGPORT=55432 PGUSER=postgres PGPASSWORD=test_only
+npm ci && npm test
+
+docker stop mcx-test-pg    # removes it
 ```
 
 Each demonstration states its initial conditions, the operations it actually
