@@ -281,8 +281,11 @@ Run `docker compose down` before shutting down WSL2 or Windows to avoid this.
 
 > **Verified in containers** on 2026-12-26 (WSL2, Docker Engine 29.8.0, Compose
 > v5.5.1): build, cold start from empty volumes, trading, restart, a PostgreSQL
-> outage, a killed exchange, and the terminal in a real browser. What was
-> observed, and what was not tested, is in `docs/STAGE_I.md`.
+> outage, a killed exchange, and the terminal in a real browser. This found one
+> serious defect, now fixed: nginx resolved the exchange's address only at
+> startup, so the terminal answered 502 indefinitely if the exchange came back
+> on a different one. What was observed, and what was not tested, is in
+> `docs/STAGE_I.md`.
 
 ---
 
