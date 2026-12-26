@@ -1,5 +1,12 @@
 # Handover — run and verify the Docker deployment locally
 
+> **Completed on 2026-12-26.** The results are in `docs/STAGE_I.md` and the
+> operating commands in `README.md`. The text below is kept as the original
+> brief: its statements that nothing was ever built describe that earlier
+> state. Two of its commands do not work as written. Run demonstrations with
+> `sh deploy/demo.sh <name>`, and set `MCX_API_PORT` and `MCX_TERMINAL_PORT`
+> when starting an isolated project beside the main one.
+
 This file is a **prompt to hand to a Claude coding agent running in VS Code**
 on the project owner's machine (Windows with WSL2), where Docker is available.
 

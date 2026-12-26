@@ -245,22 +245,44 @@ them and opens balance creation to every caller that can reach the server.
 A first start from empty volumes needs nothing prepared by hand — the projector
 reads the market from the log's genesis record.
 
-> **Implemented, not verified.** The environment this was written in refuses
-> connections to image registries, so no image was ever built and no container
-> ever started. `docker compose config` validates, the container-specific
-> defects found by source inspection have been corrected (the server binds
-> `0.0.0.0` inside the container, the proxy forwards a Host header the
-> exchange accepts, the projector mounts the log read-only), and the same
-> four-process topology was verified running natively — including the
-> projector against a genuinely read-only mount.
->
-> What remains untested: that the images build, that the volumes mount as
-> written, that the service dependency conditions behave as expected, and that
-> a cold start from empty volumes works end to end in containers.
->
-> `docs/DOCKER_HANDOVER.md` is a complete, self-contained prompt for verifying
-> this on a machine with Docker access. It is the only outstanding item in the
-> project.
+The npm aliases need a **Linux** Node.js in WSL2. If `npm` resolves to the
+Windows installation (`command -v npm` prints `/mnt/c/...`), they fail with "no
+configuration file provided". Docker Compose needs no Node at all, so these are
+exact equivalents:
+
+| task | npm | without Node |
+|:--|:--|:--|
+| start | `npm run up` | `docker compose up -d --build` |
+| stop, keeping data | `npm run down` | `docker compose down` |
+| restart, keeping state | `npm run restart` | `docker compose restart exchange projector` |
+| health | `npm run ps` | `docker compose ps` |
+| logs | `npm run logs` | `docker compose logs -f --tail=50` |
+
+Five demonstrations run in throwaway containers, isolated from the running
+exchange. Edited scenarios are picked up without a rebuild:
+
+```bash
+sh deploy/demo.sh matching       # concurrency, double-spend, idempotency, crash
+sh deploy/demo.sh matching --scenario demos/scenarios/matching-wrong.json   # must FAIL
+```
+
+**If the exchange keeps restarting and its log names `OWNER.lock`**, it was
+killed without a clean shutdown. That is the single-writer guard failing
+closed. Stop it, confirm no exchange is running, then remove the lock:
+
+```bash
+docker compose stop exchange
+docker compose ps                # exchange must not be listed
+docker compose run --rm --no-deps exchange rm /data/wal/OWNER.lock
+docker compose up -d
+```
+
+Run `docker compose down` before shutting down WSL2 or Windows to avoid this.
+
+> **Verified in containers** on 2026-12-26 (WSL2, Docker Engine 29.8.0, Compose
+> v5.5.1): build, cold start from empty volumes, trading, restart, a PostgreSQL
+> outage, a killed exchange, and the terminal in a real browser. What was
+> observed, and what was not tested, is in `docs/STAGE_I.md`.
 
 ---
 

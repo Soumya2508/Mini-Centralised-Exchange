@@ -217,29 +217,55 @@ unavailable, and the balances panel reporting the authoritative read
 unavailable — with the status panel distinguishing "not configured" from
 "unavailable".
 
-### Not verified
+### Verified in containers
 
-**The Compose deployment was never executed.** (Review 20 revisited this and
-corrected three container-specific defects found by source inspection — see
-`docs/DOCKER_HANDOVER.md` for what a machine with registry access needs to
-run.) This environment's network policy does not permit reaching an image
-registry:
+The Compose deployment was built, started and tested on 2026-12-26, on Ubuntu
+26.04 under WSL2 with a native Docker Engine 29.8.0 and Compose v5.5.1.
+Destructive checks ran in isolated projects on their own volumes.
 
-```
-failed to resolve reference "docker.io/library/postgres:16-alpine":
-Forbidden (agent proxy: no rule or network setting allows this host)
-```
+- **Cold start** from empty volumes, with nothing prepared by hand. The
+  projector reported `ready`, `cursorInitialised` and `maintenanceLeaseHeld`.
+- **Matching.** A buy of 0.07 at a 68500 limit filled 0.05 at `68000.000000` and
+  0.02 at `68100.000000`, the makers' prices. At an equal price the earlier
+  order filled first.
+- **Reservation.** A buy of 0.02 at 60000 locked exactly `1200.000000` USDT, and
+  cancelling restored the balance exactly. Totals stayed at 35 BTC and
+  1,500,000 USDT.
+- **Restart, and down then up.** Balances were identical, demo funding was not
+  applied twice, and a keyed retry returned the original order with 200.
+- **PostgreSQL stopped.** Ten of ten orders were accepted while projected reads
+  answered 503. The projection caught up about 3 seconds after the database
+  returned, with each trade present exactly once.
+- **Exchange killed with SIGKILL.** It refused to start on the leftover
+  `OWNER.lock`. Once the lock was removed by hand it recovered with the checked
+  account's balances unchanged.
+- **Boundaries.** PostgreSQL publishes no port, 8080 and 8081 bind 127.0.0.1,
+  the projector cannot write the log, and `POST /api/admin/credit` returns 400.
+- **The terminal.** All nineteen browser items passed against the nginx
+  container. Item 16, the uncertain outcome, ran against the harness's own
+  faulty exchange and `deploy/dev-proxy.mjs`, not the deployed one.
+- **Five of six demonstrations**, through `deploy/demo.sh`. The deliberately
+  wrong scenario failed, as it must.
 
-`docker compose config` validates the file, and the daemon runs, but no image
-could be pulled, so no container was ever built or started here. What was
-verified instead is the **same four-process topology running natively**: the
-exchange with a PostgreSQL-backed read model, a separate projector process
-reading the same WAL directory, and the built terminal served behind a proxy
-that mirrors `deploy/nginx.conf`.
+Three defects were found and corrected:
 
-That demonstrates the application and the process topology. It does **not**
-demonstrate the container images build, that the volumes mount as written, that
-the service dependency conditions behave as expected, or that a genuine
-`down -v` cold start works. Those claims rest on the configuration being
-correct and are untested. They should be run once in an environment with
-registry access before the deployment is described as working.
+1. **The terminal could answer 502 indefinitely.** nginx resolved `exchange`
+   once, at startup. Starting the projector before the exchange swapped their
+   addresses, and nginx kept calling the old one. It now resolves at run time.
+2. **The documented container demonstrations could not run.** `npm run demo:*`
+   rebuilds from source, which the runtime image does not carry.
+   `deploy/demo.sh` runs the compiled demonstration directly.
+3. **An isolated project could not run beside the main one**, because both
+   claimed the same host ports. `MCX_API_PORT` and `MCX_TERMINAL_PORT` move them.
+
+### Not verified, and one observed limitation
+
+- `demo:outage`, `npm test` and the benchmarks were not run: they need a local
+  PostgreSQL installation.
+- A Windows or WSL2 shutdown with the stack running was not tested. If it kills
+  the exchange uncleanly, expect the `OWNER.lock` procedure in the README.
+- During a PostgreSQL outage the projector container exits and is restarted by
+  Docker instead of using its own backoff. Docker DNS reports the stopped
+  service as `EAI_AGAIN`, which `worker.ts` does not class as transient.
+  Trading is unaffected. Docker's growing restart delay may make catch-up
+  after a long outage slower than the 3 seconds seen here.
