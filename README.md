@@ -227,8 +227,14 @@ demonstration.
 ### With Docker Compose
 
 ```bash
-docker compose up --build        # terminal on http://127.0.0.1:8081
+npm run up                       # docker compose up -d --build
+npm run ps                       # service health
+npm run logs                     # follow all four
+npm run down                     # stop, keeping data
 ```
+
+The terminal is on <http://127.0.0.1:8081>, the REST API on
+<http://127.0.0.1:8080>.
 
 Four services: PostgreSQL (**no published port** — private to the Compose
 network), the exchange, an independent projector, and the terminal behind a
