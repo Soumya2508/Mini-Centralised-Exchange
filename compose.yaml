@@ -92,8 +92,10 @@ services:
     volumes:
       - waldata:/data
     ports:
-      # Loopback only.
-      - "127.0.0.1:8080:8080"
+      # Loopback only. MCX_API_PORT and MCX_TERMINAL_PORT move the host ports,
+      # so an isolated `-p <name>` project can run beside this one; a project
+      # name separates containers and volumes, but not host ports.
+      - "127.0.0.1:${MCX_API_PORT:-8080}:8080"
     healthcheck:
       # Inside the container 127.0.0.1 reaches the server because it binds
       # 0.0.0.0, and that Host value is always allowed.
@@ -151,7 +153,7 @@ services:
         condition: service_started
     ports:
       # Loopback only. Open http://127.0.0.1:8081
-      - "127.0.0.1:8081:80"
+      - "127.0.0.1:${MCX_TERMINAL_PORT:-8081}:80"
     healthcheck:
       test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:80/ >/dev/null || exit 1"]
       interval: 10s
