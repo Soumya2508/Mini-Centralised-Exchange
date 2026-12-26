@@ -1,0 +1,1220 @@
+{
+  "environment": {
+    "commit": "f9248dd",
+    "nodeVersion": "v22.23.5",
+    "v8Version": "12.4.254.21-node.57",
+    "platform": "linux",
+    "arch": "x64",
+    "cpuModel": "Intel(R) Xeon(R) Processor @ 2.80GHz",
+    "cpuCount": 2,
+    "totalMemoryGiB": "7.8",
+    "osRelease": "6.18.44-fc-v5705",
+    "capturedAt": "2026-12-26T05:11:38.115Z"
+  },
+  "primary": {
+    "clients": 25,
+    "commands": 12000,
+    "warmup": 1000,
+    "restingOrders": 60,
+    "lotsPerResting": "5000",
+    "takers": 25
+  },
+  "sweep": {
+    "clients": 25,
+    "commands": 1200,
+    "warmup": 150,
+    "restingOrders": 60,
+    "lotsPerResting": "5000",
+    "takers": 25
+  },
+  "levels": [
+    1,
+    5,
+    10,
+    25,
+    50
+  ],
+  "repeats": 5,
+  "sweepRepeats": 3,
+  "runs": {
+    "pg@1": [
+      {
+        "configuration": "PostgreSQL, fully transactional (global gate)",
+        "clients": 1,
+        "acceptedPerSecond": 307.6564441806096,
+        "wallSeconds": 3.900454623,
+        "newlyAccepted": 1200,
+        "trades": 1200,
+        "matchRatePercent": 100,
+        "cachedDuplicates": 0,
+        "businessRejections": 0,
+        "admissionRefusals": 0,
+        "unexpectedFailures": 0,
+        "latency": {
+          "meanMs": 3.2456846891666666,
+          "p50Ms": 2.898923,
+          "p95Ms": 4.56454,
+          "p99Ms": 6.374257
+        },
+        "fsyncs": null,
+        "durableDecisions": null,
+        "meanBatchSize": null,
+        "walBytes": null
+      },
+      {
+        "configuration": "PostgreSQL, fully transactional (global gate)",
+        "clients": 1,
+        "acceptedPerSecond": 358.2209162737408,
+        "wallSeconds": 3.349888143,
+        "newlyAccepted": 1200,
+        "trades": 1200,
+        "matchRatePercent": 100,
+        "cachedDuplicates": 0,
+        "businessRejections": 0,
+        "admissionRefusals": 0,
+        "unexpectedFailures": 0,
+        "latency": {
+          "meanMs": 2.7894634183333333,
+          "p50Ms": 2.698265,
+          "p95Ms": 3.402788,
+          "p99Ms": 4.89532
+        },
+        "fsyncs": null,
+        "durableDecisions": null,
+        "meanBatchSize": null,
+        "walBytes": null
+      },
+      {
+        "configuration": "PostgreSQL, fully transactional (global gate)",
+        "clients": 1,
+        "acceptedPerSecond": 288.40800224082057,
+        "wallSeconds": 4.160772207,
+        "newlyAccepted": 1200,
+        "trades": 1200,
+        "matchRatePercent": 100,
+        "cachedDuplicates": 0,
+        "businessRejections": 0,
+        "admissionRefusals": 0,
+        "unexpectedFailures": 0,
+        "latency": {
+          "meanMs": 3.464118875,
+          "p50Ms": 3.298347,
+          "p95Ms": 4.432992,
+          "p99Ms": 5.968477
+        },
+        "fsyncs": null,
+        "durableDecisions": null,
+        "meanBatchSize": null,
+        "walBytes": null
+      }
+    ],
+    "pg@5": [
+      {
+        "configuration": "PostgreSQL, fully transactional (global gate)",
+        "clients": 5,
+        "acceptedPerSecond": 276.9098852130553,
+        "wallSeconds": 4.333539769,
+        "newlyAccepted": 1200,
+        "trades": 1200,
+        "matchRatePercent": 100,
+        "cachedDuplicates": 0,
+        "businessRejections": 0,
+        "admissionRefusals": 0,
+        "unexpectedFailures": 0,
+        "latency": {
+          "meanMs": 18.024502302499997,
+          "p50Ms": 15.959231,
+          "p95Ms": 30.26109,
+          "p99Ms": 71.715918
+        },
+        "fsyncs": null,
+        "durableDecisions": null,
+        "meanBatchSize": null,
+        "walBytes": null
+      },
+      {
+        "configuration": "PostgreSQL, fully transactional (global gate)",
+        "clients": 5,
+        "acceptedPerSecond": 263.8259275580199,
+        "wallSeconds": 4.548453638,
+        "newlyAccepted": 1200,
+        "trades": 1200,
+        "matchRatePercent": 100,
+        "cachedDuplicates": 0,
+        "businessRejections": 0,
+        "admissionRefusals": 0,
+        "unexpectedFailures": 0,
+        "latency": {
+          "meanMs": 18.917461620833333,
+          "p50Ms": 16.178135,
+          "p95Ms": 28.201989,
+          "p99Ms": 73.277889
+        },
+        "fsyncs": null,
+        "durableDecisions": null,
+        "meanBatchSize": null,
+        "walBytes": null
+      },
+      {
+        "configuration": "PostgreSQL, fully transactional (global gate)",
+        "clients": 5,
+        "acceptedPerSecond": 253.32546887229947,
+        "wallSeconds": 4.73698916,
+        "newlyAccepted": 1200,
+        "trades": 1200,
+        "matchRatePercent": 100,
+        "cachedDuplicates": 0,
+        "businessRejections": 0,
+        "admissionRefusals": 0,
+        "unexpectedFailures": 0,
+        "latency": {
+          "meanMs": 19.701461365833335,
+          "p50Ms": 18.299917,
+          "p95Ms": 30.914114,
+          "p99Ms": 64.885706
+        },
+        "fsyncs": null,
+        "durableDecisions": null,
+        "meanBatchSize": null,
+        "walBytes": null
+      }
+    ],
+    "pg@10": [
+      {
+        "configuration": "PostgreSQL, fully transactional (global gate)",
+        "clients": 10,
+        "acceptedPerSecond": 254.70627572518393,
+        "wallSeconds": 4.711309121,
+        "newlyAccepted": 1200,
+        "trades": 1200,
+        "matchRatePercent": 100,
+        "cachedDuplicates": 0,
+        "businessRejections": 0,
+        "admissionRefusals": 0,
+        "unexpectedFailures": 0,
+        "latency": {
+          "meanMs": 39.108082042499994,
+          "p50Ms": 37.0504,
+          "p95Ms": 63.369317,
+          "p99Ms": 81.81806
+        },
+        "fsyncs": null,
+        "durableDecisions": null,
+        "meanBatchSize": null,
+        "walBytes": null
+      },
+      {
+        "configuration": "PostgreSQL, fully transactional (global gate)",
+        "clients": 10,
+        "acceptedPerSecond": 254.11110614328607,
+        "wallSeconds": 4.722343774,
+        "newlyAccepted": 1200,
+        "trades": 1200,
+        "matchRatePercent": 100,
+        "cachedDuplicates": 0,
+        "businessRejections": 0,
+        "admissionRefusals": 0,
+        "unexpectedFailures": 0,
+        "latency": {
+          "meanMs": 39.20227358083333,
+          "p50Ms": 37.282422,
+          "p95Ms": 69.127977,
+          "p99Ms": 86.860403
+        },
+        "fsyncs": null,
+        "durableDecisions": null,
+        "meanBatchSize": null,
+        "walBytes": null
+      },
+      {
+        "configuration": "PostgreSQL, fully transactional (global gate)",
+        "clients": 10,
+        "acceptedPerSecond": 268.51558941331075,
+        "wallSeconds": 4.469014267,
+        "newlyAccepted": 1200,
+        "trades": 1200,
+        "matchRatePercent": 100,
+        "cachedDuplicates": 0,
+        "businessRejections": 0,
+        "admissionRefusals": 0,
+        "unexpectedFailures": 0,
+        "latency": {
+          "meanMs": 37.093204639166665,
+          "p50Ms": 35.03761,
+          "p95Ms": 65.625644,
+          "p99Ms": 85.714982
+        },
+        "fsyncs": null,
+        "durableDecisions": null,
+        "meanBatchSize": null,
+        "walBytes": null
+      }
+    ],
+    "pg@25": [
+      {
+        "configuration": "PostgreSQL, fully transactional (global gate)",
+        "clients": 25,
+        "acceptedPerSecond": 239.53390759286822,
+        "wallSeconds": 5.009729153,
+        "newlyAccepted": 1200,
+        "trades": 1200,
+        "matchRatePercent": 100,
+        "cachedDuplicates": 0,
+        "businessRejections": 0,
+        "admissionRefusals": 0,
+        "unexpectedFailures": 0,
+        "latency": {
+          "meanMs": 103.33627913333333,
+          "p50Ms": 68.893849,
+          "p95Ms": 299.078915,
+          "p99Ms": 526.762021
+        },
+        "fsyncs": null,
+        "durableDecisions": null,
+        "meanBatchSize": null,
+        "walBytes": null
+      },
+      {
+        "configuration": "PostgreSQL, fully transactional (global gate)",
+        "clients": 25,
+        "acceptedPerSecond": 251.9250409032424,
+        "wallSeconds": 4.763321644,
+        "newlyAccepted": 1200,
+        "trades": 1200,
+        "matchRatePercent": 100,
+        "cachedDuplicates": 0,
+        "businessRejections": 0,
+        "admissionRefusals": 0,
+        "unexpectedFailures": 0,
+        "latency": {
+          "meanMs": 98.30843975,
+          "p50Ms": 71.940081,
+          "p95Ms": 279.034751,
+          "p99Ms": 457.958386
+        },
+        "fsyncs": null,
+        "durableDecisions": null,
+        "meanBatchSize": null,
+        "walBytes": null
+      },
+      {
+        "configuration": "PostgreSQL, fully transactional (global gate)",
+        "clients": 25,
+        "acceptedPerSecond": 269.7358132391146,
+        "wallSeconds": 4.448797457,
+        "newlyAccepted": 1200,
+        "trades": 1200,
+        "matchRatePercent": 100,
+        "cachedDuplicates": 0,
+        "businessRejections": 0,
+        "admissionRefusals": 0,
+        "unexpectedFailures": 0,
+        "latency": {
+          "meanMs": 91.75517036416666,
+          "p50Ms": 66.157275,
+          "p95Ms": 263.824604,
+          "p99Ms": 366.104095
+        },
+        "fsyncs": null,
+        "durableDecisions": null,
+        "meanBatchSize": null,
+        "walBytes": null
+      }
+    ],
+    "pg@50": [
+      {
+        "configuration": "PostgreSQL, fully transactional (global gate)",
+        "clients": 50,
+        "acceptedPerSecond": 210.91456283943938,
+        "wallSeconds": 5.689507561,
+        "newlyAccepted": 1200,
+        "trades": 1200,
+        "matchRatePercent": 100,
+        "cachedDuplicates": 0,
+        "businessRejections": 0,
+        "admissionRefusals": 0,
+        "unexpectedFailures": 0,
+        "latency": {
+          "meanMs": 231.23352946416668,
+          "p50Ms": 162.631889,
+          "p95Ms": 656.914289,
+          "p99Ms": 1051.725093
+        },
+        "fsyncs": null,
+        "durableDecisions": null,
+        "meanBatchSize": null,
+        "walBytes": null
+      },
+      {
+        "configuration": "PostgreSQL, fully transactional (global gate)",
+        "clients": 50,
+        "acceptedPerSecond": 166.01556641223115,
+        "wallSeconds": 7.228237845,
+        "newlyAccepted": 1200,
+        "trades": 1200,
+        "matchRatePercent": 100,
+        "cachedDuplicates": 0,
+        "businessRejections": 0,
+        "admissionRefusals": 0,
+        "unexpectedFailures": 0,
+        "latency": {
+          "meanMs": 296.08584003916667,
+          "p50Ms": 195.237772,
+          "p95Ms": 918.482659,
+          "p99Ms": 1468.581052
+        },
+        "fsyncs": null,
+        "durableDecisions": null,
+        "meanBatchSize": null,
+        "walBytes": null
+      },
+      {
+        "configuration": "PostgreSQL, fully transactional (global gate)",
+        "clients": 50,
+        "acceptedPerSecond": 191.2298418528252,
+        "wallSeconds": 6.27517122,
+        "newlyAccepted": 1200,
+        "trades": 1200,
+        "matchRatePercent": 100,
+        "cachedDuplicates": 0,
+        "businessRejections": 0,
+        "admissionRefusals": 0,
+        "unexpectedFailures": 0,
+        "latency": {
+          "meanMs": 256.69170392333336,
+          "p50Ms": 185.801186,
+          "p95Ms": 742.867143,
+          "p99Ms": 1076.085708
+        },
+        "fsyncs": null,
+        "durableDecisions": null,
+        "meanBatchSize": null,
+        "walBytes": null
+      }
+    ],
+    "pg@primary": [
+      {
+        "configuration": "PostgreSQL, fully transactional (global gate)",
+        "clients": 25,
+        "acceptedPerSecond": 228.20737007985696,
+        "wallSeconds": 52.583753083,
+        "newlyAccepted": 12000,
+        "trades": 12000,
+        "matchRatePercent": 100,
+        "cachedDuplicates": 0,
+        "businessRejections": 0,
+        "admissionRefusals": 0,
+        "unexpectedFailures": 0,
+        "latency": {
+          "meanMs": 109.45502221175,
+          "p50Ms": 78.451658,
+          "p95Ms": 301.180868,
+          "p99Ms": 460.447485
+        },
+        "fsyncs": null,
+        "durableDecisions": null,
+        "meanBatchSize": null,
+        "walBytes": null
+      },
+      {
+        "configuration": "PostgreSQL, fully transactional (global gate)",
+        "clients": 25,
+        "acceptedPerSecond": 265.8615225805758,
+        "wallSeconds": 45.136279532,
+        "newlyAccepted": 12000,
+        "trades": 12000,
+        "matchRatePercent": 100,
+        "cachedDuplicates": 0,
+        "businessRejections": 0,
+        "admissionRefusals": 0,
+        "unexpectedFailures": 0,
+        "latency": {
+          "meanMs": 93.93656504891666,
+          "p50Ms": 66.879281,
+          "p95Ms": 262.940833,
+          "p99Ms": 398.711575
+        },
+        "fsyncs": null,
+        "durableDecisions": null,
+        "meanBatchSize": null,
+        "walBytes": null
+      },
+      {
+        "configuration": "PostgreSQL, fully transactional (global gate)",
+        "clients": 25,
+        "acceptedPerSecond": 246.2153237464174,
+        "wallSeconds": 48.737827595,
+        "newlyAccepted": 12000,
+        "trades": 12000,
+        "matchRatePercent": 100,
+        "cachedDuplicates": 0,
+        "businessRejections": 0,
+        "admissionRefusals": 0,
+        "unexpectedFailures": 0,
+        "latency": {
+          "meanMs": 101.45549240199999,
+          "p50Ms": 69.415712,
+          "p95Ms": 292.132878,
+          "p99Ms": 451.42749
+        },
+        "fsyncs": null,
+        "durableDecisions": null,
+        "meanBatchSize": null,
+        "walBytes": null
+      },
+      {
+        "configuration": "PostgreSQL, fully transactional (global gate)",
+        "clients": 25,
+        "acceptedPerSecond": 245.93029113533905,
+        "wallSeconds": 48.794314619,
+        "newlyAccepted": 12000,
+        "trades": 12000,
+        "matchRatePercent": 100,
+        "cachedDuplicates": 0,
+        "businessRejections": 0,
+        "admissionRefusals": 0,
+        "unexpectedFailures": 0,
+        "latency": {
+          "meanMs": 101.55225210699999,
+          "p50Ms": 71.262438,
+          "p95Ms": 290.698699,
+          "p99Ms": 443.234552
+        },
+        "fsyncs": null,
+        "durableDecisions": null,
+        "meanBatchSize": null,
+        "walBytes": null
+      },
+      {
+        "configuration": "PostgreSQL, fully transactional (global gate)",
+        "clients": 25,
+        "acceptedPerSecond": 243.1730558311638,
+        "wallSeconds": 49.347572489,
+        "newlyAccepted": 12000,
+        "trades": 12000,
+        "matchRatePercent": 100,
+        "cachedDuplicates": 0,
+        "businessRejections": 0,
+        "admissionRefusals": 0,
+        "unexpectedFailures": 0,
+        "latency": {
+          "meanMs": 102.71306322758333,
+          "p50Ms": 69.999881,
+          "p95Ms": 300.152395,
+          "p99Ms": 463.871935
+        },
+        "fsyncs": null,
+        "durableDecisions": null,
+        "meanBatchSize": null,
+        "walBytes": null
+      }
+    ],
+    "non-durable@primary": [
+      {
+        "configuration": "A. non-durable single writer (CommandBus, no journal)",
+        "clients": 25,
+        "acceptedPerSecond": 17986.528360056243,
+        "wallSeconds": 0.66716599,
+        "newlyAccepted": 12000,
+        "trades": 12000,
+        "matchRatePercent": 100,
+        "cachedDuplicates": 0,
+        "businessRejections": 0,
+        "admissionRefusals": 0,
+        "unexpectedFailures": 0,
+        "latency": {
+          "meanMs": 1.38908926625,
+          "p50Ms": 0.778105,
+          "p95Ms": 5.471271,
+          "p99Ms": 9.384383
+        },
+        "fsyncs": null,
+        "durableDecisions": null,
+        "meanBatchSize": null,
+        "walBytes": null
+      },
+      {
+        "configuration": "A. non-durable single writer (CommandBus, no journal)",
+        "clients": 25,
+        "acceptedPerSecond": 26511.225753260973,
+        "wallSeconds": 0.452638445,
+        "newlyAccepted": 12000,
+        "trades": 12000,
+        "matchRatePercent": 100,
+        "cachedDuplicates": 0,
+        "businessRejections": 0,
+        "admissionRefusals": 0,
+        "unexpectedFailures": 0,
+        "latency": {
+          "meanMs": 0.9425321786666666,
+          "p50Ms": 0.684244,
+          "p95Ms": 1.441167,
+          "p99Ms": 5.556984
+        },
+        "fsyncs": null,
+        "durableDecisions": null,
+        "meanBatchSize": null,
+        "walBytes": null
+      },
+      {
+        "configuration": "A. non-durable single writer (CommandBus, no journal)",
+        "clients": 25,
+        "acceptedPerSecond": 28100.392595970865,
+        "wallSeconds": 0.427040297,
+        "newlyAccepted": 12000,
+        "trades": 12000,
+        "matchRatePercent": 100,
+        "cachedDuplicates": 0,
+        "businessRejections": 0,
+        "admissionRefusals": 0,
+        "unexpectedFailures": 0,
+        "latency": {
+          "meanMs": 0.88932742475,
+          "p50Ms": 0.641708,
+          "p95Ms": 2.553646,
+          "p99Ms": 5.298937
+        },
+        "fsyncs": null,
+        "durableDecisions": null,
+        "meanBatchSize": null,
+        "walBytes": null
+      },
+      {
+        "configuration": "A. non-durable single writer (CommandBus, no journal)",
+        "clients": 25,
+        "acceptedPerSecond": 28743.675044130523,
+        "wallSeconds": 0.41748315,
+        "newlyAccepted": 12000,
+        "trades": 12000,
+        "matchRatePercent": 100,
+        "cachedDuplicates": 0,
+        "businessRejections": 0,
+        "admissionRefusals": 0,
+        "unexpectedFailures": 0,
+        "latency": {
+          "meanMs": 0.8694010373333333,
+          "p50Ms": 0.616265,
+          "p95Ms": 2.131885,
+          "p99Ms": 4.766147
+        },
+        "fsyncs": null,
+        "durableDecisions": null,
+        "meanBatchSize": null,
+        "walBytes": null
+      },
+      {
+        "configuration": "A. non-durable single writer (CommandBus, no journal)",
+        "clients": 25,
+        "acceptedPerSecond": 32876.056068645164,
+        "wallSeconds": 0.365007286,
+        "newlyAccepted": 12000,
+        "trades": 12000,
+        "matchRatePercent": 100,
+        "cachedDuplicates": 0,
+        "businessRejections": 0,
+        "admissionRefusals": 0,
+        "unexpectedFailures": 0,
+        "latency": {
+          "meanMs": 0.7600980263333333,
+          "p50Ms": 0.596362,
+          "p95Ms": 1.077063,
+          "p99Ms": 4.433609
+        },
+        "fsyncs": null,
+        "durableDecisions": null,
+        "meanBatchSize": null,
+        "walBytes": null
+      }
+    ],
+    "per-decision@primary": [
+      {
+        "configuration": "B. durable WAL, one fsync per decision",
+        "clients": 25,
+        "acceptedPerSecond": 2624.8275019143325,
+        "wallSeconds": 4.571728996,
+        "newlyAccepted": 12000,
+        "trades": 12000,
+        "matchRatePercent": 100,
+        "cachedDuplicates": 0,
+        "businessRejections": 0,
+        "admissionRefusals": 0,
+        "unexpectedFailures": 0,
+        "latency": {
+          "meanMs": 9.516139099666667,
+          "p50Ms": 8.474559,
+          "p95Ms": 14.081682,
+          "p99Ms": 18.375991
+        },
+        "fsyncs": 12000,
+        "durableDecisions": 12000,
+        "meanBatchSize": 1,
+        "walBytes": 17102154
+      },
+      {
+        "configuration": "B. durable WAL, one fsync per decision",
+        "clients": 25,
+        "acceptedPerSecond": 2896.630680397134,
+        "wallSeconds": 4.142744217,
+        "newlyAccepted": 12000,
+        "trades": 12000,
+        "matchRatePercent": 100,
+        "cachedDuplicates": 0,
+        "businessRejections": 0,
+        "admissionRefusals": 0,
+        "unexpectedFailures": 0,
+        "latency": {
+          "meanMs": 8.61934160125,
+          "p50Ms": 8.284223,
+          "p95Ms": 12.43404,
+          "p99Ms": 15.669396
+        },
+        "fsyncs": 12000,
+        "durableDecisions": 12000,
+        "meanBatchSize": 1,
+        "walBytes": 17102154
+      },
+      {
+        "configuration": "B. durable WAL, one fsync per decision",
+        "clients": 25,
+        "acceptedPerSecond": 2938.7975521453304,
+        "wallSeconds": 4.083302707,
+        "newlyAccepted": 12000,
+        "trades": 12000,
+        "matchRatePercent": 100,
+        "cachedDuplicates": 0,
+        "businessRejections": 0,
+        "admissionRefusals": 0,
+        "unexpectedFailures": 0,
+        "latency": {
+          "meanMs": 8.494445652833333,
+          "p50Ms": 8.071497,
+          "p95Ms": 11.387737,
+          "p99Ms": 13.547155
+        },
+        "fsyncs": 12000,
+        "durableDecisions": 12000,
+        "meanBatchSize": 1,
+        "walBytes": 17102154
+      },
+      {
+        "configuration": "B. durable WAL, one fsync per decision",
+        "clients": 25,
+        "acceptedPerSecond": 3057.0268285484585,
+        "wallSeconds": 3.925382626,
+        "newlyAccepted": 12000,
+        "trades": 12000,
+        "matchRatePercent": 100,
+        "cachedDuplicates": 0,
+        "businessRejections": 0,
+        "admissionRefusals": 0,
+        "unexpectedFailures": 0,
+        "latency": {
+          "meanMs": 8.169785434166666,
+          "p50Ms": 7.799214,
+          "p95Ms": 11.182785,
+          "p99Ms": 13.94912
+        },
+        "fsyncs": 12000,
+        "durableDecisions": 12000,
+        "meanBatchSize": 1,
+        "walBytes": 17102154
+      },
+      {
+        "configuration": "B. durable WAL, one fsync per decision",
+        "clients": 25,
+        "acceptedPerSecond": 2776.3704934157176,
+        "wallSeconds": 4.322189718,
+        "newlyAccepted": 12000,
+        "trades": 12000,
+        "matchRatePercent": 100,
+        "cachedDuplicates": 0,
+        "businessRejections": 0,
+        "admissionRefusals": 0,
+        "unexpectedFailures": 0,
+        "latency": {
+          "meanMs": 8.993930926833334,
+          "p50Ms": 8.21045,
+          "p95Ms": 13.482189,
+          "p99Ms": 16.369958
+        },
+        "fsyncs": 12000,
+        "durableDecisions": 12000,
+        "meanBatchSize": 1,
+        "walBytes": 17102154
+      }
+    ],
+    "group-commit@primary": [
+      {
+        "configuration": "C. durable WAL, group commit",
+        "clients": 25,
+        "acceptedPerSecond": 11335.20972931656,
+        "wallSeconds": 1.058648255,
+        "newlyAccepted": 12000,
+        "trades": 12000,
+        "matchRatePercent": 100,
+        "cachedDuplicates": 0,
+        "businessRejections": 0,
+        "admissionRefusals": 0,
+        "unexpectedFailures": 0,
+        "latency": {
+          "meanMs": 2.20416214325,
+          "p50Ms": 1.849565,
+          "p95Ms": 4.395787,
+          "p99Ms": 7.091555
+        },
+        "fsyncs": 524,
+        "durableDecisions": 12000,
+        "meanBatchSize": 22.900763358778626,
+        "walBytes": 17102154
+      },
+      {
+        "configuration": "C. durable WAL, group commit",
+        "clients": 25,
+        "acceptedPerSecond": 12017.015649530156,
+        "wallSeconds": 0.998584037,
+        "newlyAccepted": 12000,
+        "trades": 12000,
+        "matchRatePercent": 100,
+        "cachedDuplicates": 0,
+        "businessRejections": 0,
+        "admissionRefusals": 0,
+        "unexpectedFailures": 0,
+        "latency": {
+          "meanMs": 2.0793084980833334,
+          "p50Ms": 1.80555,
+          "p95Ms": 4.249512,
+          "p99Ms": 5.366535
+        },
+        "fsyncs": 507,
+        "durableDecisions": 12000,
+        "meanBatchSize": 23.668639053254438,
+        "walBytes": 17102154
+      },
+      {
+        "configuration": "C. durable WAL, group commit",
+        "clients": 25,
+        "acceptedPerSecond": 11266.889546272667,
+        "wallSeconds": 1.065067688,
+        "newlyAccepted": 12000,
+        "trades": 12000,
+        "matchRatePercent": 100,
+        "cachedDuplicates": 0,
+        "businessRejections": 0,
+        "admissionRefusals": 0,
+        "unexpectedFailures": 0,
+        "latency": {
+          "meanMs": 2.2184110254166667,
+          "p50Ms": 1.837041,
+          "p95Ms": 4.937416,
+          "p99Ms": 7.042613
+        },
+        "fsyncs": 514,
+        "durableDecisions": 12000,
+        "meanBatchSize": 23.346303501945524,
+        "walBytes": 17102154
+      },
+      {
+        "configuration": "C. durable WAL, group commit",
+        "clients": 25,
+        "acceptedPerSecond": 11906.821335984767,
+        "wallSeconds": 1.007825654,
+        "newlyAccepted": 12000,
+        "trades": 12000,
+        "matchRatePercent": 100,
+        "cachedDuplicates": 0,
+        "businessRejections": 0,
+        "admissionRefusals": 0,
+        "unexpectedFailures": 0,
+        "latency": {
+          "meanMs": 2.098036985333333,
+          "p50Ms": 1.771248,
+          "p95Ms": 4.038965,
+          "p99Ms": 6.653006
+        },
+        "fsyncs": 505,
+        "durableDecisions": 12000,
+        "meanBatchSize": 23.762376237623762,
+        "walBytes": 17102154
+      },
+      {
+        "configuration": "C. durable WAL, group commit",
+        "clients": 25,
+        "acceptedPerSecond": 12335.172744699,
+        "wallSeconds": 0.972827884,
+        "newlyAccepted": 12000,
+        "trades": 12000,
+        "matchRatePercent": 100,
+        "cachedDuplicates": 0,
+        "businessRejections": 0,
+        "admissionRefusals": 0,
+        "unexpectedFailures": 0,
+        "latency": {
+          "meanMs": 2.0243420145833335,
+          "p50Ms": 1.761767,
+          "p95Ms": 4.056543,
+          "p99Ms": 6.10184
+        },
+        "fsyncs": 503,
+        "durableDecisions": 12000,
+        "meanBatchSize": 23.856858846918488,
+        "walBytes": 17102154
+      }
+    ],
+    "non-durable@1": [
+      {
+        "configuration": "A. non-durable single writer (CommandBus, no journal)",
+        "clients": 1,
+        "acceptedPerSecond": 30987.02746171081,
+        "wallSeconds": 0.038725883,
+        "newlyAccepted": 1200,
+        "trades": 1200,
+        "matchRatePercent": 100,
+        "cachedDuplicates": 0,
+        "businessRejections": 0,
+        "admissionRefusals": 0,
+        "unexpectedFailures": 0,
+        "latency": {
+          "meanMs": 0.03212898916666666,
+          "p50Ms": 0.023272,
+          "p95Ms": 0.049566,
+          "p99Ms": 0.095686
+        },
+        "fsyncs": null,
+        "durableDecisions": null,
+        "meanBatchSize": null,
+        "walBytes": null
+      },
+      {
+        "configuration": "A. non-durable single writer (CommandBus, no journal)",
+        "clients": 1,
+        "acceptedPerSecond": 31731.849791788827,
+        "wallSeconds": 0.037816894,
+        "newlyAccepted": 1200,
+        "trades": 1200,
+        "matchRatePercent": 100,
+        "cachedDuplicates": 0,
+        "businessRejections": 0,
+        "admissionRefusals": 0,
+        "unexpectedFailures": 0,
+        "latency": {
+          "meanMs": 0.0313777175,
+          "p50Ms": 0.023251,
+          "p95Ms": 0.044297,
+          "p99Ms": 0.090639
+        },
+        "fsyncs": null,
+        "durableDecisions": null,
+        "meanBatchSize": null,
+        "walBytes": null
+      },
+      {
+        "configuration": "A. non-durable single writer (CommandBus, no journal)",
+        "clients": 1,
+        "acceptedPerSecond": 29781.383795968934,
+        "wallSeconds": 0.040293628,
+        "newlyAccepted": 1200,
+        "trades": 1200,
+        "matchRatePercent": 100,
+        "cachedDuplicates": 0,
+        "businessRejections": 0,
+        "admissionRefusals": 0,
+        "unexpectedFailures": 0,
+        "latency": {
+          "meanMs": 0.0334438575,
+          "p50Ms": 0.023223,
+          "p95Ms": 0.038439,
+          "p99Ms": 0.092952
+        },
+        "fsyncs": null,
+        "durableDecisions": null,
+        "meanBatchSize": null,
+        "walBytes": null
+      }
+    ],
+    "per-decision@1": [
+      {
+        "configuration": "B. durable WAL, one fsync per decision",
+        "clients": 1,
+        "acceptedPerSecond": 3049.566688721048,
+        "wallSeconds": 0.393498527,
+        "newlyAccepted": 1200,
+        "trades": 1200,
+        "matchRatePercent": 100,
+        "cachedDuplicates": 0,
+        "businessRejections": 0,
+        "admissionRefusals": 0,
+        "unexpectedFailures": 0,
+        "latency": {
+          "meanMs": 0.327549375,
+          "p50Ms": 0.297733,
+          "p95Ms": 0.497159,
+          "p99Ms": 0.73449
+        },
+        "fsyncs": 1200,
+        "durableDecisions": 1200,
+        "meanBatchSize": 1,
+        "walBytes": 1698849
+      },
+      {
+        "configuration": "B. durable WAL, one fsync per decision",
+        "clients": 1,
+        "acceptedPerSecond": 3151.6585997338425,
+        "wallSeconds": 0.3807519,
+        "newlyAccepted": 1200,
+        "trades": 1200,
+        "matchRatePercent": 100,
+        "cachedDuplicates": 0,
+        "businessRejections": 0,
+        "admissionRefusals": 0,
+        "unexpectedFailures": 0,
+        "latency": {
+          "meanMs": 0.31689566166666666,
+          "p50Ms": 0.27728,
+          "p95Ms": 0.532396,
+          "p99Ms": 0.776367
+        },
+        "fsyncs": 1200,
+        "durableDecisions": 1200,
+        "meanBatchSize": 1,
+        "walBytes": 1698849
+      },
+      {
+        "configuration": "B. durable WAL, one fsync per decision",
+        "clients": 1,
+        "acceptedPerSecond": 3249.871012619509,
+        "wallSeconds": 0.369245424,
+        "newlyAccepted": 1200,
+        "trades": 1200,
+        "matchRatePercent": 100,
+        "cachedDuplicates": 0,
+        "businessRejections": 0,
+        "admissionRefusals": 0,
+        "unexpectedFailures": 0,
+        "latency": {
+          "meanMs": 0.3073006041666667,
+          "p50Ms": 0.284954,
+          "p95Ms": 0.450158,
+          "p99Ms": 0.592709
+        },
+        "fsyncs": 1200,
+        "durableDecisions": 1200,
+        "meanBatchSize": 1,
+        "walBytes": 1698849
+      }
+    ],
+    "group-commit@1": [
+      {
+        "configuration": "C. durable WAL, group commit",
+        "clients": 1,
+        "acceptedPerSecond": 2050.721727501461,
+        "wallSeconds": 0.585159841,
+        "newlyAccepted": 1200,
+        "trades": 1200,
+        "matchRatePercent": 100,
+        "cachedDuplicates": 0,
+        "businessRejections": 0,
+        "admissionRefusals": 0,
+        "unexpectedFailures": 0,
+        "latency": {
+          "meanMs": 0.4871581683333333,
+          "p50Ms": 0.318719,
+          "p95Ms": 0.647111,
+          "p99Ms": 2.664702
+        },
+        "fsyncs": 1200,
+        "durableDecisions": 1200,
+        "meanBatchSize": 1,
+        "walBytes": 1698849
+      },
+      {
+        "configuration": "C. durable WAL, group commit",
+        "clients": 1,
+        "acceptedPerSecond": 2868.393920581549,
+        "wallSeconds": 0.418352581,
+        "newlyAccepted": 1200,
+        "trades": 1200,
+        "matchRatePercent": 100,
+        "cachedDuplicates": 0,
+        "businessRejections": 0,
+        "admissionRefusals": 0,
+        "unexpectedFailures": 0,
+        "latency": {
+          "meanMs": 0.3482004,
+          "p50Ms": 0.295808,
+          "p95Ms": 0.530192,
+          "p99Ms": 0.753036
+        },
+        "fsyncs": 1200,
+        "durableDecisions": 1200,
+        "meanBatchSize": 1,
+        "walBytes": 1698849
+      },
+      {
+        "configuration": "C. durable WAL, group commit",
+        "clients": 1,
+        "acceptedPerSecond": 2950.4920417558355,
+        "wallSeconds": 0.406711824,
+        "newlyAccepted": 1200,
+        "trades": 1200,
+        "matchRatePercent": 100,
+        "cachedDuplicates": 0,
+        "businessRejections": 0,
+        "admissionRefusals": 0,
+        "unexpectedFailures": 0,
+        "latency": {
+          "meanMs": 0.33849365000000003,
+          "p50Ms": 0.309867,
+          "p95Ms": 0.52761,
+          "p99Ms": 0.697504
+        },
+        "fsyncs": 1200,
+        "durableDecisions": 1200,
+        "meanBatchSize": 1,
+        "walBytes": 1698849
+      },
+      {
+        "configuration": "C. durable WAL, group commit",
+        "clients": 1,
+        "acceptedPerSecond": 3140.2443489026264,
+        "wallSeconds": 0.382135868,
+        "newlyAccepted": 1200,
+        "trades": 1200,
+        "matchRatePercent": 100,
+        "cachedDuplicates": 0,
+        "businessRejections": 0,
+        "admissionRefusals": 0,
+        "unexpectedFailures": 0,
+        "latency": {
+          "meanMs": 0.31803378000000004,
+          "p50Ms": 0.289443,
+          "p95Ms": 0.494197,
+          "p99Ms": 0.683057
+        },
+        "fsyncs": 1200,
+        "durableDecisions": 1200,
+        "meanBatchSize": 1,
+        "walBytes": 1684449
+      }
+    ],
+    "group-commit@5": [
+      {
+        "configuration": "C. durable WAL, group commit",
+        "clients": 5,
+        "acceptedPerSecond": 3730.8423112737246,
+        "wallSeconds": 0.321643184,
+        "newlyAccepted": 1200,
+        "trades": 1200,
+        "matchRatePercent": 100,
+        "cachedDuplicates": 0,
+        "businessRejections": 0,
+        "admissionRefusals": 0,
+        "unexpectedFailures": 0,
+        "latency": {
+          "meanMs": 1.3395781475,
+          "p50Ms": 0.971519,
+          "p95Ms": 3.961999,
+          "p99Ms": 6.039478
+        },
+        "fsyncs": 240,
+        "durableDecisions": 1200,
+        "meanBatchSize": 5,
+        "walBytes": 1684449
+      }
+    ],
+    "group-commit@10": [
+      {
+        "configuration": "C. durable WAL, group commit",
+        "clients": 10,
+        "acceptedPerSecond": 6773.371769057216,
+        "wallSeconds": 0.177164349,
+        "newlyAccepted": 1200,
+        "trades": 1200,
+        "matchRatePercent": 100,
+        "cachedDuplicates": 0,
+        "businessRejections": 0,
+        "admissionRefusals": 0,
+        "unexpectedFailures": 0,
+        "latency": {
+          "meanMs": 1.467212975,
+          "p50Ms": 1.143153,
+          "p95Ms": 4.095323,
+          "p99Ms": 5.816481
+        },
+        "fsyncs": 121,
+        "durableDecisions": 1200,
+        "meanBatchSize": 9.917355371900827,
+        "walBytes": 1685649
+      }
+    ],
+    "group-commit@25": [
+      {
+        "configuration": "C. durable WAL, group commit",
+        "clients": 25,
+        "acceptedPerSecond": 11370.440215405031,
+        "wallSeconds": 0.105536811,
+        "newlyAccepted": 1200,
+        "trades": 1200,
+        "matchRatePercent": 100,
+        "cachedDuplicates": 0,
+        "businessRejections": 0,
+        "admissionRefusals": 0,
+        "unexpectedFailures": 0,
+        "latency": {
+          "meanMs": 2.1924340591666667,
+          "p50Ms": 1.898399,
+          "p95Ms": 4.368371,
+          "p99Ms": 5.036474
+        },
+        "fsyncs": 51,
+        "durableDecisions": 1200,
+        "meanBatchSize": 23.529411764705884,
+        "walBytes": 1685649
+      }
+    ],
+    "group-commit@50": [
+      {
+        "configuration": "C. durable WAL, group commit",
+        "clients": 50,
+        "acceptedPerSecond": 11460.600094784893,
+        "wallSeconds": 0.104706559,
+        "newlyAccepted": 1200,
+        "trades": 1200,
+        "matchRatePercent": 100,
+        "cachedDuplicates": 0,
+        "businessRejections": 0,
+        "admissionRefusals": 0,
+        "unexpectedFailures": 0,
+        "latency": {
+          "meanMs": 4.305938690833333,
+          "p50Ms": 3.734551,
+          "p95Ms": 7.337791,
+          "p99Ms": 8.752841
+        },
+        "fsyncs": 52,
+        "durableDecisions": 1200,
+        "meanBatchSize": 23.076923076923077,
+        "walBytes": 1685649
+      }
+    ]
+  },
+  "waits": {
+    "samples": 28575,
+    "byState": {
+      "active|Lock|tuple": 25574,
+      "active|Lock|transactionid": 1114,
+      "idle in transaction|none": 129,
+      "active|none": 611,
+      "idle in transaction|Client|ClientRead": 659,
+      "idle|Client|ClientRead": 317,
+      "active|IO|WALSync": 36,
+      "active|LWLock|LockManager": 84,
+      "active|Client|ClientRead": 28,
+      "idle|none": 14,
+      "active|IO|WALWrite": 1,
+      "idle in transaction|Lock|tuple": 4,
+      "idle in transaction|IO|WALWrite": 2,
+      "active|LWLock|BufferContent": 2
+    }
+  },
+  "gateSeconds": 152.558183732
+}

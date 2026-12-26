@@ -1,0 +1,96 @@
+{
+  "environment": {
+    "commit": "f9248dd",
+    "nodeVersion": "v22.23.5",
+    "v8Version": "12.4.254.21-node.57",
+    "platform": "linux",
+    "arch": "x64",
+    "cpuModel": "Intel(R) Xeon(R) Processor @ 2.80GHz",
+    "cpuCount": 2,
+    "totalMemoryGiB": "7.8",
+    "osRelease": "6.18.44-fc-v5705",
+    "capturedAt": "2026-12-26T05:20:04.293Z"
+  },
+  "history": {
+    "decisions": 886,
+    "trades": 800,
+    "bytes": 1188918
+  },
+  "orders": 800,
+  "repeats": 1,
+  "unbatched": [
+    {
+      "label": "A. unbatched - one decision per transaction",
+      "maxDecisionsPerBatch": 1,
+      "decisionsProjected": 0,
+      "tradesProjected": 0,
+      "catchUpSeconds": 0.01207918,
+      "decisionsPerSecond": 0,
+      "tradesPerSecond": 0,
+      "batches": 0,
+      "meanBatchSize": 0,
+      "sqlTransactions": 1,
+      "sqlStatements": 12,
+      "rowsInserted": 0,
+      "rowsUpdated": 0,
+      "finalCursorDecisionSeq": 0,
+      "finalCursorWalOffset": 0,
+      "state": {
+        "orders": 0,
+        "trades": 0,
+        "balances": 0,
+        "accounts": 0,
+        "supply": 0,
+        "sumExecutedQty": 0,
+        "sumOriginalQty": 0,
+        "sumOpenQty": 0,
+        "sumTradedQty": 0,
+        "sumTradedValue": 0,
+        "sumAvailable": 0,
+        "sumLocked": 0
+      }
+    }
+  ],
+  "batched": [
+    {
+      "label": "B. batched - up to 500 decisions per transaction",
+      "maxDecisionsPerBatch": 500,
+      "decisionsProjected": 0,
+      "tradesProjected": 0,
+      "catchUpSeconds": 0.009593803,
+      "decisionsPerSecond": 0,
+      "tradesPerSecond": 0,
+      "batches": 0,
+      "meanBatchSize": 0,
+      "sqlTransactions": 1,
+      "sqlStatements": 12,
+      "rowsInserted": 0,
+      "rowsUpdated": 0,
+      "finalCursorDecisionSeq": 0,
+      "finalCursorWalOffset": 0,
+      "state": {
+        "orders": 0,
+        "trades": 0,
+        "balances": 0,
+        "accounts": 0,
+        "supply": 0,
+        "sumExecutedQty": 0,
+        "sumOriginalQty": 0,
+        "sumOpenQty": 0,
+        "sumTradedQty": 0,
+        "sumTradedValue": 0,
+        "sumAvailable": 0,
+        "sumLocked": 0
+      }
+    }
+  ],
+  "live": {
+    "writerPerSecond": 2210.1134098976477,
+    "projectionPerSecond": 2094.69944697925,
+    "maxLagDecisions": 218,
+    "finalLagDecisions": 121,
+    "catchUpMs": 61,
+    "projectedDecisions": 886,
+    "targetDecisions": 886
+  }
+}

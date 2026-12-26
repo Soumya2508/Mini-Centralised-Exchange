@@ -1,0 +1,96 @@
+{
+  "environment": {
+    "commit": "f9248dd",
+    "nodeVersion": "v22.23.5",
+    "v8Version": "12.4.254.21-node.57",
+    "platform": "linux",
+    "arch": "x64",
+    "cpuModel": "Intel(R) Xeon(R) Processor @ 2.80GHz",
+    "cpuCount": 2,
+    "totalMemoryGiB": "7.8",
+    "osRelease": "6.18.44-fc-v5705",
+    "capturedAt": "2026-12-26T05:20:20.478Z"
+  },
+  "history": {
+    "decisions": 886,
+    "trades": 800,
+    "bytes": 1188918
+  },
+  "orders": 800,
+  "repeats": 1,
+  "unbatched": [
+    {
+      "label": "A. unbatched - one decision per transaction",
+      "maxDecisionsPerBatch": 1,
+      "decisionsProjected": 886,
+      "tradesProjected": 800,
+      "catchUpSeconds": 3.843506364,
+      "decisionsPerSecond": 230.5186764613355,
+      "tradesPerSecond": 208.1432744571878,
+      "batches": 886,
+      "meanBatchSize": 1,
+      "sqlTransactions": 705,
+      "sqlStatements": 13526,
+      "rowsInserted": 1881,
+      "rowsUpdated": 3733,
+      "finalCursorDecisionSeq": 886,
+      "finalCursorWalOffset": 1188918,
+      "state": {
+        "orders": 860,
+        "trades": 800,
+        "balances": 52,
+        "accounts": 26,
+        "supply": 2,
+        "sumExecutedQty": 16000000,
+        "sumOriginalQty": 3008000000,
+        "sumOpenQty": 2992000000,
+        "sumTradedQty": 8000000,
+        "sumTradedValue": 800000000,
+        "sumAvailable": 25999997008000000,
+        "sumLocked": 2992000000
+      }
+    }
+  ],
+  "batched": [
+    {
+      "label": "B. batched - up to 500 decisions per transaction",
+      "maxDecisionsPerBatch": 500,
+      "decisionsProjected": 886,
+      "tradesProjected": 800,
+      "catchUpSeconds": 0.180674963,
+      "decisionsPerSecond": 4903.833853282705,
+      "tradesPerSecond": 4427.840951045331,
+      "batches": 2,
+      "meanBatchSize": 443,
+      "sqlTransactions": 1,
+      "sqlStatements": 5742,
+      "rowsInserted": 0,
+      "rowsUpdated": 0,
+      "finalCursorDecisionSeq": 886,
+      "finalCursorWalOffset": 1188918,
+      "state": {
+        "orders": 860,
+        "trades": 800,
+        "balances": 52,
+        "accounts": 26,
+        "supply": 2,
+        "sumExecutedQty": 16000000,
+        "sumOriginalQty": 3008000000,
+        "sumOpenQty": 2992000000,
+        "sumTradedQty": 8000000,
+        "sumTradedValue": 800000000,
+        "sumAvailable": 25999997008000000,
+        "sumLocked": 2992000000
+      }
+    }
+  ],
+  "live": {
+    "writerPerSecond": 1897.9107632251228,
+    "projectionPerSecond": 2002.1869033338965,
+    "maxLagDecisions": 186,
+    "finalLagDecisions": 94,
+    "catchUpMs": 21,
+    "projectedDecisions": 886,
+    "targetDecisions": 886
+  }
+}

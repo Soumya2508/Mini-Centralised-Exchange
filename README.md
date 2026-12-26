@@ -81,46 +81,70 @@ rather than only what was built.
 
 ## The measured architectural evolution
 
-Every row below was measured in **one session**, on one machine, against the
-same market, the same accounts, the same pre-built resting book and the same
-deterministic command stream, with setup excluded from every timed window.
-That is what makes the ratios between them meaningful — and they are the only
-cross-stage ratios this project claims. Reproduce with
-`npm run bench:evolution`.
+Measured in one session, on one machine, against the same market, the same
+accounts, the same resting book and the same deterministic workload — every
+command a unique, funded buy that crosses and trades — with setup and warm-up
+excluded from every timed window. Throughput counts **newly accepted** orders.
+25 concurrent clients. Reproduce with `npm run bench:final`.
 
-2,000 commands over a 300-order book, 8 accounts, median of three runs:
-
-| configuration | median new/s | range | p50 | p99 | batch |
+| configuration | median acc/s | range | p50 | p95 | p99 |
 |:--|--:|--:|--:|--:|--:|
-| PostgreSQL, fully transactional | 450 | 445–466 | 2.10 ms | 4.81 ms | — |
-| in-memory, no durability | 57,159 | 32,273–71,401 | 0.01 ms | 0.06 ms | — |
-| WAL, one fsync per decision | 4,706 | 3,085–5,304 | 0.17 ms | 1.03 ms | 1.0 |
-| **WAL, group commit** | **12,573** | 10,672–15,768 | 1.67 ms | 21.36 ms | 5.8 |
-| group commit + independent projector | 11,448 | 7,969–14,966 | 1.62 ms | 12.06 ms | 5.8 |
-| end to end over HTTP | 1,757 | 1,362–1,983 | 14.53 ms | 66.57 ms | 4.3 |
+| PostgreSQL, fully transactional | 246 | 228–266 | 70.00 ms | 300.15 ms | 463.87 ms |
+| non-durable single writer | 28,100 | 17,987–32,876 | 0.60 ms | 1.08 ms | 4.43 ms |
+| durable WAL, one fsync per decision | 2,897 | 2,625–3,057 | 8.21 ms | 13.48 ms | 16.37 ms |
+| **durable WAL, group commit** | **11,907** | 11,267–12,335 | 1.76 ms | 4.06 ms | 6.10 ms |
 
-**Group commit is 28.0× the PostgreSQL baseline while remaining
-crash-durable**, and 2.7× an fsync per decision. The achieved batch size of
-5.8 is the mechanism: six decisions share one flush. Durability costs 4.5×
-against the non-durable ceiling — the price of the guarantee.
+**48× the PostgreSQL baseline while remaining crash-durable.** Every single-
+writer row runs through the same `CommandBus` — same queue, same idempotency
+registry, same async boundary — so what differs between them is durability and
+nothing else.
 
-Rates count **newly accepted** commands only. Cached duplicates, business
-rejections and admission refusals are counted separately and excluded, because
-each did a different amount of work. Zero unexpected failures across all runs;
-one would have invalidated the comparison.
+**Why the database was the wrong place for authoritative matching.** The
+baseline serialises every command on a single `counters` row, which it needs
+for correctness: against an empty book, maker-row locking cannot stop two
+transactions resting a crossed pair. So clients queue, and throughput *peaks at
+one client* (308/s) and declines from there while p50 latency grows 56× by 50
+clients. Sampling `pg_stat_activity` during the run: **97.5% of non-idle
+samples are lock waits**, 93% of them on the gate row itself, against 2.2%
+actively executing and **0.1%** on WAL synchronisation. Durability was never
+the bottleneck; the lock the database needs was. A single writer does not need
+it, because being the only writer *is* the exclusion. (Those are samples of
+backend state, not a share of execution time, and are not presented as one.)
 
-Three honest caveats:
+**What group commit recovers.** Per-decision fsync costs **89.7%** of
+non-durable throughput. Group commit returns **4.11×** of that — 24× fewer
+fsyncs for identical WAL bytes, mean batch 23.9 of at most 25 in flight — and
+more than halves p95 latency. It recovers **35.7%** of the lost throughput,
+not the ~96% the original project measured, and the reason is measurable:
+pushing to 400 clients shows the flush rate pinned at **376–444 per second**
+whatever the concurrency, so no fsync-bound configuration on this device can
+exceed roughly `420 × 20 ≈ 8,400` accepted/s — while the non-durable ceiling
+is 28,100. The original measured against an HTTP-limited ceiling of 3,380/s,
+which was nearly all recoverable. Same formula, different denominator.
 
-- The projector row's range **overlaps** group commit's, so this run does not
-  establish which is faster and no ratio between them is quoted. A larger
-  workload (Part 10) measured a 34.1% reduction; this one cannot resolve it.
-- The HTTP gap is **not** attributable to "HTTP overhead" alone. JSON,
-  decimal conversion, Express, the Node HTTP stack and the in-process client
-  competing for the same two cores all sit between those two rows, and none
-  was measured separately.
-- The PostgreSQL and in-memory rows have no idempotency registry, so the 96
-  duplicate commands execute there rather than being cached. That credits them
-  with work the durable rows correctly declined to repeat.
+At **one client** group commit is slightly *slower* than per-decision fsync
+(2,868 against 3,152), which is the correct shape: with one command in flight
+there is nothing to amortise.
+
+**Projection batching.** One committed history of 6,086 decisions projected
+into two fresh read models, same projector and same `applyBatch`, differing
+only in batch bound: **277 → 6,587 decisions/s, 23.75×**, with transactions
+5,863 → 11, top-level statements 54,615 → 130, and row writes 54,258 → 13,089.
+Both produce byte-identical projected state and the same cursor. That is three
+effects together — transaction frequency, statement count and row coalescing —
+and the table reports all three rather than crediting one.
+
+Alongside a live writer the read model does **not** keep up at full rate
+(writer 6,959/s, projection 4,645/s): lag grows during a burst and is worked
+off after — 2,441 decisions cleared in 448 ms, reaching 6,086 of 6,086. What
+lags is freshness, not correctness.
+
+**End to end over REST**, with the projector running: 1,378 HTTP req/s at 25
+clients, 100% match rate, zero failures across 36,000 requests. This is kept
+separate and is **not** combined with the engine figures — the gap between them
+covers JSON, decimal conversion, Express, the Node HTTP stack, an in-process
+client and a projector sharing two cores, none of which was measured
+separately.
 
 **Recovery** with a 200-decision tail: 10.0 / 12.0 / 21.5 ms as history grows
 from 2k to 20k decisions, against 35.0 / 64.5 / 99.4 ms for full replay.
@@ -228,6 +252,7 @@ reads the market from the log's genesis record.
 ```bash
 npm test                   # the full backend suite
 npm run demo:all           # all six demonstrations, in order
+npm run bench:final        # the architectural experiments
 ```
 
 Each demonstration states its initial conditions, the operations it actually

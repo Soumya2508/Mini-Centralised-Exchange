@@ -29,7 +29,10 @@
     "demo:crash": "npm run build && node build/demos/demo-crash.js",
     "demo:outage": "npm run experiment:outage",
     "demo:all": "npm run demo:matching && npm run demo:concurrency && npm run demo:double-spend && npm run demo:idempotency && npm run demo:crash && npm run demo:outage",
-    "bench:evolution": "npm run build && node build/bench/evorun.js"
+    "bench:evolution": "npm run build && node build/bench/evorun.js",
+    "bench:final": "npm run build && node build/bench/finalrun.js",
+    "bench:projection-final": "npm run build && node build/bench/projrun.final.js",
+    "bench:http-final": "npm run build && node build/bench/http.final.js"
   },
   "keywords": [],
   "author": "",

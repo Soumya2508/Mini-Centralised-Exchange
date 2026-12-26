@@ -1,0 +1,30 @@
+{
+  "experiment": "actual PostgreSQL server stop",
+  "commit": "f9248dd",
+  "acceptedBeforeOutage": 500,
+  "acceptedDuringShortOutage": 300,
+  "shortOutageSurvivedWithoutRestart": true,
+  "acceptedDuringOutage": 1000,
+  "acceptedAfterOutage": 500,
+  "durationDuringOutageMs": 212,
+  "projectorFailuresDuringOutage": 29,
+  "projectorExitedDuringOutage": true,
+  "writerBoundaryAtEnd": 2303,
+  "projectionFinalDecisionSeq": 2303,
+  "tradesProjected": 2300,
+  "tradesExpected": 2300,
+  "catchUpMs": 541,
+  "exactCatchUp": true,
+  "sampleErrors": [
+    "{\"error\":\"connect ENOENT /tmp/pgrun/.s.PGSQL.5433\",\"consecutive\":1}",
+    "{\"event\":\"maintenance-ownership-lost\",\"note\":\"the lease session died with the database connection; reacquiring before resuming\"}",
+    "{\"error\":\"connect ENOENT /tmp/pgrun/.s.PGSQL.5433\",\"consecutive\":2}",
+    "{\"event\":\"maintenance-ownership-lost\",\"note\":\"the lease session died with the database connection; reacquiring before resuming\"}",
+    "{\"error\":\"connect ENOENT /tmp/pgrun/.s.PGSQL.5433\",\"consecutive\":3}",
+    "{\"event\":\"maintenance-ownership-lost\",\"note\":\"the lease session died with the database connection; reacquiring before resuming\"}",
+    "{\"error\":\"connect ENOENT /tmp/pgrun/.s.PGSQL.5433\",\"consecutive\":4}",
+    "{\"event\":\"maintenance-ownership-lost\",\"note\":\"the lease session died with the database connection; reacquiring before resuming\"}"
+  ],
+  "projectorStderrBytes": 5451,
+  "projectorStderrHead": "{\"error\":\"connect ENOENT /tmp/pgrun/.s.PGSQL.5433\",\"consecutive\":1}\n{\"event\":\"maintenance-ownership-lost\",\"note\":\"the lease session died with the database connection; reacquiring before resuming\"}\n{\"error\":\"connect ENOENT /tmp/pgrun/.s.PGSQL.5433\",\"consecutive\":2}\n{\"event\":\"maintenance-ownership-lost\",\"note\":\"the lease session died with the database connection; reacquiring before resuming\"}\n{\"error\":\"connect ENOENT /tmp/pgrun/.s.PGSQL.5433\",\"consecutive\":3}\n{\"event\":\"maintenance-ownership-lost\",\"note\":\"the lease session died with the database connection; reacquiring before resuming\"}\n{\"error\":\"connect ENOENT /tmp/pgrun/.s.PGSQL.5433\",\"consecutive\":4}\n{\"event\":\"maintenance-ownership-lost\",\"note\":\"the lease session died with the database connection; reacquiring before resuming\"}\n{\"error\":\"connect ENOENT /tmp/pgrun/.s.PGSQL.5433\",\"consecutive\":5}\n{\"event\":\"maintenance-ownership-lost\",\"note\":\"the lease session died with the database connection; reacquiring before resuming\"}\n{\"error\":\"connect ENOENT /tmp/pgrun/.s.PGSQL.5433\",\"consecutive\":6}\n{\"event\":\"maintenance-ownership-lost\",\"note\":\"the lease session died with the database connection; reacquiring before resuming\"}\n{\"error\":\"connect ENOENT /tmp/pgrun/.s.PGSQL.5433\",\"consecutive\":7}\n{\"event\":\"maintenance-ownership-lost\",\"note\":\"the lease session died with the database connection; reacquiring before resuming\"}\n{\"error\":\"connect ENOENT /tmp/pgrun/.s.PGSQL.5433\",\"consecutive\":1}\n{\"event\":\"maintenance-ownership-lost\",\"note\":\"the lease session died with the database connection; reacquiring before resuming\"}\n{\"error\":\"connect ENOENT /tmp/pgrun/.s.PGSQL.5433\",\"consecutive\":2}\n{\"event\":\"maintenance-ownership-lost\",\"note\":\"the lease session died with the database connection; reacquiring before resuming\"}\n{\"error\":\"connect ENOENT /tmp/pgrun/.s.PGSQL.5433\",\"consecutive\":3}\n{\"event\":\"maintenance-ownership-lost\",\"note\":\"the lease session died with the database connection; reacquiring before resuming\"}\n{\"error\":\"connect ENOENT /tmp/"
+}

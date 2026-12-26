@@ -1584,3 +1584,379 @@ the non-durable row unchanged.
 one device for both the log and the database. The ratios between rows measured
 in this session are what this part establishes; the absolute rates are
 illustrative.
+
+---
+
+# Part 13 — final performance verification
+
+Commit `f9248dd`, Node v22.23.5, 2 vCPU, PostgreSQL 16.15 with `fsync=on`.
+
+```
+npm run bench:final              # Experiments 1 and 2
+npm run bench:projection-final   # Experiment 3
+npm run bench:http-final         # the application benchmark
+```
+
+Raw results: `bench/results/final-e12-*.json`, `final-e3-*.json`,
+`final-http-*.json`.
+
+The historical results in `DEVLOG.md` at `e385148` are preserved and are **not**
+reused here. They were produced by different code on different hardware, and
+several of them across sessions. Everything in this part was measured on the
+rebuilt implementation.
+
+## The shared contract
+
+Every directly compared configuration ran against:
+
+- the same market — BTC/USDT, 8/6 decimals, 0.01 tick, 0.0001 lot;
+- the same accounts — 25 funded takers and one maker;
+- the same resting book — 60 sells of 5,000 lots each, **300,000 lots** of
+  depth against **13,000 lots** of demand, so liquidity is never exhausted;
+- the same workload — every command a *unique*, adequately funded buy of one
+  lot priced above the whole book, so all of them cross and trade;
+- the same concurrency — 25 clients primary, to keep the historical
+  experiment's reference point;
+- the same boundary — submission to acknowledgement, per command;
+- the same warm-up — excluded, along with all setup, from every timed window;
+- the same definition of throughput — **newly accepted** orders per second.
+
+Across every run in this part: **0 unexpected failures, 0 cached duplicates,
+0 business rejections, 0 admission refusals**, and a **100.00% match rate**.
+All four being zero is the check that something other than matching was not
+being measured.
+
+**One submission interface.** Part 12 compared direct synchronous
+`ExchangeEngine.execute()` calls against queued asynchronous submissions,
+which measured the queue as well as the durability. Here every single-writer
+row is a `CommandBus` — same queue, same idempotency registry, same async
+boundary — differing only in whether a journal is attached and how it
+synchronises.
+
+---
+
+## Experiment 1 — why authoritative matching left PostgreSQL
+
+### The serialization point
+
+The baseline takes a row-exclusive lock on a **single `counters` row** before
+reading any mutable trading state, in a statement of its own. That gate exists
+for a correctness reason, not an accidental one: against an empty book, maker-
+row locking cannot prevent two transactions resting a buy at 110 and a sell at
+100 and both committing, because neither has a maker row to lock. Only
+serializing the whole trading operation prevents it.
+
+So clients queue. The measurement is of that queue.
+
+### Throughput saturates; latency does not
+
+1,200 commands, 3 repeats per level:
+
+| clients | median acc/s | range | mean | p50 | p95 | p99 |
+|--:|--:|--:|--:|--:|--:|--:|
+| 1 | **308** | 288–358 | 3.46 ms | 3.30 ms | 4.43 ms | 5.97 ms |
+| 5 | 264 | 253–277 | 19.70 ms | 18.30 ms | 30.91 ms | 64.89 ms |
+| 10 | 255 | 254–269 | 37.09 ms | 35.04 ms | 65.63 ms | 85.71 ms |
+| 25 | 252 | 240–270 | 91.76 ms | 66.16 ms | 263.82 ms | 366.10 ms |
+| 50 | 191 | 166–211 | 256.69 ms | 185.80 ms | 742.87 ms | 1,076.09 ms |
+
+Peak throughput is at **one client**. Every additional client buys latency and
+nothing else: p50 grows 56× from 1 to 50 clients while throughput *falls*.
+This is stronger than the historical result, which plateaued from 5 clients
+rather than declining — and it is the expected shape, because a global gate
+admits exactly one command at a time whatever the concurrency.
+
+### Where the time goes, by backend sampling
+
+`pg_stat_activity` sampled every 4 ms from a separate connection during the
+timed window at 25 clients: **28,575 samples**, 27,450 of them from backends
+that were not idle.
+
+| category | samples | share of non-idle samples |
+|:--|--:|--:|
+| **lock waits** | 26,774 | **97.5%** |
+| actively executing | 611 | 2.2% |
+| WAL synchronisation | 37 | 0.1% |
+| other waits | 28 | 0.1% |
+
+Top raw states:
+
+```
+active|Lock|tuple                      25,574
+active|Lock|transactionid               1,114
+idle in transaction|Client|ClientRead     659
+active|none                               611
+idle|Client|ClientRead                    317
+active|LWLock|LockManager                  84
+active|IO|WALSync                          36
+```
+
+`Lock|tuple` is the gate row. It accounts for 93% of non-idle samples on its
+own.
+
+**These are samples of backend state, not a time integral.** A share of
+samples is not a share of request execution time, and is not presented as one.
+Separately, client-side elapsed time inside submissions totalled **152.6 s**
+across 25 clients for that run — a different quantity, measured a different
+way, and deliberately not converted into the percentages above.
+
+### Against the historical measurement
+
+| | historical (Stage 1) | here |
+|:--|--:|--:|
+| lock waits | 54.2% of samples | **97.5%** of non-idle samples |
+| fsync / WAL sync | 0.15% | 0.1% |
+| actively executing | 11.4% | 2.2% |
+
+The WAL-synchronisation share reproduces almost exactly. The lock share is far
+higher, and the mechanism is different: the historical figure came from
+contention on *head-of-book rows*, which varies with the book; this comes from
+a *single global gate* taken by every command, which does not. The historical
+implementation also deadlocked until it was fixed; this one cannot, because
+there is one lock and everyone takes it first. The two numbers are not the
+same measurement and the historical value was not expected to recur.
+
+**Durability is not the bottleneck here.** Removing it could not help: WAL
+synchronisation is 0.1% of non-idle samples.
+
+### The same workload, without the database
+
+12,000 commands, 25 clients, 5 repeats:
+
+| configuration | median acc/s | range | mean | p50 | p95 | p99 |
+|:--|--:|--:|--:|--:|--:|--:|
+| PostgreSQL, fully transactional (global gate) | 246 | 228–266 | 102.71 ms | 70.00 ms | 300.15 ms | 463.87 ms |
+| A. non-durable single writer (CommandBus) | **28,100** | 17,987–32,876 | 0.76 ms | 0.60 ms | 1.08 ms | 4.43 ms |
+| B. durable WAL, one fsync per decision | 2,897 | 2,625–3,057 | 8.99 ms | 8.21 ms | 13.48 ms | 16.37 ms |
+| C. durable WAL, group commit | 11,907 | 11,267–12,335 | 2.02 ms | 1.76 ms | 4.06 ms | 6.10 ms |
+
+**114× for the non-durable single writer, 48× for the durable one with group
+commit.** The measured reason is in the table above it: the lock the database
+needs for correctness is the thing a single writer does not need at all,
+because being the only writer *is* the exclusion.
+
+---
+
+## Experiment 2 — the cost of durability, and what group commit recovers
+
+Same interface, same workload, same 25 clients. Only the journal differs.
+
+| configuration | median acc/s | fsyncs | mean batch | WAL written | p95 |
+|:--|--:|--:|--:|--:|--:|
+| A. non-durable | 28,100 | — | — | — | 1.08 ms |
+| B. one fsync per decision | 2,897 | 12,000 | 1.0 | 16.31 MiB | 13.48 ms |
+| C. group commit | 11,907 | **503** | **23.9** | 16.31 MiB | 4.06 ms |
+
+Identical WAL bytes, 24× fewer fsyncs.
+
+| derived figure | formula | result |
+|:--|:--|--:|
+| per-decision durability throughput loss | (A−B)/A | **89.7%** |
+| group commit over per-decision fsync | C/B | **4.11×** |
+| fraction of lost throughput recovered | (C−B)/(A−B) | **35.7%** |
+| group commit relative to non-durable | C/A | **42.4%** |
+
+### The recovered fraction is 35.7%, not the historical 96.3%
+
+That difference is explained by measurement, not by the engine.
+
+Throughput under group commit is `flush rate × batch size`. Both were
+measured directly, by pushing concurrency well past the primary level
+(4,000 commands per level):
+
+| clients | acc/s | fsyncs | mean batch | implied flush/s | p95 |
+|--:|--:|--:|--:|--:|--:|
+| 25 | 5,353 | 281 | 14.2 | 376 | 12.47 ms |
+| 50 | 7,997 | 211 | 19.0 | 422 | 12.58 ms |
+| 100 | 7,701 | 224 | 17.9 | 431 | 20.07 ms |
+| 200 | 9,309 | 191 | 20.9 | 444 | 29.41 ms |
+| 400 | 8,048 | 211 | 19.0 | 425 | 62.67 ms |
+
+**The flush rate is pinned between 376 and 444 per second at every level**, and
+the batch saturates near 20. Throughput therefore plateaus around 8,000–12,000
+accepted/s however many clients arrive; past 50 clients the only thing that
+grows is latency, p95 rising 5× from 12.58 ms to 62.67 ms. That is the
+signature of a fixed-rate serialised resource, which is what an fsync is.
+
+So the ceiling for *any* fsync-bound configuration on this device is roughly
+`420 × 20 ≈ 8,400` accepted/s, while the non-durable bus runs at 28,100 — 2.4×
+above it. Group commit cannot recover most of a gap that wide, and (C−B)/(A−B)
+is small for that reason rather than because batching is working poorly.
+Batching is in fact working close to its limit: at 25 clients the mean batch
+is 23.9 against at most 25 commands ever in flight, so very nearly every
+in-flight command shares a flush.
+
+The historical 96.3% was measured against a non-durable ceiling of **3,380
+ord/s**, because that experiment drove the engine through HTTP with k6. A
+ceiling below what group commit can deliver is nearly all recoverable. This
+one measures the bus directly, so the ceiling is 8× higher and most of it is
+out of reach of any durable configuration. The two percentages answer the same
+formula over different denominators.
+
+**What the evidence establishes:** per-decision fsync costs 89.7% of
+non-durable throughput; group commit returns **4.11×** of that at 25 clients
+and more than halves p95 latency (13.48 ms → 4.06 ms); and the remaining gap
+to non-durable execution is a property of the storage device's sustained
+synchronous-write rate, measured at 376–444 flushes per second, not of the
+batching implementation.
+
+### One client — where batching has nothing to amortise
+
+1,200 commands, 1 client:
+
+| configuration | median acc/s | p50 | p95 |
+|:--|--:|--:|--:|
+| A. non-durable | 30,987 | 0.02 ms | 0.04 ms |
+| B. one fsync per decision | **3,152** | 0.28 ms | 0.45 ms |
+| C. group commit | 2,868 | 0.31 ms | 0.53 ms |
+
+**Group commit is slightly slower than per-decision fsync at one client**, and
+it should be: with one command in flight a batch can only ever hold one, so
+the amortisation is nil and the batching machinery is pure overhead. The
+benefit appears with load, which is when it is needed. The historical
+experiment found the same shape — 47.8% recovery at 10 clients against 96.3%
+at 25.
+
+| clients | acc/s | fsyncs | mean batch |
+|--:|--:|--:|--:|
+| 1 | 3,140 | 1,200 | 1.00 |
+| 5 | 3,731 | 240 | 5.00 |
+| 10 | 6,773 | 121 | 9.92 |
+| 25 | 11,370 | 51 | 23.53 |
+| 50 | 11,461 | 52 | 23.08 |
+
+Batch size tracks in-flight requests almost exactly up to 25, and stops there.
+
+### Crash durability, not power loss
+
+Storage is ext4 mounted `nobarrier`, so fsync issues no device cache flush.
+Every durable figure here is a **floor**: on hardware that honours flushes the
+durable rows would be slower and the non-durable row unchanged. SIGKILL tests
+demonstrate process death. They do not demonstrate power loss, and nothing in
+this part claims otherwise.
+
+---
+
+## Experiment 3 — CQRS projection batching
+
+One history, built by the real exchange and committed: **6,086 decisions,
+6,000 trades, 8.12 MiB of log**. Projected into two fresh, isolated read
+models. Both configurations use the same `Projector` and the same
+`applyBatch`; only `maxDecisionsPerBatch` differs. Median of 3.
+
+| configuration | dec/s | trades/s | catch-up | batches | mean batch | transactions |
+|:--|--:|--:|--:|--:|--:|--:|
+| A. one decision per transaction | 277 | 273 | 21.95 s | 6,086 | 1.0 | 5,863 |
+| B. up to 500 per transaction | **6,587** | 6,494 | 0.92 s | 13 | 468.2 | **11** |
+
+| configuration | top-level statements | row writes |
+|:--|--:|--:|
+| A | 54,615 | 54,258 |
+| B | **130** | **13,089** |
+
+**23.75× faster.** Transactions 533× fewer, statements 420× fewer, row writes
+4.1× fewer.
+
+### This is not an isolation of SQL batching
+
+Setting the bound to 1 changes three things at once, and all three are
+reported above because no one of them can be credited on its own:
+
+1. **transaction frequency** — 5,863 transactions against 11;
+2. **statement count** — `applyBatch` emits one multi-row statement per table
+   per batch, so fewer batches means fewer statements;
+3. **row coalescing** — a resting order hit by many takers inside one batch is
+   written once carrying its final state rather than once per decision, which
+   is the 54,258 → 13,089 column and nothing to do with statement batching.
+
+### Both produce the same read model
+
+Identical across 12 independent measures and the cursor:
+
+```
+orders 6,060   trades 6,000   balances 52   accounts   supply
+traded quantity 60,000,000    traded value 6,000,100,000
+available 25,999,997,060,000,000   locked 2,940,000,000
+cursor: decision 6,086 @ byte 8,515,373
+```
+
+A difference in any of them fails the run.
+
+### A measurement correction worth recording
+
+Row counts were first taken from `pg_stat_database`, and read as **zero** for
+the batched configuration while the tables plainly held the rows. Tuple
+counters are published per backend on a delay, and
+`pg_stat_force_next_flush()` flushes only the calling backend — not the pooled
+clients the projector writes through. A sub-second run finishes before they
+publish. The counts above come from `applyBatch`'s own `ApplyCounts`, which
+needs no flush.
+
+Statement counts were also wrong at first. Under
+`pg_stat_statements.track=all` they were dominated by PostgreSQL's own
+referential-integrity trigger checks — one
+`SELECT 1 FROM ONLY readmodel.orders WHERE order_id = $1` per referencing row —
+which measures foreign-key enforcement, not the projector's SQL, and made the
+batched run appear to issue thousands of statements. The figures above are
+top-level statements only.
+
+### Does the read model keep up with a live writer?
+
+Measured separately, because it answers a different question. Independent
+projector process, active writer, 25 clients:
+
+| | |
+|:--|--:|
+| writer | 6,959 accepted/s |
+| projection, over the whole window | 4,645 decisions/s |
+| maximum lag during the write | 2,687 decisions |
+| lag when the writer stopped | 2,441 decisions |
+| catch-up after that | 448 ms |
+| projected / target | 6,086 / 6,086 |
+
+**No, not at this write rate.** The writer sustained 6,959/s while the
+projection managed 4,645/s, so lag grows while the burst lasts and is worked
+off afterwards — 2,441 decisions cleared in 448 ms. The projection is exact
+either way: the cursor guarantees it converges, and it reached 6,086 of 6,086.
+What lags is freshness, not correctness.
+
+Both processes share two vCPUs and one storage device. Running the projector
+separately isolates **failures**, not resources — a database outage or a
+projector crash cannot touch trading, which Part 1.5's experiment shows
+directly. Nothing here removes CPU or storage contention and no such claim is
+made.
+
+---
+
+## The application benchmark
+
+Secondary to the above, and kept separate: it measures the deployed
+application, not the matching engine. Real demo identities, real HTTP, with
+the independent projector running. 4,000 commands, 3 repeats.
+
+| clients | HTTP req/s | new txn/s | mean | p50 | p95 | p99 |
+|--:|--:|--:|--:|--:|--:|--:|
+| 1 | 637 | 637 | 1.54 ms | 1.19 ms | 3.11 ms | 6.72 ms |
+| 25 | **1,378** | **1,378** | 18.13 ms | 15.73 ms | 29.03 ms | 42.07 ms |
+| 50 | 1,081 | 1,081 | 49.61 ms | 47.86 ms | 68.56 ms | 160.70 ms |
+
+36,000 requests answered, 36,000 newly accepted transactions, 36,000 trades,
+100.00% match rate, **zero** cached duplicates, business rejections, admission
+refusals and unexpected failures.
+
+The two rates coincide here *by construction*: every key is unique, so every
+answered request is a new transaction. They would diverge the moment a client
+retried — a cached duplicate is an answered request and not a new transaction,
+which is why they are reported as two columns rather than one.
+
+**This figure must not be combined with the engine figures.** 1,378 against
+11,907 for the same commands is an 8.6× difference, and attributing it to
+"HTTP overhead" would be wrong. What sits between those two rows is: JSON
+parsing and serialisation, decimal-string conversion at the boundary, Express
+routing and middleware, the Node HTTP stack, kernel socket work, an
+independent projector competing for the same two cores, and a `fetch` client
+running in the same process as the server. None of those was measured
+separately, so the gap belongs to the whole path and not to any one part of it.
+
+Note also that the application has **four** demo identities, not 25 taker
+accounts. Its workload differs in that respect from the internal experiments.
